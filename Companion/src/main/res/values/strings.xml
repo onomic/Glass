@@ -1,0 +1,6 @@
+<resources>
+    <string name="app_name">Glass Companion</string>
+    <string name="accessibility_service_label">Glass Touch Control</string>
+    <string name="accessibility_service_summary">Allows your car display to tap, scroll, and navigate your phone</string>
+    <string name="accessibility_service_description">Glass Touch Control lets your car head unit send taps, swipes, and Back/Home/Recents navigation to this phone while mirroring. Glass never reads screen text or personal content.</string>
+</resources>

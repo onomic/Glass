@@ -1,0 +1,8 @@
+<resources>
+    <style name="Theme.GlassSender" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/glass_canvas</item>
+        <item name="android:statusBarColor">@color/glass_canvas</item>
+        <item name="android:navigationBarColor">@color/glass_canvas</item>
+    </style>
+    <color name="glass_canvas">#05070B</color>
+</resources>

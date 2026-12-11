@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Rear frosted glass pane -->
+    <path
+        android:fillColor="#3338BDF8"
+        android:strokeColor="#6638BDF8"
+        android:strokeWidth="2"
+        android:pathData="M34,30h34a8,8 0 0,1 8,8v36a8,8 0 0,1 -8,8h-34a8,8 0 0,1 -8,-8v-36a8,8 0 0,1 8,-8z" />
+    <!-- Front luminous glass pane -->
+    <path
+        android:fillColor="#1AFFFFFF"
+        android:strokeColor="#38BDF8"
+        android:strokeWidth="2.8"
+        android:pathData="M42,24h30a8,8 0 0,1 8,8v36a8,8 0 0,1 -8,8h-30a8,8 0 0,1 -8,-8v-36a8,8 0 0,1 8,-8z" />
+    <!-- Diagonal specular sheen -->
+    <path
+        android:strokeColor="#CCFFFFFF"
+        android:strokeWidth="2.4"
+        android:strokeLineCap="round"
+        android:pathData="M44,36 L58,28 M44,47 L67,34" />
+</vector>

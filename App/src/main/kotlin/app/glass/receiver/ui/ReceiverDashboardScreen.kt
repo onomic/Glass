@@ -1,0 +1,1013 @@
+package app.glass.receiver.ui
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.HighQuality
+import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.Lan
+import androidx.compose.material.icons.rounded.LinkOff
+import androidx.compose.material.icons.rounded.Phonelink
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Smartphone
+import androidx.compose.material.icons.rounded.TouchApp
+import androidx.compose.material.icons.rounded.ViewCarousel
+import androidx.compose.material.icons.rounded.WifiTethering
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import app.glass.protocol.NavAction
+import app.glass.protocol.QualityPreset
+import app.glass.protocol.StreamState
+import app.glass.receiver.network.ConnectedSessionInfo
+import app.glass.receiver.network.DiscoveredSender
+import app.glass.receiver.network.ReceiverLinkState
+import app.glass.receiver.network.ReceiverUiState
+import app.glass.receiver.ui.components.GlassActionChip
+import app.glass.receiver.ui.components.GlassCircularIconButton
+import app.glass.receiver.ui.components.GlassPanel
+import app.glass.receiver.ui.components.GlassPrimaryButton
+import app.glass.receiver.ui.components.GlassStatusPill
+import app.glass.receiver.ui.theme.GlassColors
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ReceiverDashboardScreen(
+    uiState: ReceiverUiState,
+    onConnectClick: () -> Unit,
+    onDisconnectClick: () -> Unit,
+    onSelectDiscovered: (DiscoveredSender) -> Unit,
+    onToggleAutoConnect: (Boolean) -> Unit,
+    onToggleStatsHud: (Boolean) -> Unit,
+    onSelectPreset: (QualityPreset) -> Unit,
+    onManualIpChange: (String) -> Unit,
+    onSendNavAction: (NavAction) -> Unit,
+    onRequestKeyframe: () -> Unit,
+) {
+    var showSettingsSheet by rememberSaveable { mutableStateOf(false) }
+
+    val linkState = uiState.linkState
+    val targetAccent = when (linkState) {
+        ReceiverLinkState.Idle -> GlassColors.Accent
+        is ReceiverLinkState.Searching -> GlassColors.Searching
+        is ReceiverLinkState.Connecting -> GlassColors.Accent
+        is ReceiverLinkState.Connected -> GlassColors.Ready
+    }
+    val statusColor by animateColorAsState(
+        targetValue = targetAccent,
+        animationSpec = tween(durationMillis = 450),
+        label = "status_accent",
+    )
+
+    val statusLabel = when (linkState) {
+        ReceiverLinkState.Idle -> "Ready to pair"
+        is ReceiverLinkState.Searching -> "Searching"
+        is ReceiverLinkState.Connecting -> "Connecting…"
+        is ReceiverLinkState.Connected -> "Connected"
+    }
+
+    val isActiveSearch = linkState is ReceiverLinkState.Searching || linkState is ReceiverLinkState.Connecting
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(GlassColors.Canvas),
+    ) {
+        // Subtle ambient cockpit glow behind hero stage
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.radialGradient(
+                        colors = listOf(
+                            statusColor.copy(alpha = 0.16f),
+                            GlassColors.Canvas.copy(alpha = 0f),
+                        ),
+                        radius = 780f,
+                    )
+                ),
+        )
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 24.dp, vertical = 20.dp),
+            verticalArrangement = Arrangement.SpaceBetween,
+        ) {
+            // Top cockpit bar
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    GlassWordmarkBadge()
+                    Spacer(Modifier.width(12.dp))
+                    Text(
+                        text = "Glass",
+                        style = MaterialTheme.typography.headlineMedium,
+                        color = GlassColors.TextPrimary,
+                    )
+                }
+
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    GlassStatusPill(
+                        label = statusLabel,
+                        dotColor = statusColor,
+                        pulse = isActiveSearch,
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    GlassCircularIconButton(
+                        icon = Icons.Rounded.Settings,
+                        contentDescription = "Settings",
+                        onClick = { showSettingsSheet = true },
+                    )
+                }
+            }
+
+            // Center hero stage
+            GlassPanel(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false)
+                    .padding(vertical = 18.dp),
+                borderColor = if (linkState is ReceiverLinkState.Connected) {
+                    GlassColors.Ready.copy(alpha = 0.35f)
+                } else {
+                    GlassColors.Hairline
+                },
+            ) {
+                when (linkState) {
+                    is ReceiverLinkState.Connected -> {
+                        ConnectedHeroContent(
+                            session = linkState.session,
+                            feedbackMessage = uiState.lastFeedbackMessage,
+                            onSendNavAction = onSendNavAction,
+                            onRequestKeyframe = onRequestKeyframe,
+                        )
+                    }
+
+                    else -> {
+                        StandbyHeroContent(
+                            uiState = uiState,
+                            accentColor = statusColor,
+                            animating = isActiveSearch,
+                            onSelectDiscovered = onSelectDiscovered,
+                        )
+                    }
+                }
+            }
+
+            // Bottom ergonomic action dock
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                when (linkState) {
+                    is ReceiverLinkState.Connected -> {
+                        DisconnectButton(
+                            onClick = onDisconnectClick,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+
+                    is ReceiverLinkState.Searching, is ReceiverLinkState.Connecting -> {
+                        GlassPrimaryButton(
+                            text = "Stop Searching",
+                            icon = Icons.Rounded.Close,
+                            onClick = onDisconnectClick,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+
+                    ReceiverLinkState.Idle -> {
+                        GlassPrimaryButton(
+                            text = "Connect to Phone",
+                            icon = Icons.Rounded.PlayArrow,
+                            onClick = onConnectClick,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    GlassActionChip(
+                        label = if (uiState.settings.autoConnect) "Auto-Connect On" else "Auto-Connect Off",
+                        icon = Icons.Rounded.Bolt,
+                        active = uiState.settings.autoConnect,
+                        onClick = { onToggleAutoConnect(!uiState.settings.autoConnect) },
+                        modifier = Modifier.weight(1f),
+                    )
+                    GlassActionChip(
+                        label = uiState.settings.qualityPreset.displayName,
+                        icon = Icons.Rounded.HighQuality,
+                        active = false,
+                        onClick = { showSettingsSheet = true },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
+    }
+
+    if (showSettingsSheet) {
+        ReceiverSettingsSheet(
+            selectedPreset = uiState.settings.qualityPreset,
+            onSelectPreset = onSelectPreset,
+            autoConnect = uiState.settings.autoConnect,
+            onToggleAutoConnect = onToggleAutoConnect,
+            showStatsHud = uiState.settings.showStatsHud,
+            onToggleStatsHud = onToggleStatsHud,
+            manualIp = uiState.settings.manualIp,
+            onManualIpChange = onManualIpChange,
+            onConnectManualNow = {
+                showSettingsSheet = false
+                onConnectClick()
+            },
+            onDismiss = { showSettingsSheet = false },
+        )
+    }
+}
+
+@Composable
+private fun StandbyHeroContent(
+    uiState: ReceiverUiState,
+    accentColor: Color,
+    animating: Boolean,
+    onSelectDiscovered: (DiscoveredSender) -> Unit,
+) {
+    val linkState = uiState.linkState
+    val headline = when (linkState) {
+        is ReceiverLinkState.Connecting -> "Connecting to ${linkState.label}"
+        is ReceiverLinkState.Searching -> "Looking for your phone"
+        else -> "Ready for your drive"
+    }
+    val subtitle = when (linkState) {
+        is ReceiverLinkState.Connecting -> "Completing secure control handshake with ${linkState.hostIp}"
+        is ReceiverLinkState.Searching -> linkState.statusDetail
+        else -> "Join your phone's hotspot and open Glass Companion to pair automatically."
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 26.dp, vertical = 28.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        CockpitBeaconOrb(
+            accentColor = accentColor,
+            animating = animating,
+        )
+
+        Spacer(Modifier.height(22.dp))
+
+        Text(
+            text = headline,
+            style = MaterialTheme.typography.displaySmall,
+            color = GlassColors.TextPrimary,
+            textAlign = TextAlign.Center,
+        )
+
+        Spacer(Modifier.height(8.dp))
+
+        Text(
+            text = subtitle,
+            style = MaterialTheme.typography.bodyLarge,
+            color = GlassColors.TextSecondary,
+            textAlign = TextAlign.Center,
+        )
+
+        Spacer(Modifier.height(20.dp))
+
+        val primaryDiscovered = uiState.discoveredSenders.firstOrNull()
+        if (primaryDiscovered != null) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .defaultMinSize(minHeight = 56.dp),
+                shape = RoundedCornerShape(18.dp),
+                color = GlassColors.AccentSoft,
+                border = BorderStroke(1.dp, GlassColors.Accent.copy(alpha = 0.55f)),
+                onClick = { onSelectDiscovered(primaryDiscovered) },
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 18.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Rounded.Smartphone,
+                            contentDescription = null,
+                            tint = GlassColors.Accent,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Column {
+                            Text(
+                                text = primaryDiscovered.deviceName,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = GlassColors.TextPrimary,
+                            )
+                            Text(
+                                text = "Found on network · ${primaryDiscovered.hostIp}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = GlassColors.TextSecondary,
+                            )
+                        }
+                    }
+                    Text(
+                        text = "Pair",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = GlassColors.Accent,
+                    )
+                }
+            }
+        } else {
+            val gw = uiState.gatewaySnapshot.gatewayIp
+            val networkLine = when {
+                uiState.settings.manualIp.isNotBlank() ->
+                    "Direct IP override · ${uiState.settings.manualIp}"
+                gw != null ->
+                    "${uiState.gatewaySnapshot.transportLabel} · Gateway $gw"
+                else ->
+                    "Waiting for Hotspot or Wi-Fi network"
+            }
+            Row(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(Color.White.copy(alpha = 0.04f))
+                    .border(1.dp, GlassColors.Hairline, CircleShape)
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.WifiTethering,
+                    contentDescription = null,
+                    tint = if (gw != null) GlassColors.Accent else GlassColors.TextTertiary,
+                    modifier = Modifier.size(16.dp),
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = networkLine,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = GlassColors.TextSecondary,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ConnectedHeroContent(
+    session: ConnectedSessionInfo,
+    feedbackMessage: String?,
+    onSendNavAction: (NavAction) -> Unit,
+    onRequestKeyframe: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 24.dp, vertical = 26.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(84.dp)
+                .clip(CircleShape)
+                .background(
+                    Brush.radialGradient(
+                        colors = listOf(GlassColors.Ready.copy(alpha = 0.28f), GlassColors.CardBottom),
+                    )
+                )
+                .border(1.5.dp, GlassColors.Ready.copy(alpha = 0.6f), CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.CheckCircle,
+                contentDescription = null,
+                tint = GlassColors.Ready,
+                modifier = Modifier.size(38.dp),
+            )
+        }
+
+        Spacer(Modifier.height(18.dp))
+
+        Text(
+            text = session.peerName,
+            style = MaterialTheme.typography.displaySmall,
+            color = GlassColors.TextPrimary,
+            textAlign = TextAlign.Center,
+        )
+
+        Spacer(Modifier.height(6.dp))
+
+        val streamSubtitle = when (session.senderStreamState) {
+            StreamState.STREAMING -> "Phone mirroring active · Video pipeline arrives in Milestone 3"
+            StreamState.IDLE, StreamState.PAUSED_NO_PROJECTION ->
+                "Control channel live · Tap Start Mirroring on your phone"
+        }
+        Text(
+            text = streamSubtitle,
+            style = MaterialTheme.typography.bodyLarge,
+            color = GlassColors.TextSecondary,
+            textAlign = TextAlign.Center,
+        )
+
+        Spacer(Modifier.height(18.dp))
+
+        // Compact telemetry pills (latency + touch control readiness)
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            TelemetryBadge(
+                icon = Icons.Rounded.Bolt,
+                label = session.rttMs?.let { "$it ms ping" } ?: "Measuring…",
+                tint = GlassColors.Ready,
+            )
+            TelemetryBadge(
+                icon = Icons.Rounded.TouchApp,
+                label = if (session.senderAccessibilityEnabled) "Touch Ready" else "Touch Off",
+                tint = if (session.senderAccessibilityEnabled) GlassColors.Accent else GlassColors.Searching,
+            )
+        }
+
+        Spacer(Modifier.height(20.dp))
+
+        // Milestone 2 live control verification dock
+        Text(
+            text = "CONTROL CHANNEL TEST",
+            style = MaterialTheme.typography.labelMedium,
+            color = GlassColors.TextTertiary,
+        )
+        Spacer(Modifier.height(10.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            ControlTestPill(
+                icon = Icons.AutoMirrored.Rounded.ArrowBack,
+                label = "Back",
+                onClick = { onSendNavAction(NavAction.BACK) },
+                modifier = Modifier.weight(1f),
+            )
+            ControlTestPill(
+                icon = Icons.Rounded.Home,
+                label = "Home",
+                onClick = { onSendNavAction(NavAction.HOME) },
+                modifier = Modifier.weight(1f),
+            )
+            ControlTestPill(
+                icon = Icons.Rounded.ViewCarousel,
+                label = "Recents",
+                onClick = { onSendNavAction(NavAction.RECENTS) },
+                modifier = Modifier.weight(1f),
+            )
+            ControlTestPill(
+                icon = Icons.Rounded.Refresh,
+                label = "Sync",
+                onClick = onRequestKeyframe,
+                modifier = Modifier.weight(1f),
+            )
+        }
+
+        if (feedbackMessage != null) {
+            Spacer(Modifier.height(10.dp))
+            Text(
+                text = feedbackMessage,
+                style = MaterialTheme.typography.labelMedium,
+                color = GlassColors.Accent,
+            )
+        }
+    }
+}
+
+@Composable
+private fun TelemetryBadge(
+    icon: ImageVector,
+    label: String,
+    tint: Color,
+) {
+    Row(
+        modifier = Modifier
+            .clip(CircleShape)
+            .background(tint.copy(alpha = 0.12f))
+            .border(1.dp, tint.copy(alpha = 0.35f), CircleShape)
+            .padding(horizontal = 14.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = tint,
+            modifier = Modifier.size(15.dp),
+        )
+        Spacer(Modifier.width(6.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = GlassColors.TextPrimary,
+        )
+    }
+}
+
+@Composable
+private fun ControlTestPill(
+    icon: ImageVector,
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        modifier = modifier.defaultMinSize(minHeight = 54.dp),
+        shape = RoundedCornerShape(16.dp),
+        color = Color.White.copy(alpha = 0.05f),
+        border = BorderStroke(1.dp, GlassColors.Hairline),
+        onClick = onClick,
+    ) {
+        Column(
+            modifier = Modifier.padding(vertical = 10.dp, horizontal = 6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = GlassColors.TextPrimary,
+                modifier = Modifier.size(20.dp),
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                color = GlassColors.TextSecondary,
+            )
+        }
+    }
+}
+
+@Composable
+private fun DisconnectButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        modifier = modifier.defaultMinSize(minHeight = 62.dp),
+        shape = CircleShape,
+        color = GlassColors.Danger.copy(alpha = 0.14f),
+        border = BorderStroke(1.dp, GlassColors.Danger.copy(alpha = 0.45f)),
+        onClick = onClick,
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 24.dp, vertical = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.LinkOff,
+                contentDescription = null,
+                tint = GlassColors.Danger,
+                modifier = Modifier.size(22.dp),
+            )
+            Spacer(Modifier.width(10.dp))
+            Text(
+                text = "Disconnect",
+                style = MaterialTheme.typography.titleMedium,
+                color = GlassColors.TextPrimary,
+            )
+        }
+    }
+}
+
+@Composable
+private fun GlassWordmarkBadge() {
+    Box(
+        modifier = Modifier
+            .size(40.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(
+                Brush.linearGradient(
+                    colors = listOf(Color(0xFF1F3B57), Color(0xFF0E1B2B)),
+                )
+            )
+            .border(1.dp, GlassColors.Accent.copy(alpha = 0.45f), RoundedCornerShape(12.dp)),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.Phonelink,
+            contentDescription = null,
+            tint = GlassColors.Accent,
+            modifier = Modifier.size(20.dp),
+        )
+    }
+}
+
+@Composable
+private fun CockpitBeaconOrb(
+    accentColor: Color,
+    animating: Boolean,
+) {
+    val transition = rememberInfiniteTransition(label = "orb_pulse")
+    val ringScale by transition.animateFloat(
+        initialValue = 1f,
+        targetValue = if (animating) 1.24f else 1.07f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = if (animating) 1300 else 2600, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "ring_scale",
+    )
+    val ringAlpha by transition.animateFloat(
+        initialValue = if (animating) 0.42f else 0.18f,
+        targetValue = 0.05f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = if (animating) 1300 else 2600, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "ring_alpha",
+    )
+
+    Box(
+        modifier = Modifier.size(124.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(110.dp)
+                .scale(ringScale)
+                .clip(CircleShape)
+                .border(1.5.dp, accentColor.copy(alpha = ringAlpha), CircleShape),
+        )
+        Box(
+            modifier = Modifier
+                .size(86.dp)
+                .clip(CircleShape)
+                .background(
+                    Brush.radialGradient(
+                        colors = listOf(
+                            accentColor.copy(alpha = 0.25f),
+                            GlassColors.CardBottom,
+                        )
+                    )
+                )
+                .border(1.dp, accentColor.copy(alpha = 0.45f), CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Phonelink,
+                contentDescription = null,
+                tint = accentColor,
+                modifier = Modifier.size(36.dp),
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ReceiverSettingsSheet(
+    selectedPreset: QualityPreset,
+    onSelectPreset: (QualityPreset) -> Unit,
+    autoConnect: Boolean,
+    onToggleAutoConnect: (Boolean) -> Unit,
+    showStatsHud: Boolean,
+    onToggleStatsHud: (Boolean) -> Unit,
+    manualIp: String,
+    onManualIpChange: (String) -> Unit,
+    onConnectManualNow: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var showAdvancedIp by rememberSaveable { mutableStateOf(manualIp.isNotBlank()) }
+    var draftIp by rememberSaveable(manualIp) { mutableStateOf(manualIp) }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = GlassColors.Surface,
+        contentColor = GlassColors.TextPrimary,
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 24.dp)
+                .padding(bottom = 32.dp),
+            verticalArrangement = Arrangement.spacedBy(18.dp),
+        ) {
+            Text(
+                text = "Display & Connection",
+                style = MaterialTheme.typography.headlineMedium,
+                color = GlassColors.TextPrimary,
+            )
+
+            // Video quality cards
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "STREAM QUALITY",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = GlassColors.TextTertiary,
+                )
+                QualityPreset.entries.forEach { preset ->
+                    val selected = preset == selectedPreset
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = 60.dp),
+                        shape = RoundedCornerShape(18.dp),
+                        color = if (selected) GlassColors.AccentSoft else GlassColors.CardTop,
+                        border = BorderStroke(
+                            width = if (selected) 1.5.dp else 1.dp,
+                            color = if (selected) GlassColors.Accent else GlassColors.Hairline,
+                        ),
+                        onClick = { onSelectPreset(preset) },
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 18.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column {
+                                Text(
+                                    text = preset.displayName,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = GlassColors.TextPrimary,
+                                )
+                                Text(
+                                    text = preset.subtitle,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = GlassColors.TextSecondary,
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .size(22.dp)
+                                    .clip(CircleShape)
+                                    .border(
+                                        width = 2.dp,
+                                        color = if (selected) GlassColors.Accent else GlassColors.TextTertiary,
+                                        shape = CircleShape,
+                                    )
+                                    .padding(4.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                if (selected) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .clip(CircleShape)
+                                            .background(GlassColors.Accent),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Behavior switches
+            GlassPanel(shape = RoundedCornerShape(20.dp)) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    SettingsToggleRow(
+                        title = "Auto-Connect",
+                        subtitle = "Connect automatically when hotspot is available",
+                        checked = autoConnect,
+                        onCheckedChange = onToggleAutoConnect,
+                    )
+                    HorizontalDivider(color = GlassColors.Hairline)
+                    SettingsToggleRow(
+                        title = "Performance HUD",
+                        subtitle = "Overlay live FPS, bitrate, and latency while streaming",
+                        checked = showStatsHud,
+                        onCheckedChange = onToggleStatsHud,
+                    )
+                }
+            }
+
+            // Progressive disclosure: Saved Direct IP fallback
+            GlassPanel(shape = RoundedCornerShape(20.dp)) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Surface(
+                        color = Color.Transparent,
+                        onClick = { showAdvancedIp = !showAdvancedIp },
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .defaultMinSize(minHeight = 58.dp)
+                                .padding(horizontal = 18.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Lan,
+                                    contentDescription = null,
+                                    tint = GlassColors.TextSecondary,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                                Spacer(Modifier.width(12.dp))
+                                Column {
+                                    Text(
+                                        text = "Direct IP Override",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = GlassColors.TextPrimary,
+                                    )
+                                    Text(
+                                        text = if (manualIp.isNotBlank()) "Saved: $manualIp" else "Optional bench-testing fallback",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = GlassColors.TextSecondary,
+                                    )
+                                }
+                            }
+                            Icon(
+                                imageVector = if (showAdvancedIp) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                contentDescription = null,
+                                tint = GlassColors.TextSecondary,
+                            )
+                        }
+                    }
+
+                    AnimatedVisibility(visible = showAdvancedIp) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 18.dp)
+                                .padding(bottom = 18.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            OutlinedTextField(
+                                value = draftIp,
+                                onValueChange = { draftIp = it },
+                                singleLine = true,
+                                placeholder = { Text("192.168.43.1", color = GlassColors.TextTertiary) },
+                                label = { Text("Phone IP Address (leave blank for Auto)") },
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(14.dp),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = GlassColors.Accent,
+                                    unfocusedBorderColor = GlassColors.HairlineStrong,
+                                    focusedTextColor = GlassColors.TextPrimary,
+                                    unfocusedTextColor = GlassColors.TextPrimary,
+                                ),
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Surface(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .defaultMinSize(minHeight = 52.dp),
+                                    shape = CircleShape,
+                                    color = GlassColors.CardElevated,
+                                    border = BorderStroke(1.dp, GlassColors.Hairline),
+                                    onClick = {
+                                        draftIp = ""
+                                        onManualIpChange("")
+                                    },
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Text(
+                                            text = "Clear (Auto)",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = GlassColors.TextSecondary,
+                                        )
+                                    }
+                                }
+                                Surface(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .defaultMinSize(minHeight = 52.dp),
+                                    shape = CircleShape,
+                                    color = GlassColors.AccentSoft,
+                                    border = BorderStroke(1.dp, GlassColors.Accent),
+                                    onClick = {
+                                        onManualIpChange(draftIp.trim())
+                                        onConnectManualNow()
+                                    },
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Text(
+                                            text = "Save & Connect",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = GlassColors.Accent,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsToggleRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .defaultMinSize(minHeight = 64.dp)
+            .clickable { onCheckedChange(!checked) }
+            .padding(horizontal = 18.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 16.dp)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+                color = GlassColors.TextPrimary,
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodyMedium,
+                color = GlassColors.TextSecondary,
+            )
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = Color(0xFF031521),
+                checkedTrackColor = GlassColors.Accent,
+                uncheckedThumbColor = GlassColors.TextSecondary,
+                uncheckedTrackColor = GlassColors.CardElevated,
+                uncheckedBorderColor = GlassColors.HairlineStrong,
+            ),
+        )
+    }
+}

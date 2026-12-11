@@ -1,0 +1,83 @@
+package app.glass.protocol
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
+
+class ControlPacketTest {
+
+    @Test
+    fun roundTripAllControlPacketTypesOverStream() {
+        val packets = listOf(
+            ControlPacket.Hello(role = PeerRole.SENDER, deviceName = "OnePlus Open"),
+            ControlPacket.Hello(role = PeerRole.RECEIVER, deviceName = "Outback UIS7862"),
+            ControlPacket.TouchEvent(TouchAction.DOWN, pointerId = 0, xNorm = 0.25f, yNorm = 0.75f),
+            ControlPacket.TouchEvent(TouchAction.MOVE, pointerId = 0, xNorm = 0.50f, yNorm = 0.50f),
+            ControlPacket.TouchEvent(TouchAction.UP, pointerId = 0, xNorm = 0.999f, yNorm = 0.001f),
+            ControlPacket.TouchEvent(TouchAction.CANCEL, pointerId = 1, xNorm = 0f, yNorm = 1f),
+            ControlPacket.NavCommand(NavAction.BACK),
+            ControlPacket.NavCommand(NavAction.HOME),
+            ControlPacket.NavCommand(NavAction.RECENTS),
+            ControlPacket.RequestKeyframe,
+            QualityPreset.BALANCED.toSessionConfig(),
+            ControlPacket.HeartbeatPing(timestampMs = 1_796_969_215_772L),
+            ControlPacket.HeartbeatPong(echoedTimestampMs = 1_796_969_215_772L),
+            ControlPacket.SenderStatus(streamState = StreamState.STREAMING, accessibilityEnabled = true),
+            ControlPacket.SenderStatus(streamState = StreamState.IDLE, accessibilityEnabled = false),
+        )
+
+        val baos = ByteArrayOutputStream()
+        val dos = DataOutputStream(baos)
+        packets.forEach { ControlFraming.write(dos, it, flush = false) }
+        dos.flush()
+
+        val dis = DataInputStream(ByteArrayInputStream(baos.toByteArray()))
+        packets.forEach { expected ->
+            assertEquals(expected, ControlFraming.read(dis))
+        }
+        assertNull(ControlFraming.read(dis))
+    }
+
+    @Test
+    fun truncatesLongUtf8DeviceNameCleanly() {
+        val longName = "🚗".repeat(50) // 200 UTF-8 bytes
+        val encoded = ControlFraming.encodeToBytes(
+            ControlPacket.Hello(role = PeerRole.SENDER, deviceName = longName)
+        )
+        val decoded = ControlFraming.decodeFromBytes(encoded) as ControlPacket.Hello
+        assertTrue(decoded.deviceName.toByteArray(Charsets.UTF_8).size <= GlassConstants.MAX_DEVICE_NAME_BYTES)
+        assertTrue(decoded.deviceName.startsWith("🚗"))
+    }
+
+    @Test
+    fun rejectsOutOfBoundsTouchCoordinates() {
+        assertThrows(ProtocolException::class.java) {
+            ControlPacket.TouchEvent(TouchAction.DOWN, 0, -0.01f, 0.5f)
+        }
+        assertThrows(ProtocolException::class.java) {
+            ControlPacket.TouchEvent(TouchAction.MOVE, 0, 0.5f, 1.01f)
+        }
+        assertThrows(ProtocolException::class.java) {
+            ControlPacket.TouchEvent(TouchAction.UP, 0, Float.NaN, 0.5f)
+        }
+    }
+
+    @Test
+    fun rejectsMalformedControlPacketTypeOrLength() {
+        val baos = ByteArrayOutputStream()
+        DataOutputStream(baos).apply {
+            writeInt(2)
+            writeByte(0x7F) // unknown packet type
+            writeShort(0)
+        }
+        assertThrows(ProtocolException::class.java) {
+            ControlFraming.read(DataInputStream(ByteArrayInputStream(baos.toByteArray())))
+        }
+    }
+}

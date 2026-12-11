@@ -1,0 +1,74 @@
+package app.glass.protocol
+
+object GlassConstants {
+    const val PROTOCOL_VERSION: Byte = 1
+
+    val DISCOVERY_MAGIC: ByteArray = byteArrayOf(
+        'G'.code.toByte(),
+        'L'.code.toByte(),
+        'S'.code.toByte(),
+        'S'.code.toByte(),
+    )
+
+    const val DEFAULT_DISCOVERY_PORT: Int = 52700
+    const val DEFAULT_VIDEO_PORT: Int = 52701
+    const val DEFAULT_CONTROL_PORT: Int = 52702
+
+    const val VIDEO_HEADER_SIZE: Int = 13
+    const val VIDEO_META_PAYLOAD_SIZE: Int = 14
+    const val CONTROL_HEADER_SIZE: Int = 5
+
+    const val MAX_VIDEO_PAYLOAD_BYTES: Int = 8 * 1024 * 1024 // 8 MB safety cap
+    const val MAX_CONTROL_PAYLOAD_BYTES: Int = 4 * 1024       // 4 KB safety cap
+    const val MAX_DISCOVERY_PACKET_BYTES: Int = 512
+    const val MAX_DEVICE_NAME_BYTES: Int = 128
+
+    const val HEARTBEAT_INTERVAL_MS: Long = 2_000L
+    const val HEARTBEAT_TIMEOUT_MS: Long = 5_000L
+    const val TOUCH_MOVE_THROTTLE_MS: Long = 16L // ~60 Hz
+}
+
+/**
+ * Shared automotive video presets optimized for the FYT UIS7862 hardware H.264 decoder
+ * (max 768px width, even-aligned macroblock dimensions).
+ */
+enum class QualityPreset(
+    val displayName: String,
+    val subtitle: String,
+    val maxWidth: Int,
+    val maxHeight: Int,
+    val targetFps: Int,
+    val bitrateBps: Int,
+) {
+    SMOOTH(
+        displayName = "Smooth",
+        subtitle = "540p · 30 fps · Low bandwidth",
+        maxWidth = 540,
+        maxHeight = 960,
+        targetFps = 30,
+        bitrateBps = 2_200_000,
+    ),
+    BALANCED(
+        displayName = "Balanced",
+        subtitle = "720p · 30 fps · Recommended",
+        maxWidth = 768,
+        maxHeight = 1280,
+        targetFps = 30,
+        bitrateBps = 3_500_000,
+    ),
+    SHARP(
+        displayName = "Sharp",
+        subtitle = "768p · 60 fps · High clarity",
+        maxWidth = 768,
+        maxHeight = 1440,
+        targetFps = 60,
+        bitrateBps = 5_500_000,
+    );
+
+    fun toSessionConfig(): ControlPacket.SessionConfig = ControlPacket.SessionConfig(
+        maxWidth = maxWidth,
+        maxHeight = maxHeight,
+        targetFps = targetFps,
+        bitrateBps = bitrateBps,
+    )
+}
