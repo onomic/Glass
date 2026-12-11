@@ -11,10 +11,19 @@ android {
 
     defaultConfig {
         applicationId = "app.glass.receiver"
-        minSdk = 30
+        // API 26 (Android 8.0) ensures clean parsing & install on FYT UIS7862 head units
+        // whose real underlying SDK is often Android 10 (API 29) even when Settings reports 11+.
+        minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.2.0"
+    }
+
+    signingConfigs {
+        getByName("debug") {
+            enableV1Signing = true
+            enableV2Signing = true
+        }
     }
 
     buildTypes {
@@ -24,6 +33,13 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
+        }
+    }
+
+    packaging {
+        jniLibs {
+            // Legacy extraction avoids zip-alignment parse failures on aftermarket FYT ROMs.
+            useLegacyPackaging = true
         }
     }
 
@@ -60,7 +76,6 @@ dependencies {
     implementation(libs.androidx.compose.ui.graphics)
     implementation(libs.androidx.compose.ui.tooling.preview)
     implementation(libs.androidx.compose.material3)
-    implementation(libs.androidx.compose.material.icons.extended)
 
     debugImplementation(libs.androidx.compose.ui.tooling)
 }

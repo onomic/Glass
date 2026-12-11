@@ -34,19 +34,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.BatteryChargingFull
-import androidx.compose.material.icons.rounded.Cast
-import androidx.compose.material.icons.rounded.CastConnected
-import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.ChevronRight
-import androidx.compose.material.icons.rounded.DarkMode
-import androidx.compose.material.icons.rounded.DirectionsCar
-import androidx.compose.material.icons.rounded.NotificationsActive
-import androidx.compose.material.icons.rounded.Phonelink
-import androidx.compose.material.icons.rounded.StopCircle
-import androidx.compose.material.icons.rounded.TouchApp
-import androidx.compose.material.icons.rounded.WifiTethering
+import app.glass.sender.ui.components.CompanionIcons
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -166,7 +154,7 @@ fun SenderDashboardScreen(
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.Phonelink,
+                                imageVector = CompanionIcons.Phonelink,
                                 contentDescription = null,
                                 tint = CompanionColors.Accent,
                                 modifier = Modifier.size(19.dp),
@@ -239,9 +227,9 @@ fun SenderDashboardScreen(
                         ) {
                             Icon(
                                 imageVector = if (hostState.peerConnected) {
-                                    Icons.Rounded.CastConnected
+                                    CompanionIcons.CastConnected
                                 } else {
-                                    Icons.Rounded.Cast
+                                    CompanionIcons.Cast
                                 },
                                 contentDescription = null,
                                 tint = heroAccent,
@@ -297,7 +285,7 @@ fun SenderDashboardScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Icon(
-                                    imageVector = Icons.Rounded.DirectionsCar,
+                                    imageVector = CompanionIcons.DirectionsCar,
                                     contentDescription = null,
                                     tint = CompanionColors.Ready,
                                     modifier = Modifier.size(16.dp),
@@ -316,7 +304,7 @@ fun SenderDashboardScreen(
 
                         CompanionHeroButton(
                             text = if (isMirroring) "Stop Mirroring" else "Start Mirroring",
-                            icon = if (isMirroring) Icons.Rounded.StopCircle else Icons.Rounded.Cast,
+                            icon = if (isMirroring) CompanionIcons.StopCircle else CompanionIcons.Cast,
                             active = isMirroring,
                             onClick = { onToggleMirroringPreview(!isMirroring) },
                             modifier = Modifier.fillMaxWidth(),
@@ -340,7 +328,7 @@ fun SenderDashboardScreen(
                                 horizontalArrangement = Arrangement.Center,
                             ) {
                                 Icon(
-                                    imageVector = Icons.Rounded.DarkMode,
+                                    imageVector = CompanionIcons.DarkMode,
                                     contentDescription = null,
                                     tint = CompanionColors.TextSecondary,
                                     modifier = Modifier.size(18.dp),
@@ -377,7 +365,7 @@ fun SenderDashboardScreen(
                 ) {
                     Column(modifier = Modifier.fillMaxWidth()) {
                         ReadinessRow(
-                            icon = Icons.Rounded.TouchApp,
+                            icon = CompanionIcons.TouchApp,
                             title = "Touch Control",
                             subtitle = if (readiness.accessibilityEnabled) {
                                 "Glass Touch Control active"
@@ -390,7 +378,7 @@ fun SenderDashboardScreen(
                         )
                         HorizontalDivider(color = CompanionColors.Hairline)
                         ReadinessRow(
-                            icon = Icons.Rounded.NotificationsActive,
+                            icon = CompanionIcons.NotificationsActive,
                             title = "Background Session",
                             subtitle = if (readiness.notificationsGranted) {
                                 "Allowed for uninterrupted Android 16 capture"
@@ -403,7 +391,7 @@ fun SenderDashboardScreen(
                         )
                         HorizontalDivider(color = CompanionColors.Hairline)
                         ReadinessRow(
-                            icon = Icons.Rounded.BatteryChargingFull,
+                            icon = CompanionIcons.BatteryCharging,
                             title = "OxygenOS Battery",
                             subtitle = if (readiness.batteryUnrestricted) {
                                 "Unrestricted background activity"
@@ -416,7 +404,7 @@ fun SenderDashboardScreen(
                         )
                         HorizontalDivider(color = CompanionColors.Hairline)
                         ReadinessRow(
-                            icon = Icons.Rounded.WifiTethering,
+                            icon = CompanionIcons.WifiTethering,
                             title = "Connection Link",
                             subtitle = readiness.networkLabel,
                             ready = readiness.networkAvailable,
@@ -450,7 +438,7 @@ fun SenderDashboardScreen(
                     modifier = Modifier.padding(32.dp),
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.DarkMode,
+                        imageVector = CompanionIcons.DarkMode,
                         contentDescription = null,
                         tint = Color.White.copy(alpha = 0.22f),
                         modifier = Modifier.size(30.dp),
@@ -614,7 +602,7 @@ private fun ReadinessRow(
 
         if (ready) {
             Icon(
-                imageVector = Icons.Rounded.CheckCircle,
+                imageVector = CompanionIcons.CheckCircle,
                 contentDescription = "Ready",
                 tint = CompanionColors.Ready,
                 modifier = Modifier.size(22.dp),
@@ -627,7 +615,7 @@ private fun ReadinessRow(
                     color = CompanionColors.Accent,
                 )
                 Icon(
-                    imageVector = Icons.Rounded.ChevronRight,
+                    imageVector = CompanionIcons.ChevronRight,
                     contentDescription = null,
                     tint = CompanionColors.Accent,
                     modifier = Modifier.size(18.dp),
