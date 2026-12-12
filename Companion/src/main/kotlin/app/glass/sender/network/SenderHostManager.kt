@@ -3,11 +3,19 @@ package app.glass.sender.network
 import android.content.Context
 import android.net.ConnectivityManager
 import android.os.Build
+import android.util.Log
+import androidx.core.content.ContextCompat
 import app.glass.protocol.ControlPacket
 import app.glass.protocol.NavAction
 import app.glass.protocol.QualityPreset
 import app.glass.protocol.StreamState
 import app.glass.protocol.VideoPacket
+import app.glass.sender.carhome.GlassCarDisplayService
+import app.glass.sender.data.DisplayMode
+import app.glass.sender.data.SenderPreferences
+import app.glass.sender.data.SenderSettings
+import app.glass.sender.shizuku.ShizukuController
+import app.glass.sender.shizuku.ShizukuStatus
 import app.glass.sender.touch.GlassAccessibilityService
 import app.glass.sender.video.MirrorSessionController
 import app.glass.sender.video.VideoServer
@@ -35,17 +43,25 @@ data class SenderHostUiState(
     val requestedConfig: ControlPacket.SessionConfig? = null,
     val lastControlSummary: String? = null,
     val streamState: StreamState = StreamState.IDLE,
+    val activeSessionMode: DisplayMode? = null,
     val videoStats: VideoServerStats = VideoServerStats(),
+    val settings: SenderSettings = SenderSettings(),
+    val shizukuStatus: ShizukuStatus = ShizukuStatus.NOT_RUNNING,
+    val lastErrorMessage: String? = null,
 )
 
 /**
- * Process-scoped coordinator owning the Sender's local network monitor,
- * UDP discovery responder, TCP control server, and TCP video server.
+ * Process-scoped coordinator owning network monitoring, UDP discovery, Control TCP server,
+ * Video TCP server, Shizuku controller, and unified touch/nav routing across both
+ * Car Display Mode (768x820 Shizuku) and Phone Mirror Mode (MediaProjection + Accessibility).
  */
 class SenderHostManager(context: Context) {
 
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    val preferences = SenderPreferences(appContext)
+    val shizukuController = ShizukuController(appContext)
 
     private val networkMonitor = LocalNetworkMonitor(appContext)
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
@@ -53,6 +69,8 @@ class SenderHostManager(context: Context) {
 
     private val _networkSnapshot = MutableStateFlow(networkMonitor.snapshot())
     private val _streamState = MutableStateFlow(StreamState.IDLE)
+    private val _activeSessionMode = MutableStateFlow<DisplayMode?>(null)
+    private val _lastErrorMessage = MutableStateFlow<String?>(null)
 
     @Volatile
     private var activeSessionConfig: ControlPacket.SessionConfig = QualityPreset.BALANCED.toSessionConfig()
@@ -72,8 +90,16 @@ class SenderHostManager(context: Context) {
         scope = scope,
         deviceNameProvider = { deviceName },
         streamStateProvider = { _streamState.value },
-        accessibilityEnabledProvider = { GlassAccessibilityService.isConnected.value },
+        accessibilityEnabledProvider = { isTouchControlReady() },
         listener = object : ControlServerListener {
+            override fun onClientConnected(peerName: String, peerIp: String) {
+                maybeAutoStartCarDisplay()
+            }
+
+            override fun onClientDisconnected() {
+                mirrorSession?.onClientDisconnected()
+            }
+
             override fun onSessionConfig(config: ControlPacket.SessionConfig) {
                 activeSessionConfig = config
                 mirrorSession?.applySessionConfig(config)
@@ -84,7 +110,21 @@ class SenderHostManager(context: Context) {
             }
 
             override fun onNavCommand(action: NavAction) {
-                // Wired to GlassAccessibilityService.performGlobalAction in Milestone 4.
+                val active = mirrorSession
+                if (active != null) {
+                    active.onNavCommand(action)
+                } else {
+                    GlassAccessibilityService.instance?.onNavAction(action)
+                }
+            }
+
+            override fun onTouchEvent(event: ControlPacket.TouchEvent) {
+                val active = mirrorSession
+                if (active != null) {
+                    active.onTouchEvent(event)
+                } else if (preferences.settings.value.displayMode == DisplayMode.PHONE_MIRROR) {
+                    GlassAccessibilityService.instance?.onTouchEvent(event)
+                }
             }
         },
     )
@@ -96,7 +136,13 @@ class SenderHostManager(context: Context) {
         broadcastAddressesProvider = { _networkSnapshot.value.broadcastAddresses },
     )
 
-    private val _uiState = MutableStateFlow(SenderHostUiState(networkSnapshot = _networkSnapshot.value))
+    private val _uiState = MutableStateFlow(
+        SenderHostUiState(
+            networkSnapshot = _networkSnapshot.value,
+            settings = preferences.settings.value,
+            shizukuStatus = shizukuController.status.value,
+        )
+    )
     val uiState: StateFlow<SenderHostUiState> = _uiState.asStateFlow()
 
     @Volatile
@@ -108,21 +154,42 @@ class SenderHostManager(context: Context) {
                 controlServer.state,
                 _networkSnapshot,
                 _streamState,
+                _activeSessionMode,
                 videoServer.stats,
-            ) { serverState, net, stream, vStats ->
+                preferences.settings,
+                shizukuController.status,
+                _lastErrorMessage,
+            ) { values ->
+                val serverState = values[0] as ControlServerState
+                val net = values[1] as LocalNetworkSnapshot
+                val stream = values[2] as StreamState
+                val activeMode = values[3] as DisplayMode?
+                val vStats = values[4] as VideoServerStats
+                val settings = values[5] as SenderSettings
+                val shizuku = values[6] as ShizukuStatus
+                val err = values[7] as String?
+
                 when (serverState) {
                     ControlServerState.Stopped -> SenderHostUiState(
                         isListening = false,
                         networkSnapshot = net,
                         streamState = stream,
+                        activeSessionMode = activeMode,
                         videoStats = vStats,
+                        settings = settings,
+                        shizukuStatus = shizuku,
+                        lastErrorMessage = err,
                     )
 
                     ControlServerState.Listening -> SenderHostUiState(
                         isListening = true,
                         networkSnapshot = net,
                         streamState = stream,
+                        activeSessionMode = activeMode,
                         videoStats = vStats,
+                        settings = settings,
+                        shizukuStatus = shizuku,
+                        lastErrorMessage = err,
                     )
 
                     is ControlServerState.Connected -> SenderHostUiState(
@@ -135,7 +202,11 @@ class SenderHostManager(context: Context) {
                         requestedConfig = serverState.requestedConfig,
                         lastControlSummary = serverState.lastControlSummary,
                         streamState = stream,
+                        activeSessionMode = activeMode,
                         videoStats = vStats,
+                        settings = settings,
+                        shizukuStatus = shizuku,
+                        lastErrorMessage = err,
                     )
                 }
             }.collect { combined ->
@@ -143,12 +214,16 @@ class SenderHostManager(context: Context) {
             }
         }
 
-        // Automatically notify the car head unit whenever Accessibility permission toggles.
+        // Notify connected car display whenever Accessibility, Shizuku, or DisplayMode readiness changes.
         scope.launch {
-            GlassAccessibilityService.isConnected.collect { enabled ->
+            combine(
+                GlassAccessibilityService.isConnected,
+                shizukuController.status,
+                preferences.settings,
+            ) { _, _, _ -> isTouchControlReady() }.collect { touchReady ->
                 controlServer.pushSenderStatus(
                     streamState = _streamState.value,
-                    accessibilityEnabled = enabled,
+                    accessibilityEnabled = touchReady,
                 )
             }
         }
@@ -157,10 +232,12 @@ class SenderHostManager(context: Context) {
     fun ensureStarted() {
         if (started) {
             refreshNetwork()
+            shizukuController.refreshStatus()
             return
         }
         started = true
         refreshNetwork()
+        shizukuController.refreshStatus()
         networkCallback = networkMonitor.registerChangeCallback { refreshNetwork() }
         networkPollJob = scope.launch {
             while (isActive) {
@@ -177,23 +254,63 @@ class SenderHostManager(context: Context) {
         _networkSnapshot.value = networkMonitor.snapshot()
     }
 
+    fun setDisplayMode(mode: DisplayMode) {
+        _lastErrorMessage.value = null
+        preferences.setDisplayMode(mode)
+    }
+
+    fun setAutoStartOnConnect(enabled: Boolean) {
+        preferences.setAutoStartOnConnect(enabled)
+    }
+
+    fun setCarDisplayDpi(dpi: Int) {
+        preferences.setCarDisplayDpi(dpi)
+        mirrorSession?.applyCarDisplayDpi(dpi)
+    }
+
+    fun startCarDisplaySession() {
+        _lastErrorMessage.value = null
+        if (!shizukuController.isReadyOrBound()) {
+            _lastErrorMessage.value = shizukuController.status.value.label
+            return
+        }
+        ContextCompat.startForegroundService(
+            appContext,
+            GlassCarDisplayService.createStartIntent(appContext),
+        )
+    }
+
+    fun clearError() {
+        _lastErrorMessage.value = null
+    }
+
+    fun reportError(message: String) {
+        _lastErrorMessage.value = message
+    }
+
     fun currentSessionConfig(): ControlPacket.SessionConfig = activeSessionConfig
 
     fun attachMirrorSession(controller: MirrorSessionController) {
         mirrorSession = controller
+        _activeSessionMode.value = controller.activeDisplayMode
+        _lastErrorMessage.value = null
     }
 
     fun detachMirrorSession(controller: MirrorSessionController) {
         if (mirrorSession === controller) {
             mirrorSession = null
+            _activeSessionMode.value = null
+            videoServer.clearCachedStreamState()
+            setStreamState(StreamState.IDLE)
         }
-        videoServer.clearCachedStreamState()
-        setStreamState(StreamState.IDLE)
     }
 
     fun publishVideoPacket(packet: VideoPacket) {
         videoServer.publish(packet)
     }
+
+    fun launchAppOnCarDisplay(packageName: String, className: String): Boolean =
+        mirrorSession?.launchAppOnCarDisplay(packageName, className) == true
 
     fun stopMirroring() {
         mirrorSession?.stopMirroring()
@@ -204,7 +321,7 @@ class SenderHostManager(context: Context) {
         scope.launch {
             controlServer.pushSenderStatus(
                 streamState = state,
-                accessibilityEnabled = GlassAccessibilityService.isConnected.value,
+                accessibilityEnabled = isTouchControlReady(),
             )
         }
     }
@@ -220,6 +337,32 @@ class SenderHostManager(context: Context) {
         discoveryResponder.stop()
         videoServer.stop()
         controlServer.stop()
+        shizukuController.unbind()
+    }
+
+    private fun isTouchControlReady(): Boolean {
+        val active = mirrorSession
+        if (active != null) {
+            return when (active.activeDisplayMode) {
+                DisplayMode.CAR_DISPLAY -> shizukuController.isReadyOrBound()
+                DisplayMode.PHONE_MIRROR -> GlassAccessibilityService.isConnected.value
+            }
+        }
+        return when (preferences.settings.value.displayMode) {
+            DisplayMode.CAR_DISPLAY -> shizukuController.isReadyOrBound()
+            DisplayMode.PHONE_MIRROR -> GlassAccessibilityService.isConnected.value
+        }
+    }
+
+    private fun maybeAutoStartCarDisplay() {
+        val settings = preferences.settings.value
+        if (!settings.autoStartOnConnect) return
+        if (settings.displayMode != DisplayMode.CAR_DISPLAY) return
+        if (mirrorSession != null || _streamState.value == StreamState.STREAMING) return
+        if (!shizukuController.isReadyOrBound()) return
+
+        Log.i(TAG, "Auto-starting native 768x820 Car Display for connected head unit")
+        startCarDisplaySession()
     }
 
     private fun buildDeviceName(): String {
@@ -234,6 +377,7 @@ class SenderHostManager(context: Context) {
     }
 
     companion object {
+        private const val TAG = "GlassSenderHostMgr"
         private const val NETWORK_POLL_INTERVAL_MS = 3_000L
     }
 }

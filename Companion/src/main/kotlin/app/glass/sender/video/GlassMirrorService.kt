@@ -24,11 +24,14 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.IntentCompat
 import app.glass.protocol.ControlPacket
 import app.glass.protocol.DimensionUtils
+import app.glass.protocol.NavAction
 import app.glass.protocol.QualityPreset
 import app.glass.protocol.StreamState
 import app.glass.sender.GlassSenderApplication
 import app.glass.sender.MainActivity
 import app.glass.sender.R
+import app.glass.sender.data.DisplayMode
+import app.glass.sender.touch.GlassAccessibilityService
 
 /**
  * Android 14-16 compliant MediaProjection Foreground Service.
@@ -44,6 +47,8 @@ class GlassMirrorService : Service(), MirrorSessionController {
     private val hostManager by lazy {
         (application as GlassSenderApplication).hostManager
     }
+
+    override val activeDisplayMode: DisplayMode = DisplayMode.PHONE_MIRROR
 
     private var controlThread: HandlerThread? = null
     private var controlHandler: Handler? = null
@@ -159,6 +164,18 @@ class GlassMirrorService : Service(), MirrorSessionController {
             Log.i(TAG, "Applying new SessionConfig: ${config.maxWidth}x${config.maxHeight} @ ${config.targetFps}fps")
             scheduleReconfigure(delayMs = 50L)
         }
+    }
+
+    override fun onTouchEvent(event: ControlPacket.TouchEvent) {
+        GlassAccessibilityService.instance?.onTouchEvent(event)
+    }
+
+    override fun onNavCommand(action: NavAction) {
+        GlassAccessibilityService.instance?.onNavAction(action)
+    }
+
+    override fun onClientDisconnected() {
+        GlassAccessibilityService.instance?.cancelActiveGesture()
     }
 
     override fun stopMirroring() {
@@ -437,7 +454,13 @@ class GlassMirrorService : Service(), MirrorSessionController {
 }
 
 interface MirrorSessionController {
+    val activeDisplayMode: DisplayMode
     fun requestSyncFrame()
     fun applySessionConfig(config: ControlPacket.SessionConfig)
+    fun applyCarDisplayDpi(dpi: Int) {}
+    fun onTouchEvent(event: ControlPacket.TouchEvent)
+    fun onNavCommand(action: NavAction)
+    fun onClientDisconnected() {}
+    fun launchAppOnCarDisplay(packageName: String, className: String): Boolean = false
     fun stopMirroring()
 }

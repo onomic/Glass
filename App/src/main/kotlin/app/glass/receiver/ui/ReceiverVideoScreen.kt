@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface as ComposeSurface
@@ -41,21 +42,27 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInteropFilter
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import app.glass.protocol.ControlPacket
 import app.glass.protocol.CoordinateMapper
+import app.glass.protocol.NavAction
 import app.glass.protocol.VideoRect
 import app.glass.receiver.network.ConnectedSessionInfo
+import app.glass.receiver.touch.VideoTouchForwarder
 import app.glass.receiver.ui.components.GlassIcons
 import app.glass.receiver.ui.theme.GlassColors
 import app.glass.receiver.video.VideoTelemetry
@@ -64,9 +71,12 @@ import kotlin.math.roundToInt
 /**
  * Full-viewport portrait streaming screen for the FYT UIS7862 (768x820 usable viewport).
  *
- * Dynamically aspect-fits the hardware-decoded [SurfaceView] inside the container based on live
- * incoming [VideoTelemetry] dimensions without ever stretching, centered on pure OLED black.
+ * - Dynamically aspect-fits the hardware-decoded [SurfaceView] based on live incoming [VideoTelemetry]
+ *   (in Car Display Mode 768x820, this fills the entire viewport 1:1 edge-to-edge!).
+ * - Captures multi-touch input normalized to [VideoRect] (ignoring black bars, clamping edge drags).
+ * - Provides a sleek collapsible right-edge navigation & session handle clear of the FYT bottom dock.
  */
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun ReceiverVideoScreen(
     session: ConnectedSessionInfo,
@@ -75,6 +85,8 @@ fun ReceiverVideoScreen(
     onSurfaceAvailable: (Surface) -> Unit,
     onSurfaceDestroyed: () -> Unit,
     onVideoRectChanged: (VideoRect) -> Unit,
+    onTouchEvent: (ControlPacket.TouchEvent) -> Unit,
+    onNavAction: (NavAction) -> Unit,
     onRefreshVideo: () -> Unit,
     onOpenSettings: () -> Unit,
     onDisconnect: () -> Unit,
@@ -91,7 +103,7 @@ fun ReceiverVideoScreen(
         val containerHeightPx = with(density) { maxHeight.toPx() }.coerceAtLeast(1f)
 
         val videoW = if (telemetry.videoWidth > 0) telemetry.videoWidth else 768
-        val videoH = if (telemetry.videoHeight > 0) telemetry.videoHeight else 1280
+        val videoH = if (telemetry.videoHeight > 0) telemetry.videoHeight else 820
 
         val videoRect = remember(containerWidthPx, containerHeightPx, videoW, videoH) {
             CoordinateMapper.computeAspectFitRect(
@@ -101,16 +113,34 @@ fun ReceiverVideoScreen(
                 videoHeight = videoH,
             )
         }
+        val latestVideoRect by rememberUpdatedState(videoRect)
+        val latestOnTouch by rememberUpdatedState(onTouchEvent)
+
+        val touchForwarder = remember {
+            VideoTouchForwarder(
+                videoRectProvider = { latestVideoRect },
+                onTouchPacket = { packet -> latestOnTouch(packet) },
+                onAnyTouchDown = {
+                    if (controlsExpanded) {
+                        controlsExpanded = false
+                    }
+                },
+            )
+        }
 
         DisposableEffect(videoRect) {
             onVideoRectChanged(videoRect)
             onDispose {}
         }
 
+        DisposableEffect(Unit) {
+            onDispose { touchForwarder.reset() }
+        }
+
         val widthDp = with(density) { videoRect.width.toDp() }
         val heightDp = with(density) { videoRect.height.toDp() }
 
-        // Aspect-fitted hardware SurfaceView centered cleanly on pure black.
+        // Layer 1: Aspect-fitted hardware SurfaceView centered cleanly on pure black.
         Box(
             modifier = Modifier
                 .offset { IntOffset(videoRect.left.roundToInt(), videoRect.top.roundToInt()) }
@@ -142,6 +172,15 @@ fun ReceiverVideoScreen(
                 },
             )
         }
+
+        // Layer 2: Full-viewport multi-touch capture overlay (mapped 1:1 to videoRect).
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInteropFilter { motionEvent ->
+                    touchForwarder.onMotionEvent(motionEvent)
+                },
+        )
 
         // Calm starting state while awaiting the very first IDR frame
         AnimatedVisibility(
@@ -190,7 +229,7 @@ fun ReceiverVideoScreen(
             }
         }
 
-        // Sleek unobtrusive right-edge collapsible control handle (kept clear of FYT bottom dock)
+        // Layer 3: Sleek unobtrusive right-edge collapsible automotive nav & session handle
         Row(
             modifier = Modifier
                 .align(Alignment.CenterEnd)
@@ -205,17 +244,47 @@ fun ReceiverVideoScreen(
                 Column(
                     modifier = Modifier
                         .padding(end = 8.dp)
-                        .clip(RoundedCornerShape(24.dp))
-                        .background(Color(0xD90B111B))
-                        .border(1.dp, GlassColors.HairlineStrong, RoundedCornerShape(24.dp))
+                        .clip(RoundedCornerShape(26.dp))
+                        .background(Color(0xE00B111B))
+                        .border(1.dp, GlassColors.HairlineStrong, RoundedCornerShape(26.dp))
                         .padding(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     FloatingControlButton(
+                        icon = GlassIcons.Home,
+                        label = "Home",
+                        tint = GlassColors.Accent,
+                        onClick = {
+                            onNavAction(NavAction.HOME)
+                            controlsExpanded = false
+                        },
+                    )
+                    FloatingControlButton(
+                        icon = GlassIcons.ArrowBack,
+                        label = "Back",
+                        tint = GlassColors.TextPrimary,
+                        onClick = { onNavAction(NavAction.BACK) },
+                    )
+                    FloatingControlButton(
+                        icon = GlassIcons.ViewCarousel,
+                        label = "Recents",
+                        tint = GlassColors.TextPrimary,
+                        onClick = {
+                            onNavAction(NavAction.RECENTS)
+                            controlsExpanded = false
+                        },
+                    )
+
+                    HorizontalDivider(
+                        modifier = Modifier.width(34.dp),
+                        color = GlassColors.HairlineStrong,
+                    )
+
+                    FloatingControlButton(
                         icon = GlassIcons.Refresh,
                         label = "Refresh Video",
-                        tint = GlassColors.Accent,
+                        tint = GlassColors.TextSecondary,
                         onClick = {
                             onRefreshVideo()
                             controlsExpanded = false
@@ -224,7 +293,7 @@ fun ReceiverVideoScreen(
                     FloatingControlButton(
                         icon = GlassIcons.Settings,
                         label = "Settings",
-                        tint = GlassColors.TextPrimary,
+                        tint = GlassColors.TextSecondary,
                         onClick = {
                             controlsExpanded = false
                             onOpenSettings()
@@ -245,21 +314,21 @@ fun ReceiverVideoScreen(
             // Minimal frosted glass edge pull-pill
             Box(
                 modifier = Modifier
-                    .width(26.dp)
-                    .height(78.dp)
+                    .width(28.dp)
+                    .height(84.dp)
                     .clip(RoundedCornerShape(14.dp))
-                    .background(Color(0x99111927))
-                    .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(14.dp))
+                    .background(Color(0x9E111927))
+                    .border(1.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(14.dp))
                     .clickable { controlsExpanded = !controlsExpanded },
                 contentAlignment = Alignment.Center,
             ) {
                 Box(
                     modifier = Modifier
                         .width(3.dp)
-                        .height(30.dp)
+                        .height(32.dp)
                         .clip(CircleShape)
                         .background(
-                            if (controlsExpanded) GlassColors.Accent else Color.White.copy(alpha = 0.55f),
+                            if (controlsExpanded) GlassColors.Accent else Color.White.copy(alpha = 0.58f),
                         ),
                 )
             }
@@ -277,7 +346,7 @@ private fun FloatingControlButton(
     ComposeSurface(
         modifier = Modifier.size(54.dp),
         shape = CircleShape,
-        color = GlassColors.CardTop.copy(alpha = 0.9f),
+        color = GlassColors.CardTop.copy(alpha = 0.92f),
         border = BorderStroke(1.dp, GlassColors.Hairline),
         onClick = onClick,
     ) {
@@ -331,7 +400,7 @@ private fun StartingStreamOverlay(peerName: String) {
         }
         Spacer(Modifier.height(14.dp))
         Text(
-            text = "Connecting video…",
+            text = "Connecting display…",
             style = MaterialTheme.typography.titleMedium,
             color = GlassColors.TextPrimary,
         )

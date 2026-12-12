@@ -34,18 +34,16 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import app.glass.sender.ui.components.CompanionIcons
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -57,7 +55,10 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import app.glass.protocol.StreamState
+import app.glass.sender.data.DisplayMode
 import app.glass.sender.network.SenderHostUiState
+import app.glass.sender.shizuku.ShizukuStatus
+import app.glass.sender.ui.components.CompanionIcons
 import app.glass.sender.ui.theme.CompanionColors
 
 data class SenderReadinessState(
@@ -66,27 +67,37 @@ data class SenderReadinessState(
     val batteryUnrestricted: Boolean = false,
     val networkAvailable: Boolean = false,
     val networkLabel: String = "Checking local network…",
-) {
-    val coreReady: Boolean get() = accessibilityEnabled && notificationsGranted
-}
+)
 
 @Composable
 fun SenderDashboardScreen(
     readiness: SenderReadinessState,
     hostState: SenderHostUiState,
-    onStartMirroring: () -> Unit,
-    onStopMirroring: () -> Unit,
+    blackoutActive: Boolean,
+    onBlackoutChange: (Boolean) -> Unit,
+    onSelectDisplayMode: (DisplayMode) -> Unit,
+    onToggleAutoStart: (Boolean) -> Unit,
+    onSelectCarDpi: (Int) -> Unit,
+    onStartSession: () -> Unit,
+    onStopSession: () -> Unit,
+    onConfigureShizuku: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
     onRequestNotifications: () -> Unit,
     onOpenBatterySettings: () -> Unit,
 ) {
-    var blackoutActive by rememberSaveable { mutableStateOf(false) }
-    val isMirroring = hostState.streamState == StreamState.STREAMING
+    val isStreaming = hostState.streamState == StreamState.STREAMING
+    val selectedMode = hostState.settings.displayMode
+    val shizukuReady = hostState.shizukuStatus == ShizukuStatus.READY ||
+        hostState.shizukuStatus == ShizukuStatus.BOUND
+
+    val modeReady = when (selectedMode) {
+        DisplayMode.CAR_DISPLAY -> shizukuReady && readiness.notificationsGranted
+        DisplayMode.PHONE_MIRROR -> readiness.accessibilityEnabled && readiness.notificationsGranted
+    }
 
     val targetAccent = when {
-        hostState.peerConnected -> CompanionColors.Ready
-        isMirroring -> CompanionColors.Ready
-        readiness.coreReady -> CompanionColors.Accent
+        isStreaming || hostState.peerConnected -> CompanionColors.Ready
+        modeReady -> CompanionColors.Accent
         else -> CompanionColors.Caution
     }
     val heroAccent by animateColorAsState(
@@ -115,7 +126,6 @@ fun SenderDashboardScreen(
                 ),
         )
 
-        // Centered responsive column for both folded (1116x2484) and unfolded inner displays
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -178,15 +188,16 @@ fun SenderDashboardScreen(
 
                     StatusBadge(
                         text = when {
+                            isStreaming -> "Live"
                             hostState.peerConnected -> "Car Connected"
-                            readiness.coreReady -> "Ready"
+                            modeReady -> "Ready"
                             else -> "Setup Needed"
                         },
                         dotColor = heroAccent,
                     )
                 }
 
-                // Hero Mirroring & Connection Card
+                // Hero Control & Mode Card
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -198,22 +209,32 @@ fun SenderDashboardScreen(
                         )
                         .border(
                             width = 1.dp,
-                            color = if (hostState.peerConnected) {
+                            color = if (hostState.peerConnected || isStreaming) {
                                 CompanionColors.Ready.copy(alpha = 0.40f)
                             } else {
                                 CompanionColors.Hairline
                             },
                             shape = RoundedCornerShape(28.dp),
                         )
-                        .padding(horizontal = 24.dp, vertical = 28.dp),
+                        .padding(horizontal = 22.dp, vertical = 24.dp),
                 ) {
                     Column(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
+                        // Sleek segmented Display Mode switcher
+                        DisplayModeSegmentedControl(
+                            selected = selectedMode,
+                            enabled = !isStreaming,
+                            onSelect = onSelectDisplayMode,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+
+                        Spacer(Modifier.height(22.dp))
+
                         Box(
                             modifier = Modifier
-                                .size(76.dp)
+                                .size(72.dp)
                                 .clip(CircleShape)
                                 .background(
                                     Brush.radialGradient(
@@ -227,25 +248,29 @@ fun SenderDashboardScreen(
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(
-                                imageVector = if (hostState.peerConnected) {
-                                    CompanionIcons.CastConnected
-                                } else {
-                                    CompanionIcons.Cast
+                                imageVector = when {
+                                    selectedMode == DisplayMode.CAR_DISPLAY -> CompanionIcons.DirectionsCar
+                                    hostState.peerConnected -> CompanionIcons.CastConnected
+                                    else -> CompanionIcons.Cast
                                 },
                                 contentDescription = null,
                                 tint = heroAccent,
-                                modifier = Modifier.size(32.dp),
+                                modifier = Modifier.size(30.dp),
                             )
                         }
 
-                        Spacer(Modifier.height(18.dp))
+                        Spacer(Modifier.height(16.dp))
 
                         Text(
                             text = when {
-                                isMirroring && hostState.videoStats.clientConnected -> "Streaming to Car"
+                                isStreaming && hostState.activeSessionMode == DisplayMode.CAR_DISPLAY ->
+                                    "Car Display Live"
+                                isStreaming && hostState.videoStats.clientConnected ->
+                                    "Streaming to Car"
+                                isStreaming -> "Mirroring Active"
                                 hostState.peerConnected -> hostState.peerName ?: "Car Display"
-                                isMirroring -> "Mirroring Active"
-                                else -> "Project to Your Car"
+                                selectedMode == DisplayMode.CAR_DISPLAY -> "Native Car Display"
+                                else -> "Phone Screen Mirror"
                             },
                             style = MaterialTheme.typography.displaySmall,
                             color = CompanionColors.TextPrimary,
@@ -256,11 +281,13 @@ fun SenderDashboardScreen(
 
                         val vStats = hostState.videoStats
                         val subtitle = when {
-                            isMirroring && vStats.clientConnected && vStats.encodedWidth > 0 -> {
+                            isStreaming && vStats.clientConnected && vStats.encodedWidth > 0 -> {
                                 val mbps = "%.1f".format(vStats.bitrateKbps / 1000f)
                                 "${vStats.encodedWidth}×${vStats.encodedHeight} · ${vStats.fps} fps · $mbps Mbps"
                             }
-                            isMirroring && vStats.encodedWidth > 0 ->
+                            isStreaming && hostState.activeSessionMode == DisplayMode.CAR_DISPLAY ->
+                                "768×820 display running · Safe to turn off phone screen"
+                            isStreaming && vStats.encodedWidth > 0 ->
                                 "Encoding ${vStats.encodedWidth}×${vStats.encodedHeight} · waiting for car display"
                             hostState.peerConnected -> {
                                 val ipPart = hostState.peerIp ?: ""
@@ -269,10 +296,10 @@ fun SenderDashboardScreen(
                                 }.orEmpty()
                                 "Connected ($ipPart)$cfgPart"
                             }
-                            hostState.isListening ->
-                                "Waiting for head unit… join your phone's hotspot or same Wi-Fi."
+                            selectedMode == DisplayMode.CAR_DISPLAY ->
+                                "Runs apps natively at 768×820 with zero black bars — even with your phone screen off."
                             else ->
-                                "Starting Glass Companion network listener…"
+                                "Mirrors your phone's active screen to your head unit."
                         }
 
                         Text(
@@ -282,7 +309,16 @@ fun SenderDashboardScreen(
                             textAlign = TextAlign.Center,
                         )
 
-                        // Live peer activity chip when car is connected
+                        if (hostState.lastErrorMessage != null) {
+                            Spacer(Modifier.height(12.dp))
+                            Text(
+                                text = hostState.lastErrorMessage,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = CompanionColors.Danger,
+                                textAlign = TextAlign.Center,
+                            )
+                        }
+
                         if (hostState.peerConnected) {
                             Spacer(Modifier.height(14.dp))
                             Row(
@@ -311,43 +347,161 @@ fun SenderDashboardScreen(
 
                         Spacer(Modifier.height(22.dp))
 
+                        val startLabel = if (selectedMode == DisplayMode.CAR_DISPLAY) {
+                            "Start Car Display"
+                        } else {
+                            "Start Mirroring"
+                        }
+                        val stopLabel = if (hostState.activeSessionMode == DisplayMode.CAR_DISPLAY) {
+                            "Stop Car Display"
+                        } else {
+                            "Stop Mirroring"
+                        }
+
                         CompanionHeroButton(
-                            text = if (isMirroring) "Stop Mirroring" else "Start Mirroring",
-                            icon = if (isMirroring) CompanionIcons.StopCircle else CompanionIcons.Cast,
-                            active = isMirroring,
-                            onClick = { if (isMirroring) onStopMirroring() else onStartMirroring() },
+                            text = if (isStreaming) stopLabel else startLabel,
+                            icon = if (isStreaming) CompanionIcons.StopCircle else CompanionIcons.Cast,
+                            active = isStreaming,
+                            onClick = { if (isStreaming) onStopSession() else onStartSession() },
                             modifier = Modifier.fillMaxWidth(),
                         )
 
-                        Spacer(Modifier.height(12.dp))
+                        // Dash Blackout Mode (particularly useful for Phone Mirror Mode at night)
+                        if (selectedMode == DisplayMode.PHONE_MIRROR || isStreaming) {
+                            Spacer(Modifier.height(12.dp))
+                            Surface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .defaultMinSize(minHeight = 50.dp),
+                                shape = CircleShape,
+                                color = Color.White.copy(alpha = 0.04f),
+                                border = BorderStroke(1.dp, CompanionColors.Hairline),
+                                onClick = { onBlackoutChange(true) },
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 13.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = CompanionIcons.DarkMode,
+                                        contentDescription = null,
+                                        tint = CompanionColors.TextSecondary,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Spacer(Modifier.width(10.dp))
+                                    Text(
+                                        text = "Dash Blackout Mode",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = CompanionColors.TextPrimary,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
 
-                        // Dash Blackout Mode pill
-                        Surface(
+                // Car Display Preferences (shown cleanly when Car Display Mode is selected)
+                AnimatedVisibility(visible = selectedMode == DisplayMode.CAR_DISPLAY) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            text = "CAR DISPLAY PREFERENCES",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = CompanionColors.TextTertiary,
+                            modifier = Modifier.padding(start = 6.dp),
+                        )
+                        Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .defaultMinSize(minHeight = 52.dp),
-                            shape = CircleShape,
-                            color = Color.White.copy(alpha = 0.04f),
-                            border = BorderStroke(1.dp, CompanionColors.Hairline),
-                            onClick = { blackoutActive = true },
+                                .clip(RoundedCornerShape(24.dp))
+                                .background(
+                                    Brush.verticalGradient(
+                                        colors = listOf(CompanionColors.CardTop, CompanionColors.CardBottom),
+                                    )
+                                )
+                                .border(1.dp, CompanionColors.Hairline, RoundedCornerShape(24.dp)),
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.Center,
-                            ) {
-                                Icon(
-                                    imageVector = CompanionIcons.DarkMode,
-                                    contentDescription = null,
-                                    tint = CompanionColors.TextSecondary,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                                Spacer(Modifier.width(10.dp))
-                                Text(
-                                    text = "Dash Blackout Mode",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = CompanionColors.TextPrimary,
-                                )
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                // Car DPI Scale selector
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 18.dp, vertical = 16.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Text(
+                                        text = "Interface Scale (768×820)",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = CompanionColors.TextPrimary,
+                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        listOf(
+                                            180 to "Compact",
+                                            220 to "Standard",
+                                            260 to "Large",
+                                        ).forEach { (dpi, label) ->
+                                            val selected = hostState.settings.carDisplayDpi == dpi
+                                            Surface(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .defaultMinSize(minHeight = 46.dp),
+                                                shape = CircleShape,
+                                                color = if (selected) CompanionColors.AccentSoft else Color.White.copy(alpha = 0.04f),
+                                                border = BorderStroke(
+                                                    1.dp,
+                                                    if (selected) CompanionColors.Accent else CompanionColors.Hairline,
+                                                ),
+                                                onClick = { onSelectCarDpi(dpi) },
+                                            ) {
+                                                Box(contentAlignment = Alignment.Center) {
+                                                    Text(
+                                                        text = label,
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        color = if (selected) CompanionColors.TextPrimary else CompanionColors.TextSecondary,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                HorizontalDivider(color = CompanionColors.Hairline)
+
+                                // Auto-Start on Connect toggle (OFF by default)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { onToggleAutoStart(!hostState.settings.autoStartOnConnect) }
+                                        .padding(horizontal = 18.dp, vertical = 14.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f).padding(end = 14.dp)) {
+                                        Text(
+                                            text = "Auto-Start on Connect",
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = CompanionColors.TextPrimary,
+                                        )
+                                        Text(
+                                            text = "Automatically launch Car Display when head unit connects",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = CompanionColors.TextSecondary,
+                                        )
+                                    }
+                                    Switch(
+                                        checked = hostState.settings.autoStartOnConnect,
+                                        onCheckedChange = onToggleAutoStart,
+                                        colors = SwitchDefaults.colors(
+                                            checkedThumbColor = Color(0xFF031521),
+                                            checkedTrackColor = CompanionColors.Accent,
+                                            uncheckedThumbColor = CompanionColors.TextSecondary,
+                                            uncheckedTrackColor = CompanionColors.CardElevated,
+                                        ),
+                                    )
+                                }
                             }
                         }
                     }
@@ -374,12 +528,25 @@ fun SenderDashboardScreen(
                 ) {
                     Column(modifier = Modifier.fillMaxWidth()) {
                         ReadinessRow(
+                            icon = CompanionIcons.DirectionsCar,
+                            title = "Shizuku Car Display",
+                            subtitle = hostState.shizukuStatus.label,
+                            ready = shizukuReady,
+                            actionLabel = when (hostState.shizukuStatus) {
+                                ShizukuStatus.PERMISSION_REQUIRED -> "Grant"
+                                ShizukuStatus.NOT_RUNNING -> "Open"
+                                else -> null
+                            },
+                            onClick = if (shizukuReady) null else onConfigureShizuku,
+                        )
+                        HorizontalDivider(color = CompanionColors.Hairline)
+                        ReadinessRow(
                             icon = CompanionIcons.TouchApp,
-                            title = "Touch Control",
+                            title = "Touch Control (Mirror Mode)",
                             subtitle = if (readiness.accessibilityEnabled) {
                                 "Glass Touch Control active"
                             } else {
-                                "Enable Accessibility Service for car touch input"
+                                "Optional · needed only for Phone Mirror Mode"
                             },
                             ready = readiness.accessibilityEnabled,
                             actionLabel = "Enable",
@@ -390,9 +557,9 @@ fun SenderDashboardScreen(
                             icon = CompanionIcons.NotificationsActive,
                             title = "Background Session",
                             subtitle = if (readiness.notificationsGranted) {
-                                "Allowed for uninterrupted Android 16 capture"
+                                "Allowed for uninterrupted Android 16 streaming"
                             } else {
-                                "Allow notifications for mirroring service"
+                                "Allow notifications for foreground service"
                             },
                             ready = readiness.notificationsGranted,
                             actionLabel = "Allow",
@@ -437,7 +604,7 @@ fun SenderDashboardScreen(
                     .background(Color.Black)
                     .pointerInput(Unit) {
                         detectTapGestures(
-                            onDoubleTap = { blackoutActive = false },
+                            onDoubleTap = { onBlackoutChange(false) },
                         )
                     },
                 contentAlignment = Alignment.Center,
@@ -463,6 +630,49 @@ fun SenderDashboardScreen(
                         text = "Double-tap anywhere to wake screen",
                         style = MaterialTheme.typography.bodyMedium,
                         color = Color.White.copy(alpha = 0.20f),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DisplayModeSegmentedControl(
+    selected: DisplayMode,
+    enabled: Boolean,
+    onSelect: (DisplayMode) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier
+            .clip(CircleShape)
+            .background(Color.White.copy(alpha = 0.05f))
+            .border(1.dp, CompanionColors.Hairline, CircleShape)
+            .padding(4.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        DisplayMode.entries.forEach { mode ->
+            val isSelected = mode == selected
+            Surface(
+                modifier = Modifier
+                    .weight(1f)
+                    .defaultMinSize(minHeight = 44.dp),
+                shape = CircleShape,
+                color = if (isSelected) CompanionColors.AccentSoft else Color.Transparent,
+                border = if (isSelected) BorderStroke(1.dp, CompanionColors.Accent.copy(alpha = 0.55f)) else null,
+                enabled = enabled,
+                onClick = { onSelect(mode) },
+            ) {
+                Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 10.dp)) {
+                    Text(
+                        text = mode.title,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = when {
+                            isSelected -> CompanionColors.TextPrimary
+                            enabled -> CompanionColors.TextSecondary
+                            else -> CompanionColors.TextTertiary
+                        },
                     )
                 }
             }
