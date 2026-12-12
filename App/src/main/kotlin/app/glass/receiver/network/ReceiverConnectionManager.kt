@@ -22,6 +22,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -104,6 +106,12 @@ class ReceiverConnectionManager(context: Context) {
     )
     val uiState: StateFlow<ReceiverUiState> = _uiState.asStateFlow()
 
+    // Strict FIFO touch queue so DOWN -> MOVE -> UP packets never reorder across coroutines.
+    private val touchOutboundChannel = Channel<ControlPacket.TouchEvent>(
+        capacity = 128,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var connectionLoopJob: Job? = null
 
@@ -163,6 +171,13 @@ class ReceiverConnectionManager(context: Context) {
                 if (senders.isNotEmpty() && _linkState.value is ReceiverLinkState.Searching) {
                     signalWake()
                 }
+            }
+        }
+
+        // Dedicated FIFO writer for outbound touch packets.
+        scope.launch(Dispatchers.IO) {
+            for (touchPacket in touchOutboundChannel) {
+                controlClient.send(touchPacket)
             }
         }
     }
@@ -286,6 +301,10 @@ class ReceiverConnectionManager(context: Context) {
             controlClient.closeCurrent()
             signalWake()
         }
+    }
+
+    fun sendTouchEvent(event: ControlPacket.TouchEvent) {
+        touchOutboundChannel.trySend(event)
     }
 
     fun sendNavAction(action: NavAction) {

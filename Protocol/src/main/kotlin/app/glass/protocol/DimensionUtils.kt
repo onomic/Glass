@@ -41,4 +41,20 @@ object DimensionUtils {
         val evenHeight = maxOf(2, scaledHeight and 1.inv())
         return VideoSize(width = evenWidth, height = evenHeight)
     }
+
+    /**
+     * Computes the native virtual Car Display resolution matching the head unit's exact
+     * aspect ratio (e.g. 768x820 on Balanced/Sharp, 540x576 on Smooth) with even alignment.
+     */
+    fun computeCarDisplaySize(
+        maxWidth: Int,
+        maxHeight: Int,
+        viewportWidth: Int = GlassConstants.DEFAULT_CAR_VIEWPORT_WIDTH,
+        viewportHeight: Int = GlassConstants.DEFAULT_CAR_VIEWPORT_HEIGHT,
+    ): VideoSize = computeEncodedSize(
+        sourceWidth = viewportWidth,
+        sourceHeight = viewportHeight,
+        maxWidth = maxWidth,
+        maxHeight = maxHeight,
+    )
 }

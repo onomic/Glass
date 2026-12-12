@@ -26,12 +26,16 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import app.glass.protocol.StreamState
+import app.glass.sender.carhome.GlassCarDisplayService
+import app.glass.sender.data.DisplayMode
+import app.glass.sender.shizuku.ShizukuStatus
 import app.glass.sender.touch.GlassAccessibilityService
 import app.glass.sender.ui.SenderDashboardScreen
 import app.glass.sender.ui.SenderReadinessState
@@ -51,7 +55,7 @@ class MainActivity : ComponentActivity() {
             onPermissionUpdated?.invoke()
         }
 
-    // Fresh per-session MediaProjection consent (strictly compliant with Android 14-16).
+    // Fresh per-session MediaProjection consent for Phone Mirror Mode (Android 14-16 compliant).
     private val mediaProjectionLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
             val data = result.data
@@ -75,22 +79,30 @@ class MainActivity : ComponentActivity() {
             val serviceConnected by GlassAccessibilityService.isConnected.collectAsState()
             val hostState by hostManager.uiState.collectAsState()
             var readiness by remember { mutableStateOf(queryReadiness()) }
+            var blackoutActive by rememberSaveable { mutableStateOf(false) }
             val lifecycleOwner = LocalLifecycleOwner.current
 
-            // Hold keep-screen-on while mirroring so Android 15/16 does not lock & kill MediaProjection.
-            val isMirroring = hostState.streamState == StreamState.STREAMING
-            LaunchedEffect(isMirroring) {
-                if (isMirroring) {
+            // Keep screen awake ONLY in Phone Mirror Mode or when Dash Blackout is active.
+            // In Car Display Mode, your phone screen can stay completely off!
+            val keepScreenOn = blackoutActive ||
+                (hostState.streamState == StreamState.STREAMING && hostState.activeSessionMode == DisplayMode.PHONE_MIRROR)
+
+            LaunchedEffect(keepScreenOn, blackoutActive) {
+                if (keepScreenOn) {
                     window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 } else {
                     window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 }
+                val attrs = window.attributes
+                attrs.screenBrightness = if (blackoutActive) 0.01f else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                window.attributes = attrs
             }
 
             DisposableEffect(lifecycleOwner) {
-                val refresh = {
+                val refresh: () -> Unit = {
                     readiness = queryReadiness()
                     hostManager.refreshNetwork()
+                    hostManager.shizukuController.refreshStatus()
                 }
                 onPermissionUpdated = refresh
                 val observer = LifecycleEventObserver { _, event ->
@@ -115,8 +127,20 @@ class MainActivity : ComponentActivity() {
                 SenderDashboardScreen(
                     readiness = effectiveReadiness,
                     hostState = hostState,
-                    onStartMirroring = { requestMediaProjectionCapture() },
-                    onStopMirroring = { stopMirroringSession() },
+                    blackoutActive = blackoutActive,
+                    onBlackoutChange = { blackoutActive = it },
+                    onSelectDisplayMode = { mode ->
+                        hostManager.setDisplayMode(mode)
+                    },
+                    onToggleAutoStart = { enabled ->
+                        hostManager.setAutoStartOnConnect(enabled)
+                    },
+                    onSelectCarDpi = { dpi ->
+                        hostManager.setCarDisplayDpi(dpi)
+                    },
+                    onStartSession = { startSelectedSession(hostState.settings.displayMode) },
+                    onStopSession = { stopAllSessions() },
+                    onConfigureShizuku = { handleShizukuAction(hostState.shizukuStatus) },
                     onOpenAccessibilitySettings = {
                         startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                     },
@@ -133,6 +157,60 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun startSelectedSession(mode: DisplayMode) {
+        when (mode) {
+            DisplayMode.CAR_DISPLAY -> {
+                val status = hostManager.shizukuController.refreshStatus()
+                when (status) {
+                    ShizukuStatus.READY, ShizukuStatus.BOUND -> {
+                        hostManager.startCarDisplaySession()
+                    }
+                    ShizukuStatus.PERMISSION_REQUIRED -> {
+                        hostManager.shizukuController.requestPermission()
+                    }
+                    ShizukuStatus.NOT_RUNNING -> {
+                        openShizukuApp()
+                        Toast.makeText(
+                            this,
+                            "Start Shizuku via Wireless Debugging, then tap Start Car Display",
+                            Toast.LENGTH_LONG,
+                        ).show()
+                    }
+                    ShizukuStatus.NOT_INSTALLED -> {
+                        Toast.makeText(
+                            this,
+                            "Install Shizuku or switch to Phone Mirror Mode",
+                            Toast.LENGTH_LONG,
+                        ).show()
+                    }
+                }
+            }
+
+            DisplayMode.PHONE_MIRROR -> {
+                requestMediaProjectionCapture()
+            }
+        }
+    }
+
+    private fun handleShizukuAction(status: ShizukuStatus) {
+        when (status) {
+            ShizukuStatus.PERMISSION_REQUIRED -> hostManager.shizukuController.requestPermission()
+            ShizukuStatus.NOT_RUNNING, ShizukuStatus.READY, ShizukuStatus.BOUND -> openShizukuApp()
+            ShizukuStatus.NOT_INSTALLED -> {
+                Toast.makeText(this, "Install Shizuku for native 768×820 Car Display Mode", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun openShizukuApp() {
+        val launchIntent = packageManager.getLaunchIntentForPackage("moe.shizuku.privileged.api")
+        if (launchIntent != null) {
+            startActivity(launchIntent)
+        } else {
+            Toast.makeText(this, "Shizuku app not found", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     private fun requestMediaProjectionCapture() {
         val projectionManager = getSystemService(MediaProjectionManager::class.java)
         if (projectionManager == null) {
@@ -142,8 +220,9 @@ class MainActivity : ComponentActivity() {
         mediaProjectionLauncher.launch(projectionManager.createScreenCaptureIntent())
     }
 
-    private fun stopMirroringSession() {
+    private fun stopAllSessions() {
         hostManager.stopMirroring()
+        startService(GlassCarDisplayService.createStopIntent(this))
         startService(GlassMirrorService.createStopIntent(this))
     }
 

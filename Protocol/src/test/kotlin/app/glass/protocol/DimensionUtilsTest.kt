@@ -47,4 +47,23 @@ class DimensionUtilsTest {
         assertEquals(400, size.width)
         assertEquals(702, size.height)
     }
+
+    @Test
+    fun computesExactNativeCarDisplaySizesForPresets() {
+        val balanced = DimensionUtils.computeCarDisplaySize(
+            maxWidth = QualityPreset.BALANCED.maxWidth,
+            maxHeight = QualityPreset.BALANCED.maxHeight,
+        )
+        assertEquals(768, balanced.width)
+        assertEquals(820, balanced.height)
+
+        val smooth = DimensionUtils.computeCarDisplaySize(
+            maxWidth = QualityPreset.SMOOTH.maxWidth,
+            maxHeight = QualityPreset.SMOOTH.maxHeight,
+        )
+        assertEquals(540, smooth.width)
+        assertEquals(576, smooth.height)
+        assertEquals(0, smooth.width % 2)
+        assertEquals(0, smooth.height % 2)
+    }
 }

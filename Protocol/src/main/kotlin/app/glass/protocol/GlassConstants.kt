@@ -26,6 +26,10 @@ object GlassConstants {
     const val HEARTBEAT_INTERVAL_MS: Long = 2_000L
     const val HEARTBEAT_TIMEOUT_MS: Long = 5_000L
     const val TOUCH_MOVE_THROTTLE_MS: Long = 16L // ~60 Hz
+
+    const val DEFAULT_CAR_VIEWPORT_WIDTH: Int = 768
+    const val DEFAULT_CAR_VIEWPORT_HEIGHT: Int = 820
+    const val DEFAULT_CAR_DISPLAY_DPI: Int = 220
 }
 
 /**

@@ -60,6 +60,12 @@ class MainActivity : ComponentActivity() {
                         onVideoRectChanged = { rect ->
                             connectionManager.onVideoRectUpdated(rect)
                         },
+                        onTouchEvent = { touchPacket ->
+                            connectionManager.sendTouchEvent(touchPacket)
+                        },
+                        onNavAction = { action ->
+                            connectionManager.sendNavAction(action)
+                        },
                         onRefreshVideo = {
                             connectionManager.refreshVideoStream()
                         },
