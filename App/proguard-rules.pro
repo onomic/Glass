@@ -1,2 +1,3 @@
-# Keep protocol & Compose classes intact when release minification is enabled later.
+# Preserve shared protocol types & enum names persisted in SharedPreferences
 -keep class app.glass.protocol.** { *; }
+-keep enum app.glass.** { *; }

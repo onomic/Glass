@@ -127,7 +127,7 @@ class VideoTouchForwarder(
                     (now - prevMoveTime) <= LIFT_REBOUND_WINDOW_MS &&
                     hypot((pxX - prevPx.first).toDouble(), (pxY - prevPx.second).toDouble()) < LIFT_REBOUND_MAX_PX
 
-                val finalNorm = if (usePrevNorm) prevNorm!! else rawNorm
+                val finalNorm = if (usePrevNorm) prevNorm else rawNorm
                 onTouchPacket(
                     ControlPacket.TouchEvent(
                         action = TouchAction.UP,
