@@ -5,8 +5,13 @@ import android.net.ConnectivityManager
 import android.os.Build
 import app.glass.protocol.ControlPacket
 import app.glass.protocol.NavAction
+import app.glass.protocol.QualityPreset
 import app.glass.protocol.StreamState
+import app.glass.protocol.VideoPacket
 import app.glass.sender.touch.GlassAccessibilityService
+import app.glass.sender.video.MirrorSessionController
+import app.glass.sender.video.VideoServer
+import app.glass.sender.video.VideoServerStats
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -30,11 +35,12 @@ data class SenderHostUiState(
     val requestedConfig: ControlPacket.SessionConfig? = null,
     val lastControlSummary: String? = null,
     val streamState: StreamState = StreamState.IDLE,
+    val videoStats: VideoServerStats = VideoServerStats(),
 )
 
 /**
  * Process-scoped coordinator owning the Sender's local network monitor,
- * UDP discovery responder, and TCP control server.
+ * UDP discovery responder, TCP control server, and TCP video server.
  */
 class SenderHostManager(context: Context) {
 
@@ -48,7 +54,19 @@ class SenderHostManager(context: Context) {
     private val _networkSnapshot = MutableStateFlow(networkMonitor.snapshot())
     private val _streamState = MutableStateFlow(StreamState.IDLE)
 
+    @Volatile
+    private var activeSessionConfig: ControlPacket.SessionConfig = QualityPreset.BALANCED.toSessionConfig()
+
+    @Volatile
+    private var mirrorSession: MirrorSessionController? = null
+
     private val deviceName: String = buildDeviceName()
+
+    private val videoServer = VideoServer(
+        scope = scope,
+        onClientAttached = { mirrorSession?.requestSyncFrame() },
+        onQueueOverflow = { mirrorSession?.requestSyncFrame() },
+    )
 
     private val controlServer = ControlServer(
         scope = scope,
@@ -56,6 +74,15 @@ class SenderHostManager(context: Context) {
         streamStateProvider = { _streamState.value },
         accessibilityEnabledProvider = { GlassAccessibilityService.isConnected.value },
         listener = object : ControlServerListener {
+            override fun onSessionConfig(config: ControlPacket.SessionConfig) {
+                activeSessionConfig = config
+                mirrorSession?.applySessionConfig(config)
+            }
+
+            override fun onRequestKeyframe() {
+                mirrorSession?.requestSyncFrame()
+            }
+
             override fun onNavCommand(action: NavAction) {
                 // Wired to GlassAccessibilityService.performGlobalAction in Milestone 4.
             }
@@ -81,18 +108,21 @@ class SenderHostManager(context: Context) {
                 controlServer.state,
                 _networkSnapshot,
                 _streamState,
-            ) { serverState, net, stream ->
+                videoServer.stats,
+            ) { serverState, net, stream, vStats ->
                 when (serverState) {
                     ControlServerState.Stopped -> SenderHostUiState(
                         isListening = false,
                         networkSnapshot = net,
                         streamState = stream,
+                        videoStats = vStats,
                     )
 
                     ControlServerState.Listening -> SenderHostUiState(
                         isListening = true,
                         networkSnapshot = net,
                         streamState = stream,
+                        videoStats = vStats,
                     )
 
                     is ControlServerState.Connected -> SenderHostUiState(
@@ -105,6 +135,7 @@ class SenderHostManager(context: Context) {
                         requestedConfig = serverState.requestedConfig,
                         lastControlSummary = serverState.lastControlSummary,
                         streamState = stream,
+                        videoStats = vStats,
                     )
                 }
             }.collect { combined ->
@@ -131,8 +162,6 @@ class SenderHostManager(context: Context) {
         started = true
         refreshNetwork()
         networkCallback = networkMonitor.registerChangeCallback { refreshNetwork() }
-        // Android Hotspot AP activation does not always fire ConnectivityManager callbacks,
-        // so lightly poll interface snapshots to keep the UI and broadcast list fresh.
         networkPollJob = scope.launch {
             while (isActive) {
                 delay(NETWORK_POLL_INTERVAL_MS)
@@ -140,11 +169,34 @@ class SenderHostManager(context: Context) {
             }
         }
         controlServer.start()
+        videoServer.start()
         discoveryResponder.start()
     }
 
     fun refreshNetwork() {
         _networkSnapshot.value = networkMonitor.snapshot()
+    }
+
+    fun currentSessionConfig(): ControlPacket.SessionConfig = activeSessionConfig
+
+    fun attachMirrorSession(controller: MirrorSessionController) {
+        mirrorSession = controller
+    }
+
+    fun detachMirrorSession(controller: MirrorSessionController) {
+        if (mirrorSession === controller) {
+            mirrorSession = null
+        }
+        videoServer.clearCachedStreamState()
+        setStreamState(StreamState.IDLE)
+    }
+
+    fun publishVideoPacket(packet: VideoPacket) {
+        videoServer.publish(packet)
+    }
+
+    fun stopMirroring() {
+        mirrorSession?.stopMirroring()
     }
 
     fun setStreamState(state: StreamState) {
@@ -159,11 +211,14 @@ class SenderHostManager(context: Context) {
 
     fun shutdown() {
         started = false
+        mirrorSession?.stopMirroring()
+        mirrorSession = null
         networkPollJob?.cancel()
         networkPollJob = null
         networkMonitor.unregisterChangeCallback(networkCallback)
         networkCallback = null
         discoveryResponder.stop()
+        videoServer.stop()
         controlServer.stop()
     }
 

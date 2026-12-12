@@ -2,21 +2,26 @@ package app.glass.sender
 
 import android.Manifest
 import android.accessibilityservice.AccessibilityServiceInfo
+import android.app.Activity
 import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityManager
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -31,6 +36,7 @@ import app.glass.sender.touch.GlassAccessibilityService
 import app.glass.sender.ui.SenderDashboardScreen
 import app.glass.sender.ui.SenderReadinessState
 import app.glass.sender.ui.theme.GlassSenderTheme
+import app.glass.sender.video.GlassMirrorService
 
 class MainActivity : ComponentActivity() {
 
@@ -43,6 +49,18 @@ class MainActivity : ComponentActivity() {
     private val notificationPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) {
             onPermissionUpdated?.invoke()
+        }
+
+    // Fresh per-session MediaProjection consent (strictly compliant with Android 14-16).
+    private val mediaProjectionLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            val data = result.data
+            if (result.resultCode == Activity.RESULT_OK && data != null) {
+                val startIntent = GlassMirrorService.createStartIntent(this, result.resultCode, data)
+                ContextCompat.startForegroundService(this, startIntent)
+            } else {
+                Toast.makeText(this, "Screen capture permission cancelled", Toast.LENGTH_SHORT).show()
+            }
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -58,6 +76,16 @@ class MainActivity : ComponentActivity() {
             val hostState by hostManager.uiState.collectAsState()
             var readiness by remember { mutableStateOf(queryReadiness()) }
             val lifecycleOwner = LocalLifecycleOwner.current
+
+            // Hold keep-screen-on while mirroring so Android 15/16 does not lock & kill MediaProjection.
+            val isMirroring = hostState.streamState == StreamState.STREAMING
+            LaunchedEffect(isMirroring) {
+                if (isMirroring) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+            }
 
             DisposableEffect(lifecycleOwner) {
                 val refresh = {
@@ -87,11 +115,8 @@ class MainActivity : ComponentActivity() {
                 SenderDashboardScreen(
                     readiness = effectiveReadiness,
                     hostState = hostState,
-                    onToggleMirroringPreview = { active ->
-                        hostManager.setStreamState(
-                            if (active) StreamState.STREAMING else StreamState.IDLE,
-                        )
-                    },
+                    onStartMirroring = { requestMediaProjectionCapture() },
+                    onStopMirroring = { stopMirroringSession() },
                     onOpenAccessibilitySettings = {
                         startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                     },
@@ -106,6 +131,20 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    private fun requestMediaProjectionCapture() {
+        val projectionManager = getSystemService(MediaProjectionManager::class.java)
+        if (projectionManager == null) {
+            Toast.makeText(this, "Screen capture unavailable on this device", Toast.LENGTH_SHORT).show()
+            return
+        }
+        mediaProjectionLauncher.launch(projectionManager.createScreenCaptureIntent())
+    }
+
+    private fun stopMirroringSession() {
+        hostManager.stopMirroring()
+        startService(GlassMirrorService.createStopIntent(this))
     }
 
     private fun queryReadiness(): SenderReadinessState {

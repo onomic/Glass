@@ -74,7 +74,8 @@ data class SenderReadinessState(
 fun SenderDashboardScreen(
     readiness: SenderReadinessState,
     hostState: SenderHostUiState,
-    onToggleMirroringPreview: (Boolean) -> Unit,
+    onStartMirroring: () -> Unit,
+    onStopMirroring: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
     onRequestNotifications: () -> Unit,
     onOpenBatterySettings: () -> Unit,
@@ -241,8 +242,9 @@ fun SenderDashboardScreen(
 
                         Text(
                             text = when {
+                                isMirroring && hostState.videoStats.clientConnected -> "Streaming to Car"
                                 hostState.peerConnected -> hostState.peerName ?: "Car Display"
-                                isMirroring -> "Mirroring Armed"
+                                isMirroring -> "Mirroring Active"
                                 else -> "Project to Your Car"
                             },
                             style = MaterialTheme.typography.displaySmall,
@@ -252,7 +254,14 @@ fun SenderDashboardScreen(
 
                         Spacer(Modifier.height(8.dp))
 
+                        val vStats = hostState.videoStats
                         val subtitle = when {
+                            isMirroring && vStats.clientConnected && vStats.encodedWidth > 0 -> {
+                                val mbps = "%.1f".format(vStats.bitrateKbps / 1000f)
+                                "${vStats.encodedWidth}×${vStats.encodedHeight} · ${vStats.fps} fps · $mbps Mbps"
+                            }
+                            isMirroring && vStats.encodedWidth > 0 ->
+                                "Encoding ${vStats.encodedWidth}×${vStats.encodedHeight} · waiting for car display"
                             hostState.peerConnected -> {
                                 val ipPart = hostState.peerIp ?: ""
                                 val cfgPart = hostState.requestedConfig?.let {
@@ -306,7 +315,7 @@ fun SenderDashboardScreen(
                             text = if (isMirroring) "Stop Mirroring" else "Start Mirroring",
                             icon = if (isMirroring) CompanionIcons.StopCircle else CompanionIcons.Cast,
                             active = isMirroring,
-                            onClick = { onToggleMirroringPreview(!isMirroring) },
+                            onClick = { if (isMirroring) onStopMirroring() else onStartMirroring() },
                             modifier = Modifier.fillMaxWidth(),
                         )
 
