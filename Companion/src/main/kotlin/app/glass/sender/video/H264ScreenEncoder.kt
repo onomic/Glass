@@ -14,7 +14,12 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Hardware H.264 (video/avc) MediaCodec screen encoder using Surface input.
- * Configured for low-latency mirroring with periodic frame repeat and on-demand IDR sync.
+ *
+ * Tuned for crisp fast motion over local phone hotspot:
+ * - Prefers H.264 High/Main profile (CABAC) with automatic Baseline fallback.
+ * - Uses 8-second I-frame interval so fast-scrolling P-frames aren't starved by frequent I-frames,
+ *   paired with instant on-demand `requestSyncFrame()` on connect/resume/recovery.
+ * - Uses VBR bitrate mode with zero B-frames and realtime priority.
  */
 class H264ScreenEncoder(
     val width: Int,
@@ -47,7 +52,6 @@ class H264ScreenEncoder(
         inputSurface = surface
         running.set(true)
 
-        // Emit VIDEO_META immediately before any CSD or frame buffers.
         onPacket(
             VideoPacket.Meta(
                 VideoMeta(
@@ -105,17 +109,44 @@ class H264ScreenEncoder(
     }
 
     private fun configureWithFallback(encoder: MediaCodec) {
-        val preferredFormat = buildFormat(includeLowLatencyHints = true)
-        try {
-            encoder.configure(preferredFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        } catch (e: Exception) {
-            Log.w(TAG, "Encoder rejected low-latency hints (${e.message}); retrying standard format")
-            val fallbackFormat = buildFormat(includeLowLatencyHints = false)
-            encoder.configure(fallbackFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        val candidates = listOf(
+            // 1. High Profile (CABAC) + low-latency + VBR
+            buildFormat(
+                profile = MediaCodecInfo.CodecProfileLevel.AVCProfileHigh,
+                level = MediaCodecInfo.CodecProfileLevel.AVCLevel41,
+                includeLowLatencyHints = true,
+            ),
+            // 2. Main Profile (CABAC) + low-latency + VBR
+            buildFormat(
+                profile = MediaCodecInfo.CodecProfileLevel.AVCProfileMain,
+                level = MediaCodecInfo.CodecProfileLevel.AVCLevel41,
+                includeLowLatencyHints = true,
+            ),
+            // 3. Default profile + low-latency hints
+            buildFormat(profile = null, level = null, includeLowLatencyHints = true),
+            // 4. Universal baseline fallback
+            buildFormat(profile = null, level = null, includeLowLatencyHints = false),
+        )
+
+        var lastError: Exception? = null
+        for ((idx, format) in candidates.withIndex()) {
+            try {
+                encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                Log.i(TAG, "Configured H.264 encoder with profile tier ${idx + 1}")
+                return
+            } catch (e: Exception) {
+                lastError = e
+                Log.d(TAG, "Encoder format tier ${idx + 1} rejected (${e.message})")
+            }
         }
+        throw lastError ?: IllegalStateException("Unable to configure H.264 encoder")
     }
 
-    private fun buildFormat(includeLowLatencyHints: Boolean): MediaFormat {
+    private fun buildFormat(
+        profile: Int?,
+        level: Int?,
+        includeLowLatencyHints: Boolean,
+    ): MediaFormat {
         return MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
             setInteger(
                 MediaFormat.KEY_COLOR_FORMAT,
@@ -124,11 +155,19 @@ class H264ScreenEncoder(
             setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, I_FRAME_INTERVAL_SEC)
-            // Repeat last frame every 100ms when screen is static so newly attached Receivers get frames immediately.
             setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, REPEAT_FRAME_AFTER_US)
 
+            if (profile != null && level != null) {
+                setInteger(MediaFormat.KEY_PROFILE, profile)
+                setInteger(MediaFormat.KEY_LEVEL, level)
+            }
+
             if (includeLowLatencyHints) {
-                setInteger(MediaFormat.KEY_PRIORITY, 0) // Realtime priority
+                setInteger(
+                    MediaFormat.KEY_BITRATE_MODE,
+                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR,
+                )
+                setInteger(MediaFormat.KEY_PRIORITY, 0)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
                 }
@@ -213,7 +252,7 @@ class H264ScreenEncoder(
 
     companion object {
         private const val TAG = "GlassH264Encoder"
-        private const val I_FRAME_INTERVAL_SEC = 1
+        private const val I_FRAME_INTERVAL_SEC = 8
         private const val REPEAT_FRAME_AFTER_US = 100_000L
         private const val DEQUEUE_TIMEOUT_US = 20_000L
     }

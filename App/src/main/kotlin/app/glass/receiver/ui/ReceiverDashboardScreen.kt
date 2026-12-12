@@ -58,9 +58,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import app.glass.protocol.CarLayoutMode
 import app.glass.protocol.NavAction
 import app.glass.protocol.QualityPreset
 import app.glass.protocol.StreamState
+import app.glass.receiver.data.NavBarMode
 import app.glass.receiver.network.ConnectedSessionInfo
 import app.glass.receiver.network.DiscoveredSender
 import app.glass.receiver.network.ReceiverLinkState
@@ -79,6 +81,8 @@ fun ReceiverDashboardScreen(
     onToggleAutoConnect: (Boolean) -> Unit,
     onToggleStatsHud: (Boolean) -> Unit,
     onSelectPreset: (QualityPreset) -> Unit,
+    onSelectNavBarMode: (NavBarMode) -> Unit,
+    onSelectCarLayoutMode: (CarLayoutMode) -> Unit,
     onManualIpChange: (String) -> Unit,
     onSendNavAction: (NavAction) -> Unit,
     onRequestKeyframe: () -> Unit,
@@ -130,18 +134,25 @@ fun ReceiverDashboardScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 24.dp, vertical = 20.dp),
+                // Extra right-edge padding keeps interactive buttons safely away from right-edge touch dead-zone.
+                .padding(start = 22.dp, end = 40.dp, top = 20.dp, bottom = 20.dp),
             verticalArrangement = Arrangement.SpaceBetween,
         ) {
-            // Top cockpit bar
+            // Top cockpit bar: Settings placed on the LEFT for effortless reach & right-edge dead-zone safety
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    GlassWordmarkBadge()
+                    GlassCircularIconButton(
+                        icon = GlassIcons.Settings,
+                        contentDescription = "Settings",
+                        onClick = { showSettingsSheet = true },
+                    )
                     Spacer(Modifier.width(12.dp))
+                    GlassWordmarkBadge()
+                    Spacer(Modifier.width(10.dp))
                     Text(
                         text = "Glass",
                         style = MaterialTheme.typography.headlineMedium,
@@ -149,19 +160,11 @@ fun ReceiverDashboardScreen(
                     )
                 }
 
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    GlassStatusPill(
-                        label = statusLabel,
-                        dotColor = statusColor,
-                        pulse = isActiveSearch,
-                    )
-                    Spacer(Modifier.width(12.dp))
-                    GlassCircularIconButton(
-                        icon = GlassIcons.Settings,
-                        contentDescription = "Settings",
-                        onClick = { showSettingsSheet = true },
-                    )
-                }
+                GlassStatusPill(
+                    label = statusLabel,
+                    dotColor = statusColor,
+                    pulse = isActiveSearch,
+                )
             }
 
             // Center hero stage
@@ -256,6 +259,10 @@ fun ReceiverDashboardScreen(
         ReceiverSettingsSheet(
             selectedPreset = uiState.settings.qualityPreset,
             onSelectPreset = onSelectPreset,
+            selectedNavBarMode = uiState.settings.navBarMode,
+            onSelectNavBarMode = onSelectNavBarMode,
+            selectedCarLayoutMode = uiState.settings.carLayoutMode,
+            onSelectCarLayoutMode = onSelectCarLayoutMode,
             autoConnect = uiState.settings.autoConnect,
             onToggleAutoConnect = onToggleAutoConnect,
             showStatsHud = uiState.settings.showStatsHud,
@@ -713,6 +720,10 @@ private fun CockpitBeaconOrb(
 internal fun ReceiverSettingsSheet(
     selectedPreset: QualityPreset,
     onSelectPreset: (QualityPreset) -> Unit,
+    selectedNavBarMode: NavBarMode,
+    onSelectNavBarMode: (NavBarMode) -> Unit,
+    selectedCarLayoutMode: CarLayoutMode,
+    onSelectCarLayoutMode: (CarLayoutMode) -> Unit,
     autoConnect: Boolean,
     onToggleAutoConnect: (Boolean) -> Unit,
     showStatsHud: Boolean,
@@ -737,7 +748,8 @@ internal fun ReceiverSettingsSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 24.dp)
+                // Extra right padding keeps switches and selection rows well clear of right-edge touch dead-zone.
+                .padding(start = 22.dp, end = 44.dp)
                 .padding(bottom = 32.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp),
         ) {
@@ -746,6 +758,89 @@ internal fun ReceiverSettingsSheet(
                 style = MaterialTheme.typography.headlineMedium,
                 color = GlassColors.TextPrimary,
             )
+
+            // Navigation Bar Style selector (Floating Pill / Left Driver Dock / No Bar)
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "NAVIGATION BAR",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = GlassColors.TextTertiary,
+                )
+                NavBarMode.entries.forEach { mode ->
+                    val selected = mode == selectedNavBarMode
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = 58.dp),
+                        shape = RoundedCornerShape(18.dp),
+                        color = if (selected) GlassColors.AccentSoft else GlassColors.CardTop,
+                        border = BorderStroke(
+                            width = if (selected) 1.5.dp else 1.dp,
+                            color = if (selected) GlassColors.Accent else GlassColors.Hairline,
+                        ),
+                        onClick = { onSelectNavBarMode(mode) },
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 18.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                                Text(
+                                    text = mode.displayName,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = GlassColors.TextPrimary,
+                                )
+                                Text(
+                                    text = mode.subtitle,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = GlassColors.TextSecondary,
+                                )
+                            }
+                            SelectionRadioDot(selected = selected)
+                        }
+                    }
+                }
+            }
+
+            // Car Display Split Layout selector (Full / 50-50 / 60-40)
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "CAR DISPLAY LAYOUT",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = GlassColors.TextTertiary,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    CarLayoutMode.entries.forEach { layout ->
+                        val selected = layout == selectedCarLayoutMode
+                        Surface(
+                            modifier = Modifier
+                                .weight(1f)
+                                .defaultMinSize(minHeight = 54.dp),
+                            shape = RoundedCornerShape(16.dp),
+                            color = if (selected) GlassColors.AccentSoft else GlassColors.CardTop,
+                            border = BorderStroke(
+                                width = if (selected) 1.5.dp else 1.dp,
+                                color = if (selected) GlassColors.Accent else GlassColors.Hairline,
+                            ),
+                            onClick = { onSelectCarLayoutMode(layout) },
+                        ) {
+                            Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 8.dp)) {
+                                Text(
+                                    text = layout.shortLabel,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = if (selected) GlassColors.TextPrimary else GlassColors.TextSecondary,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
 
             // Video quality cards
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -948,6 +1043,31 @@ internal fun ReceiverSettingsSheet(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun SelectionRadioDot(selected: Boolean) {
+    Box(
+        modifier = Modifier
+            .size(22.dp)
+            .clip(CircleShape)
+            .border(
+                width = 2.dp,
+                color = if (selected) GlassColors.Accent else GlassColors.TextTertiary,
+                shape = CircleShape,
+            )
+            .padding(4.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (selected) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(CircleShape)
+                    .background(GlassColors.Accent),
+            )
         }
     }
 }

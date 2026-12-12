@@ -14,9 +14,12 @@ import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import app.glass.protocol.CarLayoutMode
 import app.glass.protocol.ControlPacket
 import app.glass.protocol.DimensionUtils
+import app.glass.protocol.GlassConstants
 import app.glass.protocol.NavAction
+import app.glass.protocol.SplitLayoutSpec
 import app.glass.protocol.StreamState
 import app.glass.sender.GlassSenderApplication
 import app.glass.sender.MainActivity
@@ -26,6 +29,8 @@ import app.glass.sender.shizuku.IGlassShellService
 import app.glass.sender.touch.CarDisplayInputInjector
 import app.glass.sender.video.H264ScreenEncoder
 import app.glass.sender.video.MirrorSessionController
+import app.glass.sender.video.SplitScreenGlCompositor
+import app.glass.sender.video.VisualPane
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -37,12 +42,11 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 /**
- * Foreground Service managing the native 768x820 automotive virtual display via Shizuku.
+ * Foreground Service powering native Car Display Mode (Full, 50/50 Split, and 60/40 Split)
+ * via Shizuku multi-slot VirtualDisplays + zero-copy OpenGL ES 2.0 side-by-side compositing.
  *
- * Completely independent of the phone's physical screen (cover/unfolded/off):
- * creates a trusted 768x820 VirtualDisplay feeding [H264ScreenEncoder] directly,
- * launches [GlassCarHomeActivity] onto that display, and injects multi-touch & nav
- * events directly into the virtual displayId via [CarDisplayInputInjector].
+ * Switching between Full, 50/50, 60/40, and Swap Panes resizes the existing VirtualDisplays
+ * live in-place without restarting running apps or dropping navigation.
  */
 class GlassCarDisplayService : Service(), MirrorSessionController {
 
@@ -59,25 +63,39 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
     private var shellService: IGlassShellService? = null
 
     @Volatile
-    private var virtualDisplayId: Int = -1
+    private var slot0DisplayId: Int = -1
+
+    @Volatile
+    private var slot1DisplayId: Int = -1
 
     @Volatile
     private var encoder: H264ScreenEncoder? = null
 
     @Volatile
-    private var activeWidth: Int = 768
+    private var compositor: SplitScreenGlCompositor? = null
 
     @Volatile
-    private var activeHeight: Int = 820
-
-    @Volatile
-    private var currentDpi: Int = 220
-
-    @Volatile
-    private var appliedDpi: Int = -1
+    private var currentSpec: SplitLayoutSpec = DimensionUtils.computeSplitLayoutSpec(
+        canvasWidth = GlassConstants.DEFAULT_CAR_VIEWPORT_WIDTH,
+        canvasHeight = GlassConstants.DEFAULT_CAR_VIEWPORT_HEIGHT,
+        layoutMode = CarLayoutMode.FULL,
+    )
 
     @Volatile
     private var currentConfig: ControlPacket.SessionConfig? = null
+
+    @Volatile
+    private var currentLayoutConfig: ControlPacket.LayoutConfig = ControlPacket.LayoutConfig(
+        layoutMode = CarLayoutMode.FULL,
+        viewportWidth = GlassConstants.DEFAULT_CAR_VIEWPORT_WIDTH,
+        viewportHeight = GlassConstants.DEFAULT_CAR_VIEWPORT_HEIGHT,
+    )
+
+    @Volatile
+    private var currentFullDpi: Int = GlassConstants.DEFAULT_CAR_DISPLAY_DPI
+
+    @Volatile
+    private var swapped: Boolean = false
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var reconfigureJob: Job? = null
@@ -86,7 +104,9 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
         CarDisplayInputInjector(
             appPackageName = packageName,
             shellServiceProvider = { shellService },
-            displayDimensionsProvider = { activeWidth to activeHeight },
+            layoutSpecProvider = { currentSpec },
+            displayIdForPaneProvider = { pane -> resolveDisplayIdForVisualPane(pane) },
+            onActivePaneChanged = { pane -> compositor?.setActiveVisualPane(pane) },
         )
     }
 
@@ -122,24 +142,46 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
 
     override fun onDestroy() {
         serviceScope.cancel()
-        tearDownSync()
+        tearDownLocked()
         super.onDestroy()
     }
 
     override fun requestSyncFrame() {
         encoder?.requestSyncFrame()
+        // Push one fresh GL swap so Qualcomm Surface encoders emit an instant IDR even on static UI.
+        compositor?.triggerRedraw()
     }
 
     override fun applySessionConfig(config: ControlPacket.SessionConfig) {
         if (config == currentConfig) return
         currentConfig = config
-        scheduleReconfigure()
+        scheduleUpdate()
+    }
+
+    override fun applyLayoutConfig(config: ControlPacket.LayoutConfig) {
+        if (config == currentLayoutConfig) return
+        currentLayoutConfig = config
+        if (!config.layoutMode.isSplit) {
+            swapped = false
+            inputInjector.setActivePane(VisualPane.LEFT)
+        }
+        scheduleUpdate()
+    }
+
+    override fun swapPanes() {
+        serviceScope.launch {
+            pipelineMutex.withLock {
+                if (!currentSpec.isSplit || slot1DisplayId <= 0) return@withLock
+                swapped = !swapped
+                applyLayoutInPlaceLocked()
+            }
+        }
     }
 
     override fun applyCarDisplayDpi(dpi: Int) {
-        if (dpi == currentDpi) return
-        currentDpi = dpi
-        scheduleReconfigure()
+        if (dpi == currentFullDpi) return
+        currentFullDpi = dpi
+        scheduleUpdate()
     }
 
     override fun onTouchEvent(event: ControlPacket.TouchEvent) {
@@ -154,17 +196,30 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
         inputInjector.cancelAllPointers()
     }
 
-    override fun launchAppOnCarDisplay(packageName: String, className: String): Boolean {
+    override fun launchAppOnCarDisplay(packageName: String, className: String, targetDisplayId: Int): Boolean {
         val svc = shellService ?: return false
-        val id = virtualDisplayId
+        val id = when {
+            targetDisplayId > 0 -> targetDisplayId
+            else -> resolveDisplayIdForVisualPane(inputInjector.activeVisualPane)
+        }
         if (id <= 0) return false
+        val isCarHome = className == GlassCarHomeActivity::class.java.name
         return runCatching {
-            svc.launchActivityOnDisplay(packageName, className, id)
+            svc.launchActivityOnDisplay(packageName, className, id, isCarHome)
         }.getOrDefault(false)
     }
 
     override fun stopMirroring() {
         serviceScope.launch { stopAndFinish() }
+    }
+
+    private fun resolveDisplayIdForVisualPane(pane: VisualPane): Int {
+        if (!currentSpec.isSplit) return slot0DisplayId
+        val slot = when (pane) {
+            VisualPane.LEFT -> if (!swapped) SLOT_PRIMARY else SLOT_SECONDARY
+            VisualPane.RIGHT -> if (!swapped) SLOT_SECONDARY else SLOT_PRIMARY
+        }
+        return if (slot == SLOT_PRIMARY) slot0DisplayId else slot1DisplayId
     }
 
     private fun enterForeground(): Boolean {
@@ -198,55 +253,75 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
         acquireWakeLock()
 
         val cfg = hostManager.currentSessionConfig()
+        val layoutCfg = hostManager.currentLayoutConfig()
         currentConfig = cfg
-        currentDpi = hostManager.preferences.settings.value.carDisplayDpi
+        currentLayoutConfig = layoutCfg
+        currentFullDpi = hostManager.preferences.settings.value.carDisplayDpi
+        swapped = false
 
-        val size = DimensionUtils.computeCarDisplaySize(
-            maxWidth = cfg.maxWidth,
-            maxHeight = cfg.maxHeight,
-        )
-        activeWidth = size.width
-        activeHeight = size.height
+        val spec = computeSpec(cfg, layoutCfg, currentFullDpi)
+        currentSpec = spec
 
         try {
             val newEncoder = H264ScreenEncoder(
-                width = size.width,
-                height = size.height,
+                width = spec.canvasWidth,
+                height = spec.canvasHeight,
                 fps = cfg.targetFps,
                 bitrateBps = cfg.bitrateBps,
                 rotationDegrees = 0,
                 onPacket = { packet -> hostManager.publishVideoPacket(packet) },
-                onError = { scheduleReconfigure() },
+                onError = { scheduleUpdate() },
             )
-            val surface = newEncoder.start()
+            val encoderInputSurface = newEncoder.start()
             encoder = newEncoder
 
-            val displayId = svc.createCarDisplay(
-                CAR_DISPLAY_NAME,
-                size.width,
-                size.height,
-                currentDpi,
-                surface,
+            val glComp = SplitScreenGlCompositor(encoderInputSurface, spec)
+            val (surface0, surface1) = glComp.start()
+            compositor = glComp
+
+            // Create Slot 0 (Primary / Left) VirtualDisplay
+            val slot0W = spec.leftWidth
+            val id0 = svc.createSlotDisplay(
+                SLOT_PRIMARY,
+                "GlassCarPrimary",
+                slot0W,
+                spec.canvasHeight,
+                spec.leftDpi,
+                surface0,
             )
-            if (displayId <= 0) {
-                throw IllegalStateException("Shizuku createCarDisplay failed (displayId=$displayId)")
+            if (id0 <= 0) {
+                throw IllegalStateException("Shizuku createSlotDisplay(0) failed (displayId=$id0)")
             }
-            virtualDisplayId = displayId
-            appliedDpi = currentDpi
+            slot0DisplayId = id0
+
+            // If starting directly in Split Mode, also spin up Slot 1 (Secondary / Right)
+            if (spec.isSplit) {
+                val id1 = svc.createSlotDisplay(
+                    SLOT_SECONDARY,
+                    "GlassCarSecondary",
+                    spec.rightWidth,
+                    spec.canvasHeight,
+                    spec.rightDpi,
+                    surface1,
+                )
+                slot1DisplayId = id1
+            }
 
             hostManager.attachMirrorSession(this)
             hostManager.setStreamState(StreamState.STREAMING)
 
-            // Launch Glass Car Home directly onto the native 768x820 virtual display.
             delay(120L)
-            val launched = svc.launchActivityOnDisplay(
-                packageName,
-                GlassCarHomeActivity::class.java.name,
-                displayId,
-            )
+            svc.launchActivityOnDisplay(packageName, GlassCarHomeActivity::class.java.name, id0, true)
+            if (spec.isSplit && slot1DisplayId > 0) {
+                delay(80L)
+                svc.launchActivityOnDisplay(packageName, GlassCarHomeActivity::class.java.name, slot1DisplayId, true)
+            }
+            glComp.triggerRedraw()
+
             Log.i(
                 TAG,
-                "Car Display started id=$displayId (${size.width}x${size.height} @ ${currentDpi}dpi, homeLaunched=$launched)",
+                "Car Display started: ${spec.canvasWidth}x${spec.canvasHeight} mode=${spec.layoutMode} " +
+                    "(slot0=$slot0DisplayId, slot1=$slot1DisplayId)",
             )
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start Car Display pipeline: ${e.message}", e)
@@ -255,70 +330,151 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
         }
     }
 
-    private fun scheduleReconfigure() {
+    private fun scheduleUpdate() {
         reconfigureJob?.cancel()
         reconfigureJob = serviceScope.launch {
-            delay(120L)
-            reconfigureLocked()
+            delay(80L)
+            updatePipelineLocked()
         }
     }
 
-    private suspend fun reconfigureLocked(): Unit = pipelineMutex.withLock {
+    private suspend fun updatePipelineLocked(): Unit = pipelineMutex.withLock {
         val svc = shellService ?: return@withLock
-        if (virtualDisplayId <= 0) return@withLock
+        if (slot0DisplayId <= 0) return@withLock
 
         val cfg = currentConfig ?: hostManager.currentSessionConfig()
-        val size = DimensionUtils.computeCarDisplaySize(
-            maxWidth = cfg.maxWidth,
-            maxHeight = cfg.maxHeight,
-        )
-
+        val nextSpec = computeSpec(cfg, currentLayoutConfig, currentFullDpi)
         val currentEnc = encoder
-        val unchanged = currentEnc != null &&
-            currentEnc.width == size.width &&
-            currentEnc.height == size.height &&
-            currentEnc.fps == cfg.targetFps &&
-            currentEnc.bitrateBps == cfg.bitrateBps &&
-            activeWidth == size.width &&
-            activeHeight == size.height &&
-            appliedDpi == currentDpi
-        if (unchanged) {
+
+        val needsEncoderRebuild = currentEnc == null ||
+            currentEnc.width != nextSpec.canvasWidth ||
+            currentEnc.height != nextSpec.canvasHeight ||
+            currentEnc.fps != cfg.targetFps ||
+            currentEnc.bitrateBps != cfg.bitrateBps
+
+        currentSpec = nextSpec
+
+        if (!needsEncoderRebuild) {
+            // Fast path: live layout/split/DPI change with ZERO encoder interruption!
+            applyLayoutInPlaceLocked()
             return@withLock
         }
 
-        activeWidth = size.width
-        activeHeight = size.height
-
+        // Canvas dimensions or bitrate/FPS changed: rebuild encoder + GL compositor while keeping apps alive!
+        Log.i(
+            TAG,
+            "Rebuilding Car Display encoder -> ${nextSpec.canvasWidth}x${nextSpec.canvasHeight} " +
+                "@ ${cfg.targetFps}fps, ${cfg.bitrateBps / 1000}kbps",
+        )
         try {
+            compositor?.release()
+            compositor = null
             currentEnc?.stop()
             encoder = null
 
             val nextEncoder = H264ScreenEncoder(
-                width = size.width,
-                height = size.height,
+                width = nextSpec.canvasWidth,
+                height = nextSpec.canvasHeight,
                 fps = cfg.targetFps,
                 bitrateBps = cfg.bitrateBps,
                 rotationDegrees = 0,
                 onPacket = { packet -> hostManager.publishVideoPacket(packet) },
-                onError = { scheduleReconfigure() },
+                onError = { scheduleUpdate() },
             )
-            val nextSurface = nextEncoder.start()
+            val nextEncSurface = nextEncoder.start()
             encoder = nextEncoder
 
-            val resized = svc.resizeCarDisplay(size.width, size.height, currentDpi, nextSurface)
-            if (!resized) {
-                Log.w(TAG, "resizeCarDisplay returned false; recreating display")
-                val id = svc.createCarDisplay(CAR_DISPLAY_NAME, size.width, size.height, currentDpi, nextSurface)
-                virtualDisplayId = id
-                if (id > 0) {
-                    svc.launchActivityOnDisplay(packageName, GlassCarHomeActivity::class.java.name, id)
-                }
-            }
-            appliedDpi = currentDpi
+            val nextComp = SplitScreenGlCompositor(nextEncSurface, nextSpec)
+            nextComp.start()
+            compositor = nextComp
+
+            applyLayoutInPlaceLocked()
         } catch (e: Exception) {
-            Log.e(TAG, "Car Display reconfigure error: ${e.message}", e)
+            Log.e(TAG, "Car Display rebuild failed: ${e.message}", e)
             stopAndFinishUnlocked()
         }
+    }
+
+    private suspend fun applyLayoutInPlaceLocked() {
+        val svc = shellService ?: return
+        val comp = compositor ?: return
+        val spec = currentSpec
+        val s0 = comp.slot0Surface ?: return
+        val s1 = comp.slot1Surface ?: return
+
+        val slot0W = if (!spec.isSplit || !swapped) spec.leftWidth else spec.rightWidth
+        val slot0Dpi = if (!spec.isSplit || !swapped) spec.leftDpi else spec.rightDpi
+
+        val slot1W = if (!swapped) spec.rightWidth else spec.leftWidth
+        val slot1Dpi = if (!swapped) spec.rightDpi else spec.leftDpi
+
+        comp.updateLayout(spec, swapped, inputInjector.activeVisualPane)
+
+        // Resize Slot 0 in place (preserves running Google Maps / primary app!)
+        val resized0 = svc.resizeSlotDisplay(SLOT_PRIMARY, slot0W, spec.canvasHeight, slot0Dpi, s0)
+        if (!resized0) {
+            val id0 = svc.createSlotDisplay(SLOT_PRIMARY, "GlassCarPrimary", slot0W, spec.canvasHeight, slot0Dpi, s0)
+            slot0DisplayId = id0
+            if (id0 > 0) {
+                svc.launchActivityOnDisplay(packageName, GlassCarHomeActivity::class.java.name, id0, true)
+            }
+        }
+
+        if (spec.isSplit) {
+            if (slot1DisplayId <= 0) {
+                val id1 = svc.createSlotDisplay(
+                    SLOT_SECONDARY,
+                    "GlassCarSecondary",
+                    slot1W,
+                    spec.canvasHeight,
+                    slot1Dpi,
+                    s1,
+                )
+                slot1DisplayId = id1
+                if (id1 > 0) {
+                    delay(100L)
+                    svc.launchActivityOnDisplay(packageName, GlassCarHomeActivity::class.java.name, id1, true)
+                }
+            } else {
+                val resized1 = svc.resizeSlotDisplay(SLOT_SECONDARY, slot1W, spec.canvasHeight, slot1Dpi, s1)
+                if (!resized1) {
+                    val id1 = svc.createSlotDisplay(
+                        SLOT_SECONDARY,
+                        "GlassCarSecondary",
+                        slot1W,
+                        spec.canvasHeight,
+                        slot1Dpi,
+                        s1,
+                    )
+                    slot1DisplayId = id1
+                    if (id1 > 0) {
+                        svc.launchActivityOnDisplay(packageName, GlassCarHomeActivity::class.java.name, id1, true)
+                    }
+                }
+            }
+        }
+
+        comp.triggerRedraw()
+        encoder?.requestSyncFrame()
+    }
+
+    private fun computeSpec(
+        sessionCfg: ControlPacket.SessionConfig,
+        layoutCfg: ControlPacket.LayoutConfig,
+        fullDpi: Int,
+    ): SplitLayoutSpec {
+        val canvas = DimensionUtils.computeCarDisplaySize(
+            maxWidth = sessionCfg.maxWidth,
+            maxHeight = sessionCfg.maxHeight,
+            viewportWidth = layoutCfg.viewportWidth,
+            viewportHeight = layoutCfg.viewportHeight,
+        )
+        return DimensionUtils.computeSplitLayoutSpec(
+            canvasWidth = canvas.width,
+            canvasHeight = canvas.height,
+            layoutMode = layoutCfg.layoutMode,
+            fullDpi = fullDpi,
+        )
     }
 
     private suspend fun stopAndFinish() = pipelineMutex.withLock {
@@ -331,10 +487,6 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
         stopSelf()
     }
 
-    private fun tearDownSync() {
-        tearDownLocked()
-    }
-
     private fun tearDownLocked() {
         reconfigureJob?.cancel()
         reconfigureJob = null
@@ -342,8 +494,13 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
 
         val svc = shellService
         shellService = null
-        virtualDisplayId = -1
-        runCatching { svc?.releaseCarDisplay() }
+        slot0DisplayId = -1
+        slot1DisplayId = -1
+        runCatching { svc?.releaseAllDisplays() }
+
+        val comp = compositor
+        compositor = null
+        runCatching { comp?.release() }
 
         val enc = encoder
         encoder = null
@@ -378,7 +535,7 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
             "Glass Car Display",
             NotificationManager.IMPORTANCE_LOW,
         ).apply {
-            description = "Runs the independent 768×820 automotive display for your head unit"
+            description = "Runs the native automotive display for your car head unit"
             setShowBadge(false)
         }
         nm.createNotificationChannel(channel)
@@ -404,7 +561,7 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentTitle("Glass Car Display Active")
-            .setContentText("Native 768×820 display running · You can turn off your phone screen")
+            .setContentText("Native automotive display streaming to your car")
             .setOngoing(true)
             .setSilent(true)
             .setContentIntent(openAppIntent)
@@ -416,7 +573,8 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
         private const val TAG = "GlassCarDisplaySvc"
         private const val CHANNEL_ID = "glass_car_display_session"
         private const val NOTIFICATION_ID = 5272
-        private const val CAR_DISPLAY_NAME = "GlassCarDisplay"
+        private const val SLOT_PRIMARY = 0
+        private const val SLOT_SECONDARY = 1
         private const val MAX_WAKELOCK_MS = 6L * 60L * 60L * 1000L
 
         const val ACTION_START = "app.glass.sender.action.START_CAR_DISPLAY"

@@ -31,12 +31,12 @@
             </intent-filter>
         </activity>
 
-        <!-- Native 768x820 automotive launcher displayed inside the virtual Car Display -->
+        <!-- Native 768x820 automotive launcher displayed inside the virtual Car Display (supports dual split panes) -->
         <activity
             android:name=".carhome.GlassCarHomeActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|density|keyboardHidden"
             android:exported="true"
-            android:launchMode="singleTask"
+            android:launchMode="standard"
             android:resizeableActivity="true"
             android:taskAffinity="app.glass.carhome"
             android:theme="@style/Theme.GlassSender" />

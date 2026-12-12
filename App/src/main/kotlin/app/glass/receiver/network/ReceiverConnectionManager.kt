@@ -5,12 +5,14 @@ import android.net.ConnectivityManager
 import android.os.Build
 import android.util.Log
 import android.view.Surface
+import app.glass.protocol.CarLayoutMode
 import app.glass.protocol.ControlPacket
 import app.glass.protocol.GlassConstants
 import app.glass.protocol.NavAction
 import app.glass.protocol.QualityPreset
 import app.glass.protocol.StreamState
 import app.glass.protocol.VideoRect
+import app.glass.receiver.data.NavBarMode
 import app.glass.receiver.data.ReceiverPreferences
 import app.glass.receiver.data.ReceiverSettings
 import app.glass.receiver.video.H264SurfaceDecoder
@@ -78,6 +80,12 @@ class ReceiverConnectionManager(context: Context) {
     @Volatile
     var activeVideoRect: VideoRect? = null
         private set
+
+    @Volatile
+    private var reportedViewportWidth: Int = GlassConstants.DEFAULT_CAR_VIEWPORT_WIDTH
+
+    @Volatile
+    private var reportedViewportHeight: Int = GlassConstants.DEFAULT_CAR_VIEWPORT_HEIGHT
 
     private val discoveryClient = ReceiverDiscoveryClient(
         context = appContext,
@@ -294,6 +302,48 @@ class ReceiverConnectionManager(context: Context) {
         }
     }
 
+    fun setNavBarMode(mode: NavBarMode) {
+        preferences.setNavBarMode(mode)
+    }
+
+    fun setCarLayoutMode(mode: CarLayoutMode) {
+        preferences.setCarLayoutMode(mode)
+        sendCurrentLayoutConfig()
+    }
+
+    fun cycleCarLayoutMode() {
+        val next = preferences.settings.value.carLayoutMode.next()
+        setCarLayoutMode(next)
+    }
+
+    fun swapSplitPanes() {
+        scope.launch {
+            controlClient.send(ControlPacket.SwapPanes)
+        }
+    }
+
+    fun updateCarViewportSize(widthPx: Int, heightPx: Int) {
+        val evenW = (widthPx and 1.inv()).coerceAtLeast(320)
+        val evenH = (heightPx and 1.inv()).coerceAtLeast(320)
+        if (evenW == reportedViewportWidth && evenH == reportedViewportHeight) return
+        reportedViewportWidth = evenW
+        reportedViewportHeight = evenH
+        sendCurrentLayoutConfig()
+    }
+
+    private fun sendCurrentLayoutConfig() {
+        val mode = preferences.settings.value.carLayoutMode
+        scope.launch {
+            controlClient.send(
+                ControlPacket.LayoutConfig(
+                    layoutMode = mode,
+                    viewportWidth = reportedViewportWidth,
+                    viewportHeight = reportedViewportHeight,
+                )
+            )
+        }
+    }
+
     fun setManualIp(ip: String) {
         preferences.setManualIp(ip)
         pinnedTarget = null
@@ -374,6 +424,7 @@ class ReceiverConnectionManager(context: Context) {
                                 backoffMs = INITIAL_BACKOFF_MS
                                 preferences.setLastConnectedHost(target.hostIp)
                                 _linkState.value = ReceiverLinkState.Connected(info)
+                                sendCurrentLayoutConfig()
                             },
                             onSessionUpdated = { updated ->
                                 _linkState.value = ReceiverLinkState.Connected(updated)

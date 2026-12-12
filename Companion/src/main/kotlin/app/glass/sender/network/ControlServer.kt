@@ -41,6 +41,8 @@ sealed interface ControlServerState {
 
 interface ControlServerListener {
     fun onSessionConfig(config: ControlPacket.SessionConfig) {}
+    fun onLayoutConfig(config: ControlPacket.LayoutConfig) {}
+    fun onSwapPanes() {}
     fun onRequestKeyframe() {}
     fun onNavCommand(action: NavAction) {}
     fun onTouchEvent(event: ControlPacket.TouchEvent) {}
@@ -218,6 +220,22 @@ class ControlServer(
                             )
                             _state.value = connectedState
                             listener.onSessionConfig(packet)
+                        }
+
+                        is ControlPacket.LayoutConfig -> {
+                            connectedState = connectedState.copy(
+                                lastControlSummary = "Layout: ${packet.layoutMode.shortLabel} (${packet.viewportWidth}×${packet.viewportHeight})",
+                            )
+                            _state.value = connectedState
+                            listener.onLayoutConfig(packet)
+                        }
+
+                        ControlPacket.SwapPanes -> {
+                            connectedState = connectedState.copy(
+                                lastControlSummary = "Swapped split panes",
+                            )
+                            _state.value = connectedState
+                            listener.onSwapPanes()
                         }
 
                         ControlPacket.RequestKeyframe -> {

@@ -4,12 +4,13 @@ import android.view.MotionEvent;
 import android.view.Surface;
 
 interface IGlassShellService {
-    int createCarDisplay(String name, int width, int height, int dpi, in Surface surface);
-    boolean resizeCarDisplay(int width, int height, int dpi, in Surface surface);
-    void releaseCarDisplay();
-    int getActiveDisplayId();
-    boolean injectMotionEvent(in MotionEvent event);
+    int createSlotDisplay(int slot, String name, int width, int height, int dpi, in Surface surface);
+    boolean resizeSlotDisplay(int slot, int width, int height, int dpi, in Surface surface);
+    void releaseSlotDisplay(int slot);
+    void releaseAllDisplays();
+    int getSlotDisplayId(int slot);
+    boolean injectMotionEventToDisplay(in MotionEvent event, int displayId);
     boolean injectKeyAction(int keyCode, int displayId);
-    boolean launchActivityOnDisplay(String packageName, String className, int displayId);
+    boolean launchActivityOnDisplay(String packageName, String className, int displayId, boolean multipleTask);
     void destroy();
 }

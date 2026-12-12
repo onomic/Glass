@@ -6,87 +6,141 @@ import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import app.glass.protocol.ControlPacket
-import app.glass.protocol.CoordinateMapper
 import app.glass.protocol.NavAction
-import app.glass.protocol.NormalizedPoint
+import app.glass.protocol.SplitLayoutSpec
 import app.glass.protocol.TouchAction
 import app.glass.sender.carhome.GlassCarHomeActivity
 import app.glass.sender.shizuku.IGlassShellService
+import app.glass.sender.video.VisualPane
+
+private class PaneTouchState {
+    val activePointers = LinkedHashMap<Int, Pair<Float, Float>>()
+    var gestureDownTimeMs: Long = 0L
+    var lastEventTimeMs: Long = 0L
+}
 
 /**
- * Translates normalized multi-touch packets and Nav commands directly into native
- * [MotionEvent]s and [KeyEvent]s injected into the Shizuku 768x820 Car VirtualDisplay.
+ * Multi-touch & navigation injector for Single and Side-by-Side Car Display VirtualDisplays.
  *
- * Supports smooth single-finger scrolling, long-presses, and full multi-touch (e.g. Maps pinch-zoom),
- * and works even while the phone's physical screen is turned off or folded.
+ * Key upgrades:
+ * - Preserves Receiver's exact relative touch timestamps (`eventOffsetMs`) so Wi-Fi TCP
+ *   packet bunching never fools Android's `VelocityTracker` into reverse flings.
+ * - Routes touches independently to Left or Right VirtualDisplay in 50/50 & 60/40 split modes,
+ *   locking each pointer to its originating pane for the duration of the drag.
+ * - Tracks `activeVisualPane` so Back / Home / Recents control whichever pane you touched last.
  */
 class CarDisplayInputInjector(
     private val appPackageName: String,
     private val shellServiceProvider: () -> IGlassShellService?,
-    private val displayDimensionsProvider: () -> Pair<Int, Int>,
+    private val layoutSpecProvider: () -> SplitLayoutSpec,
+    private val displayIdForPaneProvider: (VisualPane) -> Int,
+    private val onActivePaneChanged: (VisualPane) -> Unit,
 ) {
     private val lock = Any()
-    private val activePointers = LinkedHashMap<Int, Pair<Float, Float>>()
-    private var gestureDownTimeMs: Long = 0L
+    private val leftState = PaneTouchState()
+    private val rightState = PaneTouchState()
+    private val pointerPaneMap = HashMap<Int, VisualPane>()
+
+    @Volatile
+    var activeVisualPane: VisualPane = VisualPane.LEFT
+        private set
 
     fun onTouchEvent(event: ControlPacket.TouchEvent) {
         val service = shellServiceProvider() ?: return
-        val (displayW, displayH) = displayDimensionsProvider()
-        if (displayW <= 0 || displayH <= 0) return
-
-        val px = CoordinateMapper.normalizedToSenderPixels(
-            point = NormalizedPoint(event.xNorm, event.yNorm),
-            displayWidth = displayW,
-            displayHeight = displayH,
-        )
+        val spec = layoutSpecProvider()
+        if (spec.canvasWidth <= 0 || spec.canvasHeight <= 0) return
 
         synchronized(lock) {
             val now = SystemClock.uptimeMillis()
+            val canvasX = (event.xNorm * (spec.canvasWidth - 1)).coerceIn(0f, (spec.canvasWidth - 1).toFloat())
+            val canvasY = (event.yNorm * (spec.canvasHeight - 1)).coerceIn(0f, (spec.canvasHeight - 1).toFloat())
+
             when (event.action) {
                 TouchAction.DOWN -> {
-                    if (activePointers.isEmpty()) {
-                        gestureDownTimeMs = now
-                        activePointers[event.pointerId] = px.x to px.y
-                        dispatchMotionLocked(service, MotionEvent.ACTION_DOWN, now)
+                    val pane = if (!spec.isSplit) {
+                        VisualPane.LEFT
+                    } else if (canvasX < spec.leftWidth + (spec.dividerWidth / 2f)) {
+                        VisualPane.LEFT
                     } else {
-                        activePointers[event.pointerId] = px.x to px.y
-                        val ptrIndex = activePointers.keys.indexOf(event.pointerId)
+                        VisualPane.RIGHT
+                    }
+
+                    pointerPaneMap[event.pointerId] = pane
+                    if (activeVisualPane != pane) {
+                        activeVisualPane = pane
+                        onActivePaneChanged(pane)
+                    }
+
+                    val targetDisplayId = displayIdForPaneProvider(pane)
+                    if (targetDisplayId <= 0) return
+
+                    val state = stateFor(pane)
+                    val (localX, localY) = toLocalPaneCoords(canvasX, canvasY, spec, pane)
+
+                    if (state.activePointers.isEmpty()) {
+                        state.gestureDownTimeMs = now
+                        state.lastEventTimeMs = now
+                        state.activePointers[event.pointerId] = localX to localY
+                        dispatchMotionLocked(service, targetDisplayId, state, MotionEvent.ACTION_DOWN, now)
+                    } else {
+                        val eventTime = computeMonotonicEventTime(state, event.eventOffsetMs, now)
+                        state.activePointers[event.pointerId] = localX to localY
+                        val ptrIndex = state.activePointers.keys.indexOf(event.pointerId)
                         val action = MotionEvent.ACTION_POINTER_DOWN or
                             (ptrIndex shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
-                        dispatchMotionLocked(service, action, now)
+                        dispatchMotionLocked(service, targetDisplayId, state, action, eventTime)
                     }
                 }
 
                 TouchAction.MOVE -> {
-                    if (activePointers.isEmpty()) {
-                        gestureDownTimeMs = now
-                        activePointers[event.pointerId] = px.x to px.y
-                        dispatchMotionLocked(service, MotionEvent.ACTION_DOWN, now)
+                    val pane = pointerPaneMap[event.pointerId]
+                        ?: if (!spec.isSplit) VisualPane.LEFT else return
+                    val targetDisplayId = displayIdForPaneProvider(pane)
+                    if (targetDisplayId <= 0) return
+
+                    val state = stateFor(pane)
+                    val (localX, localY) = toLocalPaneCoords(canvasX, canvasY, spec, pane)
+
+                    if (state.activePointers.isEmpty()) {
+                        state.gestureDownTimeMs = now
+                        state.lastEventTimeMs = now
+                        state.activePointers[event.pointerId] = localX to localY
+                        dispatchMotionLocked(service, targetDisplayId, state, MotionEvent.ACTION_DOWN, now)
                     } else {
-                        activePointers[event.pointerId] = px.x to px.y
-                        dispatchMotionLocked(service, MotionEvent.ACTION_MOVE, now)
+                        val eventTime = computeMonotonicEventTime(state, event.eventOffsetMs, now)
+                        state.activePointers[event.pointerId] = localX to localY
+                        dispatchMotionLocked(service, targetDisplayId, state, MotionEvent.ACTION_MOVE, eventTime)
                     }
                 }
 
                 TouchAction.UP -> {
-                    if (!activePointers.containsKey(event.pointerId)) {
-                        return
-                    }
-                    activePointers[event.pointerId] = px.x to px.y
-                    if (activePointers.size == 1) {
-                        dispatchMotionLocked(service, MotionEvent.ACTION_UP, now)
-                        activePointers.clear()
+                    val pane = pointerPaneMap.remove(event.pointerId) ?: return
+                    val targetDisplayId = displayIdForPaneProvider(pane)
+                    val state = stateFor(pane)
+                    if (!state.activePointers.containsKey(event.pointerId)) return
+
+                    val (localX, localY) = toLocalPaneCoords(canvasX, canvasY, spec, pane)
+                    val eventTime = computeMonotonicEventTime(state, event.eventOffsetMs, now)
+                    state.activePointers[event.pointerId] = localX to localY
+
+                    if (targetDisplayId > 0) {
+                        if (state.activePointers.size == 1) {
+                            dispatchMotionLocked(service, targetDisplayId, state, MotionEvent.ACTION_UP, eventTime)
+                            state.activePointers.clear()
+                        } else {
+                            val ptrIndex = state.activePointers.keys.indexOf(event.pointerId)
+                            val action = MotionEvent.ACTION_POINTER_UP or
+                                (ptrIndex shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
+                            dispatchMotionLocked(service, targetDisplayId, state, action, eventTime)
+                            state.activePointers.remove(event.pointerId)
+                        }
                     } else {
-                        val ptrIndex = activePointers.keys.indexOf(event.pointerId)
-                        val action = MotionEvent.ACTION_POINTER_UP or
-                            (ptrIndex shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
-                        dispatchMotionLocked(service, action, now)
-                        activePointers.remove(event.pointerId)
+                        state.activePointers.remove(event.pointerId)
                     }
                 }
 
                 TouchAction.CANCEL -> {
-                    cancelActivePointersLocked(service, now)
+                    cancelAllLocked(service, now)
                 }
             }
         }
@@ -95,13 +149,22 @@ class CarDisplayInputInjector(
     fun cancelAllPointers() {
         val service = shellServiceProvider() ?: return
         synchronized(lock) {
-            cancelActivePointersLocked(service, SystemClock.uptimeMillis())
+            cancelAllLocked(service, SystemClock.uptimeMillis())
+        }
+    }
+
+    fun setActivePane(pane: VisualPane) {
+        if (activeVisualPane != pane) {
+            activeVisualPane = pane
+            onActivePaneChanged(pane)
         }
     }
 
     fun onNavAction(action: NavAction) {
         val service = shellServiceProvider() ?: return
-        val displayId = runCatching { service.activeDisplayId }.getOrDefault(-1)
+        val spec = layoutSpecProvider()
+        val pane = if (spec.isSplit) activeVisualPane else VisualPane.LEFT
+        val displayId = displayIdForPaneProvider(pane)
         if (displayId <= 0) return
 
         when (action) {
@@ -110,12 +173,12 @@ class CarDisplayInputInjector(
             }
 
             NavAction.HOME -> {
-                // Bring Glass Car Home straight to the front on the virtual display.
                 runCatching {
                     service.launchActivityOnDisplay(
                         appPackageName,
                         GlassCarHomeActivity::class.java.name,
                         displayId,
+                        true,
                     )
                 }
             }
@@ -126,25 +189,79 @@ class CarDisplayInputInjector(
         }
     }
 
-    private fun cancelActivePointersLocked(service: IGlassShellService, now: Long) {
-        if (activePointers.isEmpty()) return
-        dispatchMotionLocked(service, MotionEvent.ACTION_CANCEL, now)
-        activePointers.clear()
+    private fun computeMonotonicEventTime(
+        state: PaneTouchState,
+        receiverOffsetMs: Int,
+        nowMs: Long,
+    ): Long {
+        val candidate = if (receiverOffsetMs > 0) {
+            // Preserve Receiver's real inter-event spacing while preventing excessive clock drift.
+            val mapped = state.gestureDownTimeMs + receiverOffsetMs.toLong()
+            mapped.coerceIn(state.lastEventTimeMs + 1L, nowMs + 40L)
+        } else {
+            nowMs.coerceAtLeast(state.lastEventTimeMs + 1L)
+        }
+        state.lastEventTimeMs = candidate
+        return candidate
+    }
+
+    private fun toLocalPaneCoords(
+        canvasX: Float,
+        canvasY: Float,
+        spec: SplitLayoutSpec,
+        pane: VisualPane,
+    ): Pair<Float, Float> {
+        val maxY = (spec.canvasHeight - 1).coerceAtLeast(0).toFloat()
+        val y = canvasY.coerceIn(0f, maxY)
+        return when {
+            !spec.isSplit || pane == VisualPane.LEFT -> {
+                val maxX = (spec.leftWidth - 1).coerceAtLeast(0).toFloat()
+                canvasX.coerceIn(0f, maxX) to y
+            }
+
+            else -> {
+                val maxX = (spec.rightWidth - 1).coerceAtLeast(0).toFloat()
+                (canvasX - spec.rightStartX).coerceIn(0f, maxX) to y
+            }
+        }
+    }
+
+    private fun stateFor(pane: VisualPane): PaneTouchState =
+        if (pane == VisualPane.LEFT) leftState else rightState
+
+    private fun cancelAllLocked(service: IGlassShellService, now: Long) {
+        pointerPaneMap.clear()
+        if (leftState.activePointers.isNotEmpty()) {
+            val id = displayIdForPaneProvider(VisualPane.LEFT)
+            if (id > 0) {
+                dispatchMotionLocked(service, id, leftState, MotionEvent.ACTION_CANCEL, now)
+            }
+            leftState.activePointers.clear()
+        }
+        if (rightState.activePointers.isNotEmpty()) {
+            val id = displayIdForPaneProvider(VisualPane.RIGHT)
+            if (id > 0) {
+                dispatchMotionLocked(service, id, rightState, MotionEvent.ACTION_CANCEL, now)
+            }
+            rightState.activePointers.clear()
+        }
     }
 
     private fun dispatchMotionLocked(
         service: IGlassShellService,
+        displayId: Int,
+        state: PaneTouchState,
         action: Int,
         eventTimeMs: Long,
     ) {
-        val count = activePointers.size
+        val count = state.activePointers.size
         if (count == 0) return
 
         val props = Array(count) { MotionEvent.PointerProperties() }
         val coords = Array(count) { MotionEvent.PointerCoords() }
 
         var idx = 0
-        for ((ptrId, pos) in activePointers) {
+        for ((ptrId, pos) in state.activePointers) {
             props[idx].id = ptrId
             props[idx].toolType = MotionEvent.TOOL_TYPE_FINGER
 
@@ -156,7 +273,7 @@ class CarDisplayInputInjector(
         }
 
         val motionEvent = MotionEvent.obtain(
-            gestureDownTimeMs,
+            state.gestureDownTimeMs,
             eventTimeMs,
             action,
             count,
@@ -172,9 +289,9 @@ class CarDisplayInputInjector(
             0,
         )
         try {
-            service.injectMotionEvent(motionEvent)
+            service.injectMotionEventToDisplay(motionEvent, displayId)
         } catch (e: Exception) {
-            Log.w(TAG, "CarDisplay injectMotionEvent failed: ${e.message}")
+            Log.w(TAG, "CarDisplay injectMotionEvent($displayId) failed: ${e.message}")
         } finally {
             motionEvent.recycle()
         }

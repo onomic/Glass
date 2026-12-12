@@ -153,7 +153,7 @@ class ShizukuController(context: Context) {
     fun unbind() {
         val svc = boundService
         boundService = null
-        runCatching { svc?.releaseCarDisplay() }
+        runCatching { svc?.releaseAllDisplays() }
         runCatching { Shizuku.unbindUserService(userServiceArgs, serviceConnection, true) }
         refreshStatus()
     }

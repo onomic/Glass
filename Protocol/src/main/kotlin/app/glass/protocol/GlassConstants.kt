@@ -25,16 +25,17 @@ object GlassConstants {
 
     const val HEARTBEAT_INTERVAL_MS: Long = 2_000L
     const val HEARTBEAT_TIMEOUT_MS: Long = 5_000L
-    const val TOUCH_MOVE_THROTTLE_MS: Long = 16L // ~60 Hz
+    const val TOUCH_MOVE_THROTTLE_MS: Long = 8L // ~120 Hz for fluid fling & scroll tracking
 
     const val DEFAULT_CAR_VIEWPORT_WIDTH: Int = 768
     const val DEFAULT_CAR_VIEWPORT_HEIGHT: Int = 820
     const val DEFAULT_CAR_DISPLAY_DPI: Int = 220
+    const val DEFAULT_SPLIT_DIVIDER_PX: Int = 4
 }
 
 /**
- * Shared automotive video presets optimized for the FYT UIS7862 hardware H.264 decoder
- * (max 768px width, even-aligned macroblock dimensions).
+ * Shared automotive video presets tuned for local phone hotspot bandwidth and the
+ * FYT UIS7862 hardware H.264 decoder (max 768px width, even-aligned macroblock dimensions).
  */
 enum class QualityPreset(
     val displayName: String,
@@ -46,27 +47,27 @@ enum class QualityPreset(
 ) {
     SMOOTH(
         displayName = "Smooth",
-        subtitle = "540p · 30 fps · Low bandwidth",
+        subtitle = "540p · 30 fps · 3 Mbps",
         maxWidth = 540,
         maxHeight = 960,
         targetFps = 30,
-        bitrateBps = 2_200_000,
+        bitrateBps = 3_000_000,
     ),
     BALANCED(
         displayName = "Balanced",
-        subtitle = "720p · 30 fps · Recommended",
+        subtitle = "768p · 30 fps · 6 Mbps · Recommended",
         maxWidth = 768,
         maxHeight = 1280,
         targetFps = 30,
-        bitrateBps = 3_500_000,
+        bitrateBps = 6_000_000,
     ),
     SHARP(
         displayName = "Sharp",
-        subtitle = "768p · 60 fps · High clarity",
+        subtitle = "768p · 60 fps · 9 Mbps · Ultra crisp",
         maxWidth = 768,
         maxHeight = 1440,
         targetFps = 60,
-        bitrateBps = 5_500_000,
+        bitrateBps = 9_000_000,
     );
 
     fun toSessionConfig(): ControlPacket.SessionConfig = ControlPacket.SessionConfig(

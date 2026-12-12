@@ -14,6 +14,8 @@ enum class ControlPacketType(val wireId: Byte) {
     NAV_ACTION(0x11),
     REQUEST_KEYFRAME(0x20),
     SESSION_CONFIG(0x21),
+    LAYOUT_CONFIG(0x22),
+    SWAP_PANES(0x23),
     HEARTBEAT_PING(0x30),
     HEARTBEAT_PONG(0x31),
     SENDER_STATUS(0x40);
@@ -61,6 +63,30 @@ enum class NavAction(val wireId: Byte) {
     }
 }
 
+enum class CarLayoutMode(
+    val wireId: Byte,
+    val displayName: String,
+    val shortLabel: String,
+) {
+    FULL(0x00, "Full Screen", "Full"),
+    SPLIT_50_50(0x01, "50 / 50 Split", "50/50"),
+    SPLIT_60_40(0x02, "60 / 40 Split", "60/40");
+
+    val isSplit: Boolean get() = this != FULL
+
+    fun next(): CarLayoutMode = when (this) {
+        FULL -> SPLIT_50_50
+        SPLIT_50_50 -> SPLIT_60_40
+        SPLIT_60_40 -> FULL
+    }
+
+    companion object {
+        fun fromWireId(id: Byte): CarLayoutMode =
+            entries.firstOrNull { it.wireId == id }
+                ?: throw ProtocolException("Unknown car layout mode: $id")
+    }
+}
+
 enum class StreamState(val wireId: Byte) {
     IDLE(0x00),
     STREAMING(0x01),
@@ -89,6 +115,7 @@ sealed class ControlPacket {
         val pointerId: Int = 0,
         val xNorm: Float,
         val yNorm: Float,
+        val eventOffsetMs: Int = 0,
         val flags: Byte = 0,
     ) : ControlPacket() {
         override val packetType: ControlPacketType = ControlPacketType.TOUCH_EVENT
@@ -99,6 +126,9 @@ sealed class ControlPacket {
             }
             if (xNorm < 0f || xNorm > 1f || yNorm < 0f || yNorm > 1f) {
                 throw ProtocolException("Touch coordinates must be normalized in [0, 1]: ($xNorm, $yNorm)")
+            }
+            if (eventOffsetMs < 0) {
+                throw ProtocolException("Touch eventOffsetMs must be non-negative: $eventOffsetMs")
             }
         }
     }
@@ -134,6 +164,24 @@ sealed class ControlPacket {
         }
     }
 
+    data class LayoutConfig(
+        val layoutMode: CarLayoutMode,
+        val viewportWidth: Int,
+        val viewportHeight: Int,
+    ) : ControlPacket() {
+        override val packetType: ControlPacketType = ControlPacketType.LAYOUT_CONFIG
+
+        init {
+            if (viewportWidth < 100 || viewportHeight < 100) {
+                throw ProtocolException("Invalid LayoutConfig viewport: ${viewportWidth}x$viewportHeight")
+            }
+        }
+    }
+
+    data object SwapPanes : ControlPacket() {
+        override val packetType: ControlPacketType = ControlPacketType.SWAP_PANES
+    }
+
     data class HeartbeatPing(
         val timestampMs: Long,
     ) : ControlPacket() {
@@ -159,9 +207,10 @@ sealed class ControlPacket {
  * `[4B payloadLength][1B packetType][payload bytes]` (big-endian).
  */
 object ControlFraming {
-    private const val TOUCH_PAYLOAD_SIZE = 14
+    private const val TOUCH_PAYLOAD_SIZE = 18
     private const val NAV_PAYLOAD_SIZE = 1
     private const val SESSION_CONFIG_PAYLOAD_SIZE = 16
+    private const val LAYOUT_CONFIG_PAYLOAD_SIZE = 9
     private const val HEARTBEAT_PAYLOAD_SIZE = 8
     private const val SENDER_STATUS_PAYLOAD_SIZE = 2
     private const val FLAG_ACCESSIBILITY_ENABLED = 0x01
@@ -183,10 +232,6 @@ object ControlFraming {
         }
     }
 
-    /**
-     * Reads the next [ControlPacket], or returns `null` if the peer cleanly closed
-     * the socket on a packet boundary.
-     */
     fun read(input: DataInputStream): ControlPacket? {
         val firstByte = input.read()
         if (firstByte == -1) return null
@@ -247,6 +292,7 @@ object ControlFraming {
             putInt(packet.pointerId)
             putFloat(packet.xNorm)
             putFloat(packet.yNorm)
+            putInt(packet.eventOffsetMs)
             put(packet.flags)
         }.array()
 
@@ -260,6 +306,14 @@ object ControlFraming {
             putInt(packet.targetFps)
             putInt(packet.bitrateBps)
         }.array()
+
+        is ControlPacket.LayoutConfig -> ByteBuffer.allocate(LAYOUT_CONFIG_PAYLOAD_SIZE).apply {
+            put(packet.layoutMode.wireId)
+            putInt(packet.viewportWidth)
+            putInt(packet.viewportHeight)
+        }.array()
+
+        ControlPacket.SwapPanes -> ByteArray(0)
 
         is ControlPacket.HeartbeatPing -> ByteBuffer.allocate(HEARTBEAT_PAYLOAD_SIZE).apply {
             putLong(packet.timestampMs)
@@ -303,8 +357,9 @@ object ControlFraming {
             val pointerId = buf.int
             val xNorm = buf.float
             val yNorm = buf.float
+            val eventOffsetMs = buf.int
             val flags = buf.get()
-            ControlPacket.TouchEvent(action, pointerId, xNorm, yNorm, flags)
+            ControlPacket.TouchEvent(action, pointerId, xNorm, yNorm, eventOffsetMs, flags)
         }
 
         ControlPacketType.NAV_ACTION -> {
@@ -326,6 +381,21 @@ object ControlFraming {
                 targetFps = buf.int,
                 bitrateBps = buf.int,
             )
+        }
+
+        ControlPacketType.LAYOUT_CONFIG -> {
+            requireExactSize(type, payload, LAYOUT_CONFIG_PAYLOAD_SIZE)
+            val buf = ByteBuffer.wrap(payload)
+            ControlPacket.LayoutConfig(
+                layoutMode = CarLayoutMode.fromWireId(buf.get()),
+                viewportWidth = buf.int,
+                viewportHeight = buf.int,
+            )
+        }
+
+        ControlPacketType.SWAP_PANES -> {
+            requireExactSize(type, payload, 0)
+            ControlPacket.SwapPanes
         }
 
         ControlPacketType.HEARTBEAT_PING -> {
@@ -359,7 +429,6 @@ object ControlFraming {
         val full = text.toByteArray(StandardCharsets.UTF_8)
         if (full.size <= maxBytes) return full
         var end = maxBytes
-        // Avoid splitting a multi-byte UTF-8 continuation sequence (0b10xxxxxx).
         while (end > 0 && (full[end].toInt() and 0xC0) == 0x80) {
             end--
         }

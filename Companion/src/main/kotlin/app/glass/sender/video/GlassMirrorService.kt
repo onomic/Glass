@@ -457,10 +457,12 @@ interface MirrorSessionController {
     val activeDisplayMode: DisplayMode
     fun requestSyncFrame()
     fun applySessionConfig(config: ControlPacket.SessionConfig)
+    fun applyLayoutConfig(config: ControlPacket.LayoutConfig) {}
+    fun swapPanes() {}
     fun applyCarDisplayDpi(dpi: Int) {}
     fun onTouchEvent(event: ControlPacket.TouchEvent)
     fun onNavCommand(action: NavAction)
     fun onClientDisconnected() {}
-    fun launchAppOnCarDisplay(packageName: String, className: String): Boolean = false
+    fun launchAppOnCarDisplay(packageName: String, className: String, targetDisplayId: Int): Boolean = false
     fun stopMirroring()
 }

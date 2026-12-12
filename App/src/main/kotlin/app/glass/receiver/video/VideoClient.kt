@@ -103,7 +103,8 @@ class VideoClient(
     companion object {
         private const val TAG = "GlassVideoClient"
         private const val CONNECT_TIMEOUT_MS = 2_500
-        private const val READ_TIMEOUT_MS = 6_000
+        // No aggressive idle read timeout: static screens stay alive indefinitely while Control heartbeat verifies link liveness.
+        private const val READ_TIMEOUT_MS = 0
         private const val RECEIVE_BUFFER_BYTES = 512 * 1024
         private const val INPUT_STREAM_BUF_BYTES = 64 * 1024
         private const val RECONNECT_DELAY_MS = 750L

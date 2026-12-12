@@ -11,6 +11,7 @@ import android.hardware.input.InputManager
 import android.os.Build
 import android.os.SystemClock
 import android.util.Log
+import android.util.SparseArray
 import android.view.InputDevice
 import android.view.InputEvent
 import android.view.KeyEvent
@@ -23,9 +24,8 @@ import kotlin.system.exitProcess
 /**
  * Privileged Shizuku UserService running under UID 2000 (com.android.shell).
  *
- * Uses shell-granted ADD_TRUSTED_DISPLAY, CAPTURE_VIDEO_OUTPUT, and INJECT_EVENTS permissions
- * to create an independent 768x820 automotive virtual display, launch apps directly onto it,
- * and inject native multi-touch and key events targeting that virtual displayId.
+ * Manages up to two independent trusted VirtualDisplays (Slot 0 = Primary/Left, Slot 1 = Secondary/Right)
+ * for native Full / 50-50 / 60-40 side-by-side Car Display layouts with per-display input injection.
  */
 @Keep
 class GlassShellDisplayService : IGlassShellService.Stub {
@@ -43,8 +43,7 @@ class GlassShellDisplayService : IGlassShellService.Stub {
     }
 
     private val lock = Any()
-    private var virtualDisplay: VirtualDisplay? = null
-    private var activeDisplayId: Int = -1
+    private val slotDisplays = SparseArray<VirtualDisplay>()
 
     private val setDisplayIdMethod: Method? by lazy {
         runCatching {
@@ -54,7 +53,8 @@ class GlassShellDisplayService : IGlassShellService.Stub {
         }.getOrNull()
     }
 
-    override fun createCarDisplay(
+    override fun createSlotDisplay(
+        slot: Int,
         name: String,
         width: Int,
         height: Int,
@@ -62,18 +62,17 @@ class GlassShellDisplayService : IGlassShellService.Stub {
         surface: Surface?,
     ): Int {
         if (surface == null || !surface.isValid) {
-            Log.e(TAG, "createCarDisplay called with invalid surface")
+            Log.e(TAG, "createSlotDisplay($slot) called with invalid surface")
             return -1
         }
         synchronized(lock) {
-            releaseCarDisplayLocked()
+            releaseSlotLocked(slot)
             val dm = shellContext?.getSystemService(DisplayManager::class.java)
             if (dm == null) {
                 Log.e(TAG, "DisplayManager unavailable in Shizuku UserService")
                 return -1
             }
 
-            // Try richest independent Car Display flags first, stepping down cleanly if OEM restricts any optional flag.
             val flagTiers = listOf(
                 // Tier 1: Full independent always-unlocked trusted automotive display
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
@@ -87,7 +86,7 @@ class GlassShellDisplayService : IGlassShellService.Stub {
                     FLAG_ALWAYS_UNLOCKED or
                     FLAG_TOUCH_FEEDBACK_DISABLED,
 
-                // Tier 2: Without ALWAYS_UNLOCKED / TOUCH_FEEDBACK_DISABLED
+                // Tier 2: Without ALWAYS_UNLOCKED
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
                     DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
                     FLAG_SUPPORTS_TOUCH or
@@ -109,64 +108,77 @@ class GlassShellDisplayService : IGlassShellService.Stub {
                 try {
                     val vd = dm.createVirtualDisplay(name, width, height, dpi, surface, flags)
                     if (vd != null) {
-                        virtualDisplay = vd
-                        activeDisplayId = vd.display.displayId
+                        slotDisplays.put(slot, vd)
+                        val displayId = vd.display.displayId
                         Log.i(
                             TAG,
-                            "Created Car VirtualDisplay id=$activeDisplayId (${width}x$height @ ${dpi}dpi, tier=${index + 1})",
+                            "Created slot=$slot VirtualDisplay id=$displayId (${width}x$height @ ${dpi}dpi, tier=${index + 1})",
                         )
-                        return activeDisplayId
+                        return displayId
                     }
                 } catch (e: Exception) {
-                    Log.w(TAG, "createVirtualDisplay tier ${index + 1} failed: ${e.message}")
+                    Log.w(TAG, "createVirtualDisplay slot=$slot tier ${index + 1} failed: ${e.message}")
                 }
             }
             return -1
         }
     }
 
-    override fun resizeCarDisplay(width: Int, height: Int, dpi: Int, surface: Surface?): Boolean {
+    override fun resizeSlotDisplay(
+        slot: Int,
+        width: Int,
+        height: Int,
+        dpi: Int,
+        surface: Surface?,
+    ): Boolean {
         synchronized(lock) {
-            val vd = virtualDisplay ?: return false
+            val vd = slotDisplays.get(slot) ?: return false
             if (surface == null || !surface.isValid) return false
             return try {
-                vd.surface = null
                 vd.resize(width, height, dpi)
                 vd.surface = surface
-                Log.i(TAG, "Resized Car VirtualDisplay id=$activeDisplayId -> ${width}x$height @ ${dpi}dpi")
+                Log.i(TAG, "Resized slot=$slot id=${vd.display.displayId} -> ${width}x$height @ ${dpi}dpi")
                 true
             } catch (e: Exception) {
-                Log.e(TAG, "resizeCarDisplay failed: ${e.message}", e)
+                Log.e(TAG, "resizeSlotDisplay($slot) failed: ${e.message}", e)
                 false
             }
         }
     }
 
-    override fun releaseCarDisplay() {
+    override fun releaseSlotDisplay(slot: Int) {
         synchronized(lock) {
-            releaseCarDisplayLocked()
+            releaseSlotLocked(slot)
         }
     }
 
-    override fun getActiveDisplayId(): Int = synchronized(lock) { activeDisplayId }
+    override fun releaseAllDisplays() {
+        synchronized(lock) {
+            val keys = IntArray(slotDisplays.size()) { slotDisplays.keyAt(it) }
+            for (slot in keys) {
+                releaseSlotLocked(slot)
+            }
+        }
+    }
 
-    override fun injectMotionEvent(event: MotionEvent?): Boolean {
-        if (event == null) return false
-        val displayId = synchronized(lock) { activeDisplayId }
-        if (displayId <= 0) return false
+    override fun getSlotDisplayId(slot: Int): Int = synchronized(lock) {
+        slotDisplays.get(slot)?.display?.displayId ?: -1
+    }
+
+    override fun injectMotionEventToDisplay(event: MotionEvent?, displayId: Int): Boolean {
+        if (event == null || displayId <= 0) return false
         return try {
             event.source = InputDevice.SOURCE_TOUCHSCREEN
             setDisplayIdMethod?.invoke(event, displayId)
             injectInputEventInternal(event)
         } catch (e: Exception) {
-            Log.w(TAG, "injectMotionEvent failed: ${e.message}")
+            Log.w(TAG, "injectMotionEventToDisplay($displayId) failed: ${e.message}")
             false
         }
     }
 
     override fun injectKeyAction(keyCode: Int, displayId: Int): Boolean {
-        val targetDisplayId = if (displayId > 0) displayId else synchronized(lock) { activeDisplayId }
-        if (targetDisplayId <= 0) return false
+        if (displayId <= 0) return false
         return try {
             val now = SystemClock.uptimeMillis()
             val down = KeyEvent(
@@ -193,36 +205,41 @@ class GlassShellDisplayService : IGlassShellService.Stub {
                 KeyEvent.FLAG_FROM_SYSTEM,
                 InputDevice.SOURCE_KEYBOARD,
             )
-            setDisplayIdMethod?.invoke(down, targetDisplayId)
-            setDisplayIdMethod?.invoke(up, targetDisplayId)
+            setDisplayIdMethod?.invoke(down, displayId)
+            setDisplayIdMethod?.invoke(up, displayId)
             val downOk = injectInputEventInternal(down)
             val upOk = injectInputEventInternal(up)
             downOk && upOk
         } catch (e: Exception) {
-            Log.w(TAG, "injectKeyAction($keyCode, display=$targetDisplayId) failed: ${e.message}")
+            Log.w(TAG, "injectKeyAction($keyCode, display=$displayId) failed: ${e.message}")
             false
         }
     }
 
-    override fun launchActivityOnDisplay(packageName: String, className: String, displayId: Int): Boolean {
-        val targetDisplayId = if (displayId > 0) displayId else synchronized(lock) { activeDisplayId }
-        if (targetDisplayId <= 0 || packageName.isBlank() || className.isBlank()) return false
+    override fun launchActivityOnDisplay(
+        packageName: String,
+        className: String,
+        displayId: Int,
+        multipleTask: Boolean,
+    ): Boolean {
+        if (displayId <= 0 || packageName.isBlank() || className.isBlank()) return false
 
-        // Primary: fast in-process startActivity with LaunchDisplayId
         val ctx = shellContext
         if (ctx != null) {
             val started = runCatching {
                 val intent = Intent(Intent.ACTION_MAIN).apply {
                     component = ComponentName(packageName, className)
                     addCategory(Intent.CATEGORY_LAUNCHER)
-                    addFlags(
-                        Intent.FLAG_ACTIVITY_NEW_TASK or
-                            Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED or
-                            Intent.FLAG_ACTIVITY_REORDER_TO_FRONT,
-                    )
+                    var flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                    if (multipleTask) {
+                        flags = flags or Intent.FLAG_ACTIVITY_MULTIPLE_TASK
+                    } else {
+                        flags = flags or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
+                    }
+                    addFlags(flags)
                 }
                 val options = ActivityOptions.makeBasic().apply {
-                    launchDisplayId = targetDisplayId
+                    launchDisplayId = displayId
                 }
                 ctx.startActivity(intent, options.toBundle())
                 true
@@ -230,43 +247,44 @@ class GlassShellDisplayService : IGlassShellService.Stub {
             if (started) return true
         }
 
-        // Fallback: shell `am start --display <id>` bypasses all Android 15/16 BAL restrictions.
+        // Shell `am start --display <id>` fallback
         return runCatching {
-            val proc = ProcessBuilder(
+            val cmd = mutableListOf(
                 "am",
                 "start",
                 "--display",
-                targetDisplayId.toString(),
-                "--activity-reorder-to-front",
-                "-n",
-                "$packageName/$className",
-            ).redirectErrorStream(true).start()
-            val exitCode = proc.waitFor()
-            exitCode == 0
+                displayId.toString(),
+            )
+            if (multipleTask) {
+                cmd.add("-f")
+                cmd.add("0x18000000") // FLAG_ACTIVITY_NEW_TASK | FLAG_ACTIVITY_MULTIPLE_TASK
+            } else {
+                cmd.add("--activity-reorder-to-front")
+            }
+            cmd.add("-n")
+            cmd.add("$packageName/$className")
+            val proc = ProcessBuilder(cmd).redirectErrorStream(true).start()
+            proc.waitFor() == 0
         }.onFailure {
             Log.w(TAG, "am start fallback failed for $packageName/$className: ${it.message}")
         }.getOrDefault(false)
     }
 
     override fun destroy() {
-        releaseCarDisplay()
+        releaseAllDisplays()
         exitProcess(0)
     }
 
-    private fun releaseCarDisplayLocked() {
-        val vd = virtualDisplay
-        virtualDisplay = null
-        activeDisplayId = -1
-        if (vd != null) {
-            runCatching { vd.surface = null }
-            runCatching { vd.release() }
-            Log.i(TAG, "Released Car VirtualDisplay")
-        }
+    private fun releaseSlotLocked(slot: Int) {
+        val vd = slotDisplays.get(slot) ?: return
+        slotDisplays.remove(slot)
+        runCatching { vd.surface = null }
+        runCatching { vd.release() }
+        Log.i(TAG, "Released slot=$slot VirtualDisplay")
     }
 
     @SuppressLint("PrivateApi")
     private fun injectInputEventInternal(event: InputEvent): Boolean {
-        // Android 14-16: InputManagerGlobal.getInstance().injectInputEvent(InputEvent, int)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             val globalResult = runCatching {
                 val cls = Class.forName("android.hardware.input.InputManagerGlobal")
@@ -277,7 +295,6 @@ class GlassShellDisplayService : IGlassShellService.Stub {
             if (globalResult != null) return globalResult
         }
 
-        // Fallback: InputManager.getInstance() or system service InputManager
         return runCatching {
             val im = shellContext?.getSystemService(InputManager::class.java)
                 ?: InputManager::class.java.getMethod("getInstance").invoke(null)
@@ -314,7 +331,6 @@ class GlassShellDisplayService : IGlassShellService.Stub {
         private const val SHELL_PACKAGE = "com.android.shell"
         private const val INJECT_INPUT_EVENT_MODE_ASYNC = 0
 
-        // Hidden AOSP DisplayManager virtual display flags (stable across Android 11-16)
         private const val FLAG_SUPPORTS_TOUCH = 1 shl 6
         private const val FLAG_ROTATES_WITH_CONTENT = 1 shl 7
         private const val FLAG_DESTROY_CONTENT_ON_REMOVAL = 1 shl 8

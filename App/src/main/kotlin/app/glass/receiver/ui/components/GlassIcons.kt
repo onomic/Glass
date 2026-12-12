@@ -320,6 +320,66 @@ object GlassIcons {
         }
     }
 
+    val SplitScreen: ImageVector by lazy {
+        strokeIcon("SplitScreen") {
+            // Outer rounded frame
+            moveTo(5f, 4.5f)
+            lineTo(19f, 4.5f)
+            arcTo(2f, 2f, 0f, false, true, 21f, 6.5f)
+            lineTo(21f, 17.5f)
+            arcTo(2f, 2f, 0f, false, true, 19f, 19.5f)
+            lineTo(5f, 19.5f)
+            arcTo(2f, 2f, 0f, false, true, 3f, 17.5f)
+            lineTo(3f, 6.5f)
+            arcTo(2f, 2f, 0f, false, true, 5f, 4.5f)
+            close()
+            // Center vertical divider
+            moveTo(12f, 4.5f)
+            lineTo(12f, 19.5f)
+        }
+    }
+
+    val SwapHoriz: ImageVector by lazy {
+        strokeIcon("SwapHoriz") {
+            moveTo(5f, 9f)
+            lineTo(19f, 9f)
+            moveTo(15.5f, 5.5f)
+            lineTo(19f, 9f)
+            lineTo(15.5f, 12.5f)
+            moveTo(19f, 15.5f)
+            lineTo(5f, 15.5f)
+            moveTo(8.5f, 12f)
+            lineTo(5f, 15.5f)
+            lineTo(8.5f, 19f)
+        }
+    }
+
+    val AppsMenu: ImageVector by lazy {
+        strokeIcon("AppsMenu") {
+            // 2x2 crisp rounded squares
+            moveTo(5.5f, 5.5f)
+            lineTo(9.5f, 5.5f)
+            lineTo(9.5f, 9.5f)
+            lineTo(5.5f, 9.5f)
+            close()
+            moveTo(14.5f, 5.5f)
+            lineTo(18.5f, 5.5f)
+            lineTo(18.5f, 9.5f)
+            lineTo(14.5f, 9.5f)
+            close()
+            moveTo(5.5f, 14.5f)
+            lineTo(9.5f, 14.5f)
+            lineTo(9.5f, 18.5f)
+            lineTo(5.5f, 18.5f)
+            close()
+            moveTo(14.5f, 14.5f)
+            lineTo(18.5f, 14.5f)
+            lineTo(18.5f, 18.5f)
+            lineTo(14.5f, 18.5f)
+            close()
+        }
+    }
+
     private fun strokeIcon(
         name: String,
         block: PathBuilder.() -> Unit,

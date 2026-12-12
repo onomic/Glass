@@ -74,9 +74,12 @@ fun SenderDashboardScreen(
     readiness: SenderReadinessState,
     hostState: SenderHostUiState,
     blackoutActive: Boolean,
+    blackoutCountdownSec: Int,
     onBlackoutChange: (Boolean) -> Unit,
+    onCancelAutoBlackout: () -> Unit,
     onSelectDisplayMode: (DisplayMode) -> Unit,
     onToggleAutoStart: (Boolean) -> Unit,
+    onToggleAutoBlackout: (Boolean) -> Unit,
     onSelectCarDpi: (Int) -> Unit,
     onStartSession: () -> Unit,
     onStopSession: () -> Unit,
@@ -230,6 +233,23 @@ fun SenderDashboardScreen(
                             modifier = Modifier.fillMaxWidth(),
                         )
 
+                        if (blackoutCountdownSec > 0) {
+                            Spacer(Modifier.height(12.dp))
+                            Surface(
+                                shape = CircleShape,
+                                color = CompanionColors.AccentSoft,
+                                border = BorderStroke(1.dp, CompanionColors.Accent.copy(alpha = 0.45f)),
+                                onClick = onCancelAutoBlackout,
+                            ) {
+                                Text(
+                                    text = "Dimming to OLED Blackout in ${blackoutCountdownSec}s · Tap to stay bright",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = CompanionColors.TextPrimary,
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                                )
+                            }
+                        }
+
                         Spacer(Modifier.height(22.dp))
 
                         Box(
@@ -286,7 +306,7 @@ fun SenderDashboardScreen(
                                 "${vStats.encodedWidth}×${vStats.encodedHeight} · ${vStats.fps} fps · $mbps Mbps"
                             }
                             isStreaming && hostState.activeSessionMode == DisplayMode.CAR_DISPLAY ->
-                                "768×820 display running · Safe to turn off phone screen"
+                                "Native Car Display running · Keep phone unlocked or in Dash Blackout"
                             isStreaming && vStats.encodedWidth > 0 ->
                                 "Encoding ${vStats.encodedWidth}×${vStats.encodedHeight} · waiting for car display"
                             hostState.peerConnected -> {
@@ -297,7 +317,7 @@ fun SenderDashboardScreen(
                                 "Connected ($ipPart)$cfgPart"
                             }
                             selectedMode == DisplayMode.CAR_DISPLAY ->
-                                "Runs apps natively at 768×820 with zero black bars — even with your phone screen off."
+                                "Runs apps natively edge-to-edge (Full or Side-by-Side Split) on your head unit."
                             else ->
                                 "Mirrors your phone's active screen to your head unit."
                         }
@@ -341,6 +361,23 @@ fun SenderDashboardScreen(
                                         ?: "Heartbeat live (${hostState.heartbeatCount} pings)",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = CompanionColors.TextPrimary,
+                                )
+                            }
+                        }
+
+                        if (blackoutCountdownSec > 0) {
+                            Spacer(Modifier.height(12.dp))
+                            Surface(
+                                shape = CircleShape,
+                                color = CompanionColors.AccentSoft,
+                                border = BorderStroke(1.dp, CompanionColors.Accent.copy(alpha = 0.45f)),
+                                onClick = onCancelAutoBlackout,
+                            ) {
+                                Text(
+                                    text = "Dimming to OLED Blackout in ${blackoutCountdownSec}s · Tap to stay bright",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = CompanionColors.TextPrimary,
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
                                 )
                             }
                         }
@@ -466,6 +503,41 @@ fun SenderDashboardScreen(
                                             }
                                         }
                                     }
+                                }
+
+                                HorizontalDivider(color = CompanionColors.Hairline)
+
+                                // Auto Dash Blackout toggle (ON by default, keeps Android 16 awake behind black OLED)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { onToggleAutoBlackout(!hostState.settings.autoDashBlackout) }
+                                        .padding(horizontal = 18.dp, vertical = 14.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f).padding(end = 14.dp)) {
+                                        Text(
+                                            text = "Auto Dash Blackout",
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = CompanionColors.TextPrimary,
+                                        )
+                                        Text(
+                                            text = "Dim to pure black OLED after 10s to save battery and prevent Android sleep",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = CompanionColors.TextSecondary,
+                                        )
+                                    }
+                                    Switch(
+                                        checked = hostState.settings.autoDashBlackout,
+                                        onCheckedChange = onToggleAutoBlackout,
+                                        colors = SwitchDefaults.colors(
+                                            checkedThumbColor = Color(0xFF031521),
+                                            checkedTrackColor = CompanionColors.Accent,
+                                            uncheckedThumbColor = CompanionColors.TextSecondary,
+                                            uncheckedTrackColor = CompanionColors.CardElevated,
+                                        ),
+                                    )
                                 }
 
                                 HorizontalDivider(color = CompanionColors.Hairline)

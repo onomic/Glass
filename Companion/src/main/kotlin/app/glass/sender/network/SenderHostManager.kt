@@ -5,7 +5,9 @@ import android.net.ConnectivityManager
 import android.os.Build
 import android.util.Log
 import androidx.core.content.ContextCompat
+import app.glass.protocol.CarLayoutMode
 import app.glass.protocol.ControlPacket
+import app.glass.protocol.GlassConstants
 import app.glass.protocol.NavAction
 import app.glass.protocol.QualityPreset
 import app.glass.protocol.StreamState
@@ -50,11 +52,6 @@ data class SenderHostUiState(
     val lastErrorMessage: String? = null,
 )
 
-/**
- * Process-scoped coordinator owning network monitoring, UDP discovery, Control TCP server,
- * Video TCP server, Shizuku controller, and unified touch/nav routing across both
- * Car Display Mode (768x820 Shizuku) and Phone Mirror Mode (MediaProjection + Accessibility).
- */
 class SenderHostManager(context: Context) {
 
     private val appContext = context.applicationContext
@@ -74,6 +71,13 @@ class SenderHostManager(context: Context) {
 
     @Volatile
     private var activeSessionConfig: ControlPacket.SessionConfig = QualityPreset.BALANCED.toSessionConfig()
+
+    @Volatile
+    private var activeLayoutConfig: ControlPacket.LayoutConfig = ControlPacket.LayoutConfig(
+        layoutMode = CarLayoutMode.FULL,
+        viewportWidth = GlassConstants.DEFAULT_CAR_VIEWPORT_WIDTH,
+        viewportHeight = GlassConstants.DEFAULT_CAR_VIEWPORT_HEIGHT,
+    )
 
     @Volatile
     private var mirrorSession: MirrorSessionController? = null
@@ -103,6 +107,15 @@ class SenderHostManager(context: Context) {
             override fun onSessionConfig(config: ControlPacket.SessionConfig) {
                 activeSessionConfig = config
                 mirrorSession?.applySessionConfig(config)
+            }
+
+            override fun onLayoutConfig(config: ControlPacket.LayoutConfig) {
+                activeLayoutConfig = config
+                mirrorSession?.applyLayoutConfig(config)
+            }
+
+            override fun onSwapPanes() {
+                mirrorSession?.swapPanes()
             }
 
             override fun onRequestKeyframe() {
@@ -214,7 +227,6 @@ class SenderHostManager(context: Context) {
             }
         }
 
-        // Notify connected car display whenever Accessibility, Shizuku, or DisplayMode readiness changes.
         scope.launch {
             combine(
                 GlassAccessibilityService.isConnected,
@@ -263,6 +275,10 @@ class SenderHostManager(context: Context) {
         preferences.setAutoStartOnConnect(enabled)
     }
 
+    fun setAutoDashBlackout(enabled: Boolean) {
+        preferences.setAutoDashBlackout(enabled)
+    }
+
     fun setCarDisplayDpi(dpi: Int) {
         preferences.setCarDisplayDpi(dpi)
         mirrorSession?.applyCarDisplayDpi(dpi)
@@ -280,15 +296,13 @@ class SenderHostManager(context: Context) {
         )
     }
 
-    fun clearError() {
-        _lastErrorMessage.value = null
-    }
-
     fun reportError(message: String) {
         _lastErrorMessage.value = message
     }
 
     fun currentSessionConfig(): ControlPacket.SessionConfig = activeSessionConfig
+
+    fun currentLayoutConfig(): ControlPacket.LayoutConfig = activeLayoutConfig
 
     fun attachMirrorSession(controller: MirrorSessionController) {
         mirrorSession = controller
@@ -309,8 +323,8 @@ class SenderHostManager(context: Context) {
         videoServer.publish(packet)
     }
 
-    fun launchAppOnCarDisplay(packageName: String, className: String): Boolean =
-        mirrorSession?.launchAppOnCarDisplay(packageName, className) == true
+    fun launchAppOnCarDisplay(packageName: String, className: String, targetDisplayId: Int = -1): Boolean =
+        mirrorSession?.launchAppOnCarDisplay(packageName, className, targetDisplayId) == true
 
     fun stopMirroring() {
         mirrorSession?.stopMirroring()
@@ -361,7 +375,7 @@ class SenderHostManager(context: Context) {
         if (mirrorSession != null || _streamState.value == StreamState.STREAMING) return
         if (!shizukuController.isReadyOrBound()) return
 
-        Log.i(TAG, "Auto-starting native 768x820 Car Display for connected head unit")
+        Log.i(TAG, "Auto-starting native Car Display for connected head unit")
         startCarDisplaySession()
     }
 
