@@ -28,25 +28,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.Bolt
-import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.ExpandLess
-import androidx.compose.material.icons.rounded.ExpandMore
-import androidx.compose.material.icons.rounded.HighQuality
-import androidx.compose.material.icons.rounded.Home
-import androidx.compose.material.icons.rounded.Lan
-import androidx.compose.material.icons.rounded.LinkOff
-import androidx.compose.material.icons.rounded.Phonelink
-import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material.icons.rounded.Smartphone
-import androidx.compose.material.icons.rounded.TouchApp
-import androidx.compose.material.icons.rounded.ViewCarousel
-import androidx.compose.material.icons.rounded.WifiTethering
+import app.glass.receiver.ui.components.GlassActionChip
+import app.glass.receiver.ui.components.GlassCircularIconButton
+import app.glass.receiver.ui.components.GlassIcons
+import app.glass.receiver.ui.components.GlassPanel
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -80,9 +65,6 @@ import app.glass.receiver.network.ConnectedSessionInfo
 import app.glass.receiver.network.DiscoveredSender
 import app.glass.receiver.network.ReceiverLinkState
 import app.glass.receiver.network.ReceiverUiState
-import app.glass.receiver.ui.components.GlassActionChip
-import app.glass.receiver.ui.components.GlassCircularIconButton
-import app.glass.receiver.ui.components.GlassPanel
 import app.glass.receiver.ui.components.GlassPrimaryButton
 import app.glass.receiver.ui.components.GlassStatusPill
 import app.glass.receiver.ui.theme.GlassColors
@@ -175,7 +157,7 @@ fun ReceiverDashboardScreen(
                     )
                     Spacer(Modifier.width(12.dp))
                     GlassCircularIconButton(
-                        icon = Icons.Rounded.Settings,
+                        icon = GlassIcons.Settings,
                         contentDescription = "Settings",
                         onClick = { showSettingsSheet = true },
                     )
@@ -231,7 +213,7 @@ fun ReceiverDashboardScreen(
                     is ReceiverLinkState.Searching, is ReceiverLinkState.Connecting -> {
                         GlassPrimaryButton(
                             text = "Stop Searching",
-                            icon = Icons.Rounded.Close,
+                            icon = GlassIcons.Close,
                             onClick = onDisconnectClick,
                             modifier = Modifier.fillMaxWidth(),
                         )
@@ -240,7 +222,7 @@ fun ReceiverDashboardScreen(
                     ReceiverLinkState.Idle -> {
                         GlassPrimaryButton(
                             text = "Connect to Phone",
-                            icon = Icons.Rounded.PlayArrow,
+                            icon = GlassIcons.PlayArrow,
                             onClick = onConnectClick,
                             modifier = Modifier.fillMaxWidth(),
                         )
@@ -253,14 +235,14 @@ fun ReceiverDashboardScreen(
                 ) {
                     GlassActionChip(
                         label = if (uiState.settings.autoConnect) "Auto-Connect On" else "Auto-Connect Off",
-                        icon = Icons.Rounded.Bolt,
+                        icon = GlassIcons.Bolt,
                         active = uiState.settings.autoConnect,
                         onClick = { onToggleAutoConnect(!uiState.settings.autoConnect) },
                         modifier = Modifier.weight(1f),
                     )
                     GlassActionChip(
                         label = uiState.settings.qualityPreset.displayName,
-                        icon = Icons.Rounded.HighQuality,
+                        icon = GlassIcons.HighQuality,
                         active = false,
                         onClick = { showSettingsSheet = true },
                         modifier = Modifier.weight(1f),
@@ -359,7 +341,7 @@ private fun StandbyHeroContent(
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
-                            imageVector = Icons.Rounded.Smartphone,
+                            imageVector = GlassIcons.Smartphone,
                             contentDescription = null,
                             tint = GlassColors.Accent,
                             modifier = Modifier.size(20.dp),
@@ -404,7 +386,7 @@ private fun StandbyHeroContent(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.WifiTethering,
+                    imageVector = GlassIcons.WifiTethering,
                     contentDescription = null,
                     tint = if (gw != null) GlassColors.Accent else GlassColors.TextTertiary,
                     modifier = Modifier.size(16.dp),
@@ -446,7 +428,7 @@ private fun ConnectedHeroContent(
             contentAlignment = Alignment.Center,
         ) {
             Icon(
-                imageVector = Icons.Rounded.CheckCircle,
+                imageVector = GlassIcons.CheckCircle,
                 contentDescription = null,
                 tint = GlassColors.Ready,
                 modifier = Modifier.size(38.dp),
@@ -484,12 +466,12 @@ private fun ConnectedHeroContent(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             TelemetryBadge(
-                icon = Icons.Rounded.Bolt,
+                icon = GlassIcons.Bolt,
                 label = session.rttMs?.let { "$it ms ping" } ?: "Measuring…",
                 tint = GlassColors.Ready,
             )
             TelemetryBadge(
-                icon = Icons.Rounded.TouchApp,
+                icon = GlassIcons.TouchApp,
                 label = if (session.senderAccessibilityEnabled) "Touch Ready" else "Touch Off",
                 tint = if (session.senderAccessibilityEnabled) GlassColors.Accent else GlassColors.Searching,
             )
@@ -509,25 +491,25 @@ private fun ConnectedHeroContent(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             ControlTestPill(
-                icon = Icons.AutoMirrored.Rounded.ArrowBack,
+                icon = GlassIcons.ArrowBack,
                 label = "Back",
                 onClick = { onSendNavAction(NavAction.BACK) },
                 modifier = Modifier.weight(1f),
             )
             ControlTestPill(
-                icon = Icons.Rounded.Home,
+                icon = GlassIcons.Home,
                 label = "Home",
                 onClick = { onSendNavAction(NavAction.HOME) },
                 modifier = Modifier.weight(1f),
             )
             ControlTestPill(
-                icon = Icons.Rounded.ViewCarousel,
+                icon = GlassIcons.ViewCarousel,
                 label = "Recents",
                 onClick = { onSendNavAction(NavAction.RECENTS) },
                 modifier = Modifier.weight(1f),
             )
             ControlTestPill(
-                icon = Icons.Rounded.Refresh,
+                icon = GlassIcons.Refresh,
                 label = "Sync",
                 onClick = onRequestKeyframe,
                 modifier = Modifier.weight(1f),
@@ -627,7 +609,7 @@ private fun DisconnectButton(
             horizontalArrangement = Arrangement.Center,
         ) {
             Icon(
-                imageVector = Icons.Rounded.LinkOff,
+                imageVector = GlassIcons.LinkOff,
                 contentDescription = null,
                 tint = GlassColors.Danger,
                 modifier = Modifier.size(22.dp),
@@ -657,7 +639,7 @@ private fun GlassWordmarkBadge() {
         contentAlignment = Alignment.Center,
     ) {
         Icon(
-            imageVector = Icons.Rounded.Phonelink,
+            imageVector = GlassIcons.Phonelink,
             contentDescription = null,
             tint = GlassColors.Accent,
             modifier = Modifier.size(20.dp),
@@ -717,7 +699,7 @@ private fun CockpitBeaconOrb(
             contentAlignment = Alignment.Center,
         ) {
             Icon(
-                imageVector = Icons.Rounded.Phonelink,
+                imageVector = GlassIcons.Phonelink,
                 contentDescription = null,
                 tint = accentColor,
                 modifier = Modifier.size(36.dp),
@@ -867,7 +849,7 @@ private fun ReceiverSettingsSheet(
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Icon(
-                                    imageVector = Icons.Rounded.Lan,
+                                    imageVector = GlassIcons.Lan,
                                     contentDescription = null,
                                     tint = GlassColors.TextSecondary,
                                     modifier = Modifier.size(20.dp),
@@ -887,7 +869,7 @@ private fun ReceiverSettingsSheet(
                                 }
                             }
                             Icon(
-                                imageVector = if (showAdvancedIp) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                imageVector = if (showAdvancedIp) GlassIcons.ExpandLess else GlassIcons.ExpandMore,
                                 contentDescription = null,
                                 tint = GlassColors.TextSecondary,
                             )
