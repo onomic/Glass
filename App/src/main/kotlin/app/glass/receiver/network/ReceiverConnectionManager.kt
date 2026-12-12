@@ -4,12 +4,18 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.os.Build
 import android.util.Log
+import android.view.Surface
 import app.glass.protocol.ControlPacket
 import app.glass.protocol.GlassConstants
 import app.glass.protocol.NavAction
 import app.glass.protocol.QualityPreset
+import app.glass.protocol.StreamState
+import app.glass.protocol.VideoRect
 import app.glass.receiver.data.ReceiverPreferences
 import app.glass.receiver.data.ReceiverSettings
+import app.glass.receiver.video.H264SurfaceDecoder
+import app.glass.receiver.video.VideoClient
+import app.glass.receiver.video.VideoTelemetry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -36,8 +42,12 @@ data class ReceiverUiState(
     val settings: ReceiverSettings = ReceiverSettings(),
     val gatewaySnapshot: NetworkGatewaySnapshot = NetworkGatewaySnapshot(),
     val discoveredSenders: List<DiscoveredSender> = emptyList(),
+    val videoTelemetry: VideoTelemetry = VideoTelemetry(),
     val lastFeedbackMessage: String? = null,
-)
+) {
+    val isVideoStreaming: Boolean
+        get() = (linkState as? ReceiverLinkState.Connected)?.session?.senderStreamState == StreamState.STREAMING
+}
 
 private data class ConnectionTarget(
     val hostIp: String,
@@ -48,7 +58,7 @@ private data class ConnectionTarget(
 
 /**
  * Orchestrates Gateway Auto-Detect, UDP Discovery, Manual IP fallback,
- * Control TCP session lifecycle, and automatic short-backoff reconnect.
+ * Control TCP session lifecycle, Hardware H.264 VideoClient/Decoder, and auto-reconnect.
  */
 class ReceiverConnectionManager(context: Context) {
 
@@ -61,6 +71,11 @@ class ReceiverConnectionManager(context: Context) {
     private val _gatewaySnapshot = MutableStateFlow(gatewayDetector.detect())
     private val _linkState = MutableStateFlow<ReceiverLinkState>(ReceiverLinkState.Idle)
     private val _feedbackMessage = MutableStateFlow<String?>(null)
+    private val _uiVisible = MutableStateFlow(true)
+
+    @Volatile
+    var activeVideoRect: VideoRect? = null
+        private set
 
     private val discoveryClient = ReceiverDiscoveryClient(
         context = appContext,
@@ -70,6 +85,15 @@ class ReceiverConnectionManager(context: Context) {
 
     private val controlClient = ControlClient(
         receiverDeviceName = buildReceiverDeviceName(),
+    )
+
+    private val videoDecoder = H264SurfaceDecoder(
+        onRequestKeyframe = { sendKeyframeRequestQuietly() },
+    )
+
+    private val videoClient = VideoClient(
+        scope = scope,
+        decoder = videoDecoder,
     )
 
     private val _uiState = MutableStateFlow(
@@ -99,18 +123,38 @@ class ReceiverConnectionManager(context: Context) {
                 preferences.settings,
                 _gatewaySnapshot,
                 discoveryClient.discoveredSenders,
+                videoDecoder.telemetry,
                 _feedbackMessage,
-            ) { link, settings, gateway, senders, feedback ->
+            ) { values ->
+                @Suppress("UNCHECKED_CAST")
                 ReceiverUiState(
-                    linkState = link,
-                    settings = settings,
-                    gatewaySnapshot = gateway,
-                    discoveredSenders = senders,
-                    lastFeedbackMessage = feedback,
+                    linkState = values[0] as ReceiverLinkState,
+                    settings = values[1] as ReceiverSettings,
+                    gatewaySnapshot = values[2] as NetworkGatewaySnapshot,
+                    discoveredSenders = values[3] as List<DiscoveredSender>,
+                    videoTelemetry = values[4] as VideoTelemetry,
+                    lastFeedbackMessage = values[5] as String?,
                 )
             }.collect { combined ->
                 _uiState.value = combined
             }
+        }
+
+        // Automatically bind/unbind the Video TCP stream to control state + Activity visibility.
+        scope.launch {
+            combine(_linkState, _uiVisible) { link, visible -> link to visible }
+                .collect { (link, visible) ->
+                    val connected = link as? ReceiverLinkState.Connected
+                    val streaming = connected != null && connected.session.senderStreamState == StreamState.STREAMING
+                    if (connected != null && streaming && visible) {
+                        videoClient.start(connected.session.hostIp, connected.session.videoPort)
+                    } else {
+                        videoClient.stop()
+                        if (!streaming) {
+                            videoDecoder.resetStream()
+                        }
+                    }
+                }
         }
 
         // Wake reconnect loop immediately when a UDP beacon arrives while searching.
@@ -139,6 +183,40 @@ class ReceiverConnectionManager(context: Context) {
         if (preferences.settings.value.autoConnect) {
             startConnectionLoop()
         }
+    }
+
+    fun onActivityStarted() {
+        _uiVisible.value = true
+        refreshNetwork()
+        if (_uiState.value.isVideoStreaming) {
+            videoDecoder.flushAndRequestSync()
+        }
+    }
+
+    /**
+     * Pauses video reception and releases MediaCodec immediately so UIS7862 SurfaceFlinger
+     * never stalls its BufferQueue when another head-unit app covers Glass.
+     */
+    fun onActivityStopped() {
+        _uiVisible.value = false
+        videoClient.stop()
+        videoDecoder.detachSurface()
+    }
+
+    fun onVideoSurfaceAvailable(surface: Surface) {
+        videoDecoder.attachSurface(surface)
+    }
+
+    fun onVideoSurfaceDestroyed() {
+        videoDecoder.detachSurface()
+    }
+
+    fun onVideoRectUpdated(rect: VideoRect) {
+        activeVideoRect = rect
+    }
+
+    fun refreshVideoStream() {
+        videoDecoder.flushAndRequestSync()
     }
 
     fun refreshNetwork() {
@@ -176,6 +254,8 @@ class ReceiverConnectionManager(context: Context) {
         pinnedTarget = null
         connectionLoopJob?.cancel()
         connectionLoopJob = null
+        videoClient.stop()
+        videoDecoder.resetStream()
         controlClient.closeCurrent()
         _linkState.value = ReceiverLinkState.Idle
         _feedbackMessage.value = null
@@ -234,6 +314,12 @@ class ReceiverConnectionManager(context: Context) {
         initialized = false
     }
 
+    private fun sendKeyframeRequestQuietly() {
+        scope.launch {
+            controlClient.send(ControlPacket.RequestKeyframe)
+        }
+    }
+
     private fun startConnectionLoop() {
         connectionLoopJob?.cancel()
         connectionLoopJob = scope.launch(Dispatchers.IO) {
@@ -280,7 +366,6 @@ class ReceiverConnectionManager(context: Context) {
                         Log.d(TAG, "Control attempt to ${target.hostIp} ended: ${e.message}")
                     }
 
-                    // If we successfully connected and later dropped, exit candidate loop to reconnect cleanly.
                     if (connectedAny) {
                         pinnedTarget = null
                         break
@@ -318,10 +403,8 @@ class ReceiverConnectionManager(context: Context) {
             }
         }
 
-        // 0. Explicit tap on a discovered phone card
         pinnedTarget?.let { addUnique(it) }
 
-        // 1. Saved Manual IP fallback (takes top priority if explicitly entered for bench testing)
         val manualIp = preferences.settings.value.manualIp.trim()
         if (manualIp.isNotEmpty()) {
             addUnique(
@@ -334,7 +417,6 @@ class ReceiverConnectionManager(context: Context) {
             )
         }
 
-        // 2. UDP-discovered Glass Companion senders (works on home Wi-Fi & hotspot)
         discoveryClient.discoveredSenders.value.forEach { sender ->
             addUnique(
                 ConnectionTarget(
@@ -346,7 +428,6 @@ class ReceiverConnectionManager(context: Context) {
             )
         }
 
-        // 3. Default IPv4 gateway auto-detect (zero-config primary path on Hotspot & USB RNDIS)
         val gateway = _gatewaySnapshot.value.gatewayIp
         if (!gateway.isNullOrBlank()) {
             addUnique(
@@ -359,7 +440,6 @@ class ReceiverConnectionManager(context: Context) {
             )
         }
 
-        // 4. Last connected phone IP fallback
         val lastHost = preferences.settings.value.lastConnectedHost
         if (lastHost.isNotBlank()) {
             addUnique(

@@ -447,7 +447,7 @@ private fun ConnectedHeroContent(
         Spacer(Modifier.height(6.dp))
 
         val streamSubtitle = when (session.senderStreamState) {
-            StreamState.STREAMING -> "Phone mirroring active · Video pipeline arrives in Milestone 3"
+            StreamState.STREAMING -> "Starting live video stream…"
             StreamState.IDLE, StreamState.PAUSED_NO_PROJECTION ->
                 "Control channel live · Tap Start Mirroring on your phone"
         }
@@ -710,7 +710,7 @@ private fun CockpitBeaconOrb(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ReceiverSettingsSheet(
+internal fun ReceiverSettingsSheet(
     selectedPreset: QualityPreset,
     onSelectPreset: (QualityPreset) -> Unit,
     autoConnect: Boolean,
