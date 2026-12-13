@@ -380,6 +380,147 @@ object GlassIcons {
         }
     }
 
+    /** Crisp 3×3 automotive app launcher grid (CarPlay / Coolwalk style). */
+    val AppsGrid: ImageVector by lazy {
+        fillIcon("AppsGrid") {
+            val coords = listOf(5.5f, 12f, 18.5f)
+            val r = 1.85f
+            for (cy in coords) {
+                for (cx in coords) {
+                    moveTo(cx + r, cy)
+                    arcTo(r, r, 0f, true, false, cx - r, cy)
+                    arcTo(r, r, 0f, true, false, cx + r, cy)
+                    close()
+                }
+            }
+        }
+    }
+
+    val Pause: ImageVector by lazy {
+        fillIcon("Pause") {
+            moveTo(6.5f, 5.5f)
+            lineTo(10f, 5.5f)
+            lineTo(10f, 18.5f)
+            lineTo(6.5f, 18.5f)
+            close()
+            moveTo(14f, 5.5f)
+            lineTo(17.5f, 5.5f)
+            lineTo(17.5f, 18.5f)
+            lineTo(14f, 18.5f)
+            close()
+        }
+    }
+
+    val SkipNext: ImageVector by lazy {
+        fillIcon("SkipNext") {
+            moveTo(6f, 6.5f)
+            lineTo(14.2f, 12f)
+            lineTo(6f, 17.5f)
+            close()
+            moveTo(16f, 6.5f)
+            lineTo(18.3f, 6.5f)
+            lineTo(18.3f, 17.5f)
+            lineTo(16f, 17.5f)
+            close()
+        }
+    }
+
+    val SkipPrevious: ImageVector by lazy {
+        fillIcon("SkipPrevious") {
+            moveTo(18f, 6.5f)
+            lineTo(9.8f, 12f)
+            lineTo(18f, 17.5f)
+            close()
+            moveTo(5.7f, 6.5f)
+            lineTo(8f, 6.5f)
+            lineTo(8f, 17.5f)
+            lineTo(5.7f, 17.5f)
+            close()
+        }
+    }
+
+    val MusicNote: ImageVector by lazy {
+        strokeIcon("MusicNote") {
+            moveTo(9f, 17.5f)
+            arcTo(2.2f, 2.2f, 0f, true, false, 9f, 13.1f)
+            arcTo(2.2f, 2.2f, 0f, true, false, 9f, 17.5f)
+            moveTo(11.2f, 15.3f)
+            lineTo(11.2f, 6f)
+            lineTo(18.5f, 4.5f)
+            lineTo(18.5f, 13.5f)
+            moveTo(16.3f, 15.7f)
+            arcTo(2.2f, 2.2f, 0f, true, false, 16.3f, 11.3f)
+            arcTo(2.2f, 2.2f, 0f, true, false, 16.3f, 15.7f)
+        }
+    }
+
+    val Mic: ImageVector by lazy {
+        strokeIcon("Mic") {
+            moveTo(12f, 3.5f)
+            arcTo(3f, 3f, 0f, false, true, 15f, 6.5f)
+            lineTo(15f, 11.5f)
+            arcTo(3f, 3f, 0f, false, true, 9f, 11.5f)
+            lineTo(9f, 6.5f)
+            arcTo(3f, 3f, 0f, false, true, 12f, 3.5f)
+            close()
+            moveTo(6.2f, 11.5f)
+            arcTo(5.8f, 5.8f, 0f, false, false, 17.8f, 11.5f)
+            moveTo(12f, 17.3f)
+            lineTo(12f, 20.5f)
+            moveTo(9f, 20.5f)
+            lineTo(15f, 20.5f)
+        }
+    }
+
+    val SplitStacked: ImageVector by lazy {
+        strokeIcon("SplitStacked") {
+            moveTo(5f, 4.5f)
+            lineTo(19f, 4.5f)
+            arcTo(2f, 2f, 0f, false, true, 21f, 6.5f)
+            lineTo(21f, 17.5f)
+            arcTo(2f, 2f, 0f, false, true, 19f, 19.5f)
+            lineTo(5f, 19.5f)
+            arcTo(2f, 2f, 0f, false, true, 3f, 17.5f)
+            lineTo(3f, 6.5f)
+            arcTo(2f, 2f, 0f, false, true, 5f, 4.5f)
+            close()
+            moveTo(3f, 12f)
+            lineTo(21f, 12f)
+        }
+    }
+
+    val ExpandFull: ImageVector by lazy {
+        strokeIcon("ExpandFull") {
+            moveTo(15f, 4.5f)
+            lineTo(19.5f, 4.5f)
+            lineTo(19.5f, 9f)
+            moveTo(19.5f, 4.5f)
+            lineTo(13.8f, 10.2f)
+            moveTo(9f, 19.5f)
+            lineTo(4.5f, 19.5f)
+            lineTo(4.5f, 15f)
+            moveTo(4.5f, 19.5f)
+            lineTo(10.2f, 13.8f)
+        }
+    }
+
+    val SteeringWheel: ImageVector by lazy {
+        strokeIcon("SteeringWheel") {
+            moveTo(12f, 3f)
+            arcTo(9f, 9f, 0f, true, false, 12f, 21f)
+            arcTo(9f, 9f, 0f, true, false, 12f, 3f)
+            moveTo(12f, 10f)
+            arcTo(2f, 2f, 0f, true, false, 12f, 14f)
+            arcTo(2f, 2f, 0f, true, false, 12f, 10f)
+            moveTo(3.6f, 10.8f)
+            lineTo(10f, 11.4f)
+            moveTo(14f, 11.4f)
+            lineTo(20.4f, 10.8f)
+            moveTo(12f, 14f)
+            lineTo(12f, 20.8f)
+        }
+    }
+
     private fun strokeIcon(
         name: String,
         block: PathBuilder.() -> Unit,

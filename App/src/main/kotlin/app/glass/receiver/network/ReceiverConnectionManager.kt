@@ -7,14 +7,17 @@ import android.util.Log
 import android.view.Surface
 import app.glass.protocol.CarLayoutMode
 import app.glass.protocol.ControlPacket
+import app.glass.protocol.DockAppEntry
 import app.glass.protocol.GlassConstants
+import app.glass.protocol.MediaAction
 import app.glass.protocol.NavAction
 import app.glass.protocol.QualityPreset
 import app.glass.protocol.StreamState
+import app.glass.protocol.TargetPane
 import app.glass.protocol.VideoRect
-import app.glass.receiver.data.NavBarMode
 import app.glass.receiver.data.ReceiverPreferences
 import app.glass.receiver.data.ReceiverSettings
+import app.glass.receiver.data.TaskbarPosition
 import app.glass.receiver.video.H264SurfaceDecoder
 import app.glass.receiver.video.VideoClient
 import app.glass.receiver.video.VideoTelemetry
@@ -47,6 +50,8 @@ data class ReceiverUiState(
     val gatewaySnapshot: NetworkGatewaySnapshot = NetworkGatewaySnapshot(),
     val discoveredSenders: List<DiscoveredSender> = emptyList(),
     val videoTelemetry: VideoTelemetry = VideoTelemetry(),
+    val mediaState: ControlPacket.MediaState = ControlPacket.MediaState(),
+    val dockApps: List<DockAppEntry> = emptyList(),
     val lastFeedbackMessage: String? = null,
 ) {
     val isVideoStreaming: Boolean
@@ -74,6 +79,8 @@ class ReceiverConnectionManager(context: Context) {
 
     private val _gatewaySnapshot = MutableStateFlow(gatewayDetector.detect())
     private val _linkState = MutableStateFlow<ReceiverLinkState>(ReceiverLinkState.Idle)
+    private val _mediaState = MutableStateFlow(ControlPacket.MediaState())
+    private val _dockApps = MutableStateFlow<List<DockAppEntry>>(emptyList())
     private val _feedbackMessage = MutableStateFlow<String?>(null)
     private val _uiVisible = MutableStateFlow(true)
 
@@ -140,6 +147,8 @@ class ReceiverConnectionManager(context: Context) {
                 _gatewaySnapshot,
                 discoveryClient.discoveredSenders,
                 videoDecoder.telemetry,
+                _mediaState,
+                _dockApps,
                 _feedbackMessage,
             ) { values ->
                 @Suppress("UNCHECKED_CAST")
@@ -149,7 +158,9 @@ class ReceiverConnectionManager(context: Context) {
                     gatewaySnapshot = values[2] as NetworkGatewaySnapshot,
                     discoveredSenders = values[3] as List<DiscoveredSender>,
                     videoTelemetry = values[4] as VideoTelemetry,
-                    lastFeedbackMessage = values[5] as String?,
+                    mediaState = values[5] as ControlPacket.MediaState,
+                    dockApps = values[6] as List<DockAppEntry>,
+                    lastFeedbackMessage = values[7] as String?,
                 )
             }.collect { combined ->
                 _uiState.value = combined
@@ -281,6 +292,7 @@ class ReceiverConnectionManager(context: Context) {
         videoDecoder.resetStream()
         controlClient.closeCurrent()
         _linkState.value = ReceiverLinkState.Idle
+        _mediaState.value = ControlPacket.MediaState()
         _feedbackMessage.value = null
     }
 
@@ -302,8 +314,20 @@ class ReceiverConnectionManager(context: Context) {
         }
     }
 
-    fun setNavBarMode(mode: NavBarMode) {
-        preferences.setNavBarMode(mode)
+    fun setTaskbarPosition(position: TaskbarPosition) {
+        preferences.setTaskbarPosition(position)
+    }
+
+    fun setSwcVoiceKeyCode(keyCode: Int) {
+        preferences.setSwcVoiceKeyCode(keyCode)
+    }
+
+    fun setSwcPlayPauseKeyCode(keyCode: Int) {
+        preferences.setSwcPlayPauseKeyCode(keyCode)
+    }
+
+    fun setSwcForwardSkipKeys(enabled: Boolean) {
+        preferences.setSwcForwardSkipKeys(enabled)
     }
 
     fun setCarLayoutMode(mode: CarLayoutMode) {
@@ -316,9 +340,62 @@ class ReceiverConnectionManager(context: Context) {
         setCarLayoutMode(next)
     }
 
+    fun flipSplitOrientation() {
+        val flipped = preferences.settings.value.carLayoutMode.flipOrientation()
+        setCarLayoutMode(flipped)
+    }
+
+    fun expandPaneToFull(isSecondaryPane: Boolean) {
+        scope.launch {
+            if (isSecondaryPane) {
+                controlClient.send(ControlPacket.SwapPanes)
+            }
+            preferences.setCarLayoutMode(CarLayoutMode.FULL)
+            controlClient.send(
+                ControlPacket.LayoutConfig(
+                    layoutMode = CarLayoutMode.FULL,
+                    viewportWidth = reportedViewportWidth,
+                    viewportHeight = reportedViewportHeight,
+                )
+            )
+        }
+    }
+
     fun swapSplitPanes() {
         scope.launch {
             controlClient.send(ControlPacket.SwapPanes)
+        }
+    }
+
+    fun sendMediaCommand(action: MediaAction) {
+        scope.launch {
+            controlClient.send(ControlPacket.MediaCommand(action))
+        }
+    }
+
+    fun triggerVoiceAssistant() {
+        scope.launch {
+            controlClient.send(ControlPacket.TriggerAssistant)
+        }
+    }
+
+    fun launchAppInPane(targetPane: TargetPane, packageName: String) {
+        scope.launch {
+            val currentMode = preferences.settings.value.carLayoutMode
+            val needsAutoSplit = (targetPane == TargetPane.SECONDARY || targetPane == TargetPane.HOME_SECONDARY) &&
+                !currentMode.isSplit
+            if (needsAutoSplit) {
+                val autoMode = CarLayoutMode.SPLIT_60_40
+                preferences.setCarLayoutMode(autoMode)
+                controlClient.send(
+                    ControlPacket.LayoutConfig(
+                        layoutMode = autoMode,
+                        viewportWidth = reportedViewportWidth,
+                        viewportHeight = reportedViewportHeight,
+                    )
+                )
+            }
+            controlClient.send(ControlPacket.LaunchApp(targetPane = targetPane, packageName = packageName))
         }
     }
 
@@ -428,6 +505,12 @@ class ReceiverConnectionManager(context: Context) {
                             },
                             onSessionUpdated = { updated ->
                                 _linkState.value = ReceiverLinkState.Connected(updated)
+                            },
+                            onMediaState = { media ->
+                                _mediaState.value = media
+                            },
+                            onDockApps = { dock ->
+                                _dockApps.value = dock.apps
                             },
                         )
                     } catch (e: CancellationException) {

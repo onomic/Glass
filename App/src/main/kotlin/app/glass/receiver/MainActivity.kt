@@ -2,6 +2,7 @@ package app.glass.receiver
 
 import android.os.Bundle
 import android.os.SystemClock
+import android.view.KeyEvent
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -16,6 +17,8 @@ import androidx.compose.runtime.setValue
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import app.glass.protocol.NavAction
+import app.glass.receiver.input.SteeringWheelController
+import app.glass.receiver.input.SwcLearnTarget
 import app.glass.receiver.network.ReceiverLinkState
 import app.glass.receiver.ui.ReceiverDashboardScreen
 import app.glass.receiver.ui.ReceiverSettingsSheet
@@ -28,6 +31,21 @@ class MainActivity : ComponentActivity() {
         (application as GlassReceiverApplication).connectionManager
     }
 
+    private val steeringWheelController by lazy {
+        SteeringWheelController(
+            context = this,
+            settingsProvider = { connectionManager.preferences.settings.value },
+            onMediaAction = { action -> connectionManager.sendMediaCommand(action) },
+            onTriggerAssistant = { connectionManager.triggerVoiceAssistant() },
+            onLearnedKey = { target, keyCode ->
+                when (target) {
+                    SwcLearnTarget.VOICE_ASSISTANT -> connectionManager.setSwcVoiceKeyCode(keyCode)
+                    SwcLearnTarget.PLAY_PAUSE -> connectionManager.setSwcPlayPauseKeyCode(keyCode)
+                }
+            },
+        )
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         configureAutomotiveSystemBars()
@@ -35,6 +53,9 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val uiState by connectionManager.uiState.collectAsState()
+            val swcLearningTarget by steeringWheelController.learningTarget.collectAsState()
+            val swcLastLearnedSummary by steeringWheelController.lastLearnedSummary.collectAsState()
+
             var showStreamSettingsSheet by rememberSaveable { mutableStateOf(false) }
             var showCommandOverlay by rememberSaveable { mutableStateOf(false) }
             val recentBackPressTimes = remember { ArrayDeque<Long>(4) }
@@ -54,11 +75,14 @@ class MainActivity : ComponentActivity() {
             }
 
             // Intercept native head unit FYT bottom-dock BACK button while streaming:
-            // - Single / double tap sends Back to the active phone / Car Display pane.
-            // - Quick triple-tap (within 850 ms) opens the Glass Quick Command Menu (essential in No Bar mode!).
+            // - Single / double tap sends Back to the active Car OS window pane.
+            // - Quick triple-tap (within 850 ms) opens the Glass Quick Command Menu.
             BackHandler(enabled = showVideo) {
                 when {
-                    showStreamSettingsSheet -> showStreamSettingsSheet = false
+                    showStreamSettingsSheet -> {
+                        steeringWheelController.cancelLearning()
+                        showStreamSettingsSheet = false
+                    }
                     showCommandOverlay -> showCommandOverlay = false
                     else -> {
                         val now = SystemClock.elapsedRealtime()
@@ -85,8 +109,10 @@ class MainActivity : ComponentActivity() {
                         session = connected.session,
                         telemetry = uiState.videoTelemetry,
                         showStatsHud = uiState.settings.showStatsHud,
-                        navBarMode = uiState.settings.navBarMode,
+                        taskbarPosition = uiState.settings.taskbarPosition,
                         carLayoutMode = uiState.settings.carLayoutMode,
+                        mediaState = uiState.mediaState,
+                        dockApps = uiState.dockApps,
                         commandOverlayVisible = showCommandOverlay,
                         onDismissCommandOverlay = { showCommandOverlay = false },
                         onSurfaceAvailable = { surface ->
@@ -107,6 +133,15 @@ class MainActivity : ComponentActivity() {
                         onNavAction = { action ->
                             connectionManager.sendNavAction(action)
                         },
+                        onMediaAction = { action ->
+                            connectionManager.sendMediaCommand(action)
+                        },
+                        onTriggerAssistant = {
+                            connectionManager.triggerVoiceAssistant()
+                        },
+                        onLaunchApp = { pane, pkg ->
+                            connectionManager.launchAppInPane(pane, pkg)
+                        },
                         onCycleLayoutMode = {
                             connectionManager.cycleCarLayoutMode()
                         },
@@ -115,6 +150,12 @@ class MainActivity : ComponentActivity() {
                         },
                         onSwapPanes = {
                             connectionManager.swapSplitPanes()
+                        },
+                        onFlipOrientation = {
+                            connectionManager.flipSplitOrientation()
+                        },
+                        onExpandPaneFull = { isSecondary ->
+                            connectionManager.expandPaneToFull(isSecondary)
                         },
                         onRefreshVideo = {
                             connectionManager.refreshVideoStream()
@@ -131,10 +172,20 @@ class MainActivity : ComponentActivity() {
                         ReceiverSettingsSheet(
                             selectedPreset = uiState.settings.qualityPreset,
                             onSelectPreset = { connectionManager.setQualityPreset(it) },
-                            selectedNavBarMode = uiState.settings.navBarMode,
-                            onSelectNavBarMode = { connectionManager.setNavBarMode(it) },
+                            selectedTaskbarPosition = uiState.settings.taskbarPosition,
+                            onSelectTaskbarPosition = { connectionManager.setTaskbarPosition(it) },
                             selectedCarLayoutMode = uiState.settings.carLayoutMode,
                             onSelectCarLayoutMode = { connectionManager.setCarLayoutMode(it) },
+                            swcVoiceKeyCode = uiState.settings.swcVoiceKeyCode,
+                            swcPlayPauseKeyCode = uiState.settings.swcPlayPauseKeyCode,
+                            swcForwardSkipKeys = uiState.settings.swcForwardSkipKeys,
+                            swcLearningTarget = swcLearningTarget,
+                            swcLastLearnedSummary = swcLastLearnedSummary,
+                            onSetSwcVoiceKeyCode = { connectionManager.setSwcVoiceKeyCode(it) },
+                            onSetSwcPlayPauseKeyCode = { connectionManager.setSwcPlayPauseKeyCode(it) },
+                            onToggleSwcForwardSkipKeys = { connectionManager.setSwcForwardSkipKeys(it) },
+                            onStartSwcLearning = { steeringWheelController.startLearning(it) },
+                            onCancelSwcLearning = { steeringWheelController.cancelLearning() },
                             autoConnect = uiState.settings.autoConnect,
                             onToggleAutoConnect = { connectionManager.setAutoConnect(it) },
                             showStatsHud = uiState.settings.showStatsHud,
@@ -142,23 +193,34 @@ class MainActivity : ComponentActivity() {
                             manualIp = uiState.settings.manualIp,
                             onManualIpChange = { connectionManager.setManualIp(it) },
                             onConnectManualNow = {
+                                steeringWheelController.cancelLearning()
                                 showStreamSettingsSheet = false
                                 connectionManager.connectNow()
                             },
-                            onDismiss = { showStreamSettingsSheet = false },
+                            onDismiss = {
+                                steeringWheelController.cancelLearning()
+                                showStreamSettingsSheet = false
+                            },
                         )
                     }
                 } else {
                     ReceiverDashboardScreen(
                         uiState = uiState,
+                        swcLearningTarget = swcLearningTarget,
+                        swcLastLearnedSummary = swcLastLearnedSummary,
                         onConnectClick = { connectionManager.connectNow() },
                         onDisconnectClick = { connectionManager.disconnect() },
                         onSelectDiscovered = { connectionManager.connectToDiscovered(it) },
                         onToggleAutoConnect = { connectionManager.setAutoConnect(it) },
                         onToggleStatsHud = { connectionManager.setShowStatsHud(it) },
                         onSelectPreset = { connectionManager.setQualityPreset(it) },
-                        onSelectNavBarMode = { connectionManager.setNavBarMode(it) },
+                        onSelectTaskbarPosition = { connectionManager.setTaskbarPosition(it) },
                         onSelectCarLayoutMode = { connectionManager.setCarLayoutMode(it) },
+                        onSetSwcVoiceKeyCode = { connectionManager.setSwcVoiceKeyCode(it) },
+                        onSetSwcPlayPauseKeyCode = { connectionManager.setSwcPlayPauseKeyCode(it) },
+                        onToggleSwcForwardSkipKeys = { connectionManager.setSwcForwardSkipKeys(it) },
+                        onStartSwcLearning = { steeringWheelController.startLearning(it) },
+                        onCancelSwcLearning = { steeringWheelController.cancelLearning() },
                         onManualIpChange = { connectionManager.setManualIp(it) },
                         onSendNavAction = { connectionManager.sendNavAction(it) },
                         onRequestKeyframe = { connectionManager.requestKeyframe() },
@@ -168,13 +230,22 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (steeringWheelController.handleKeyEvent(event, fromMediaSession = false)) {
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
     override fun onStart() {
         super.onStart()
         configureAutomotiveSystemBars()
+        steeringWheelController.start()
         connectionManager.onActivityStarted()
     }
 
     override fun onStop() {
+        steeringWheelController.stop()
         connectionManager.onActivityStopped()
         super.onStop()
     }

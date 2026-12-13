@@ -78,6 +78,7 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val serviceConnected by GlassAccessibilityService.isConnected.collectAsState()
+            val notifListenerConnected by app.glass.sender.media.GlassNotificationListenerService.isConnected.collectAsState()
             val hostState by hostManager.uiState.collectAsState()
             var readiness by remember { mutableStateOf(queryReadiness()) }
             var blackoutActive by rememberSaveable { mutableStateOf(false) }
@@ -141,6 +142,7 @@ class MainActivity : ComponentActivity() {
                     readiness = queryReadiness()
                     hostManager.refreshNetwork()
                     hostManager.shizukuController.refreshStatus()
+                    hostManager.mediaDockBridge.rebindActiveSessions()
                 }
                 onPermissionUpdated = refresh
                 val observer = LifecycleEventObserver { _, event ->
@@ -157,6 +159,7 @@ class MainActivity : ComponentActivity() {
 
             val effectiveReadiness = readiness.copy(
                 accessibilityEnabled = serviceConnected || readiness.accessibilityEnabled,
+                notificationListenerEnabled = notifListenerConnected || readiness.notificationListenerEnabled,
                 networkAvailable = hostState.networkSnapshot.hasLocalNetwork,
                 networkLabel = hostState.networkSnapshot.summaryLabel,
             )
@@ -197,6 +200,9 @@ class MainActivity : ComponentActivity() {
                     onConfigureShizuku = { handleShizukuAction(hostState.shizukuStatus) },
                     onOpenAccessibilitySettings = {
                         startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                    },
+                    onOpenNotificationListenerSettings = {
+                        startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
                     },
                     onRequestNotifications = {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -295,6 +301,7 @@ class MainActivity : ComponentActivity() {
 
         return SenderReadinessState(
             accessibilityEnabled = isAccessibilityServiceEnabled(),
+            notificationListenerEnabled = hostManager.mediaDockBridge.isNotificationAccessEnabled(),
             notificationsGranted = notificationsGranted,
             batteryUnrestricted = batteryUnrestricted,
         )

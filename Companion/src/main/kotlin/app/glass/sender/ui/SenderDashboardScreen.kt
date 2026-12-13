@@ -63,6 +63,7 @@ import app.glass.sender.ui.theme.CompanionColors
 
 data class SenderReadinessState(
     val accessibilityEnabled: Boolean = false,
+    val notificationListenerEnabled: Boolean = false,
     val notificationsGranted: Boolean = false,
     val batteryUnrestricted: Boolean = false,
     val networkAvailable: Boolean = false,
@@ -85,6 +86,7 @@ fun SenderDashboardScreen(
     onStopSession: () -> Unit,
     onConfigureShizuku: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
+    onOpenNotificationListenerSettings: () -> Unit,
     onRequestNotifications: () -> Unit,
     onOpenBatterySettings: () -> Unit,
 ) {
@@ -232,23 +234,6 @@ fun SenderDashboardScreen(
                             onSelect = onSelectDisplayMode,
                             modifier = Modifier.fillMaxWidth(),
                         )
-
-                        if (blackoutCountdownSec > 0) {
-                            Spacer(Modifier.height(12.dp))
-                            Surface(
-                                shape = CircleShape,
-                                color = CompanionColors.AccentSoft,
-                                border = BorderStroke(1.dp, CompanionColors.Accent.copy(alpha = 0.45f)),
-                                onClick = onCancelAutoBlackout,
-                            ) {
-                                Text(
-                                    text = "Dimming to OLED Blackout in ${blackoutCountdownSec}s · Tap to stay bright",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = CompanionColors.TextPrimary,
-                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                                )
-                            }
-                        }
 
                         Spacer(Modifier.height(22.dp))
 
@@ -610,6 +595,19 @@ fun SenderDashboardScreen(
                                 else -> null
                             },
                             onClick = if (shizukuReady) null else onConfigureShizuku,
+                        )
+                        HorizontalDivider(color = CompanionColors.Hairline)
+                        ReadinessRow(
+                            icon = CompanionIcons.NotificationsActive,
+                            title = "Now Playing & Car Alerts",
+                            subtitle = if (readiness.notificationListenerEnabled) {
+                                "Live album art & music widget active"
+                            } else {
+                                "Enable Notification Access for the taskbar music widget"
+                            },
+                            ready = readiness.notificationListenerEnabled,
+                            actionLabel = "Enable",
+                            onClick = onOpenNotificationListenerSettings,
                         )
                         HorizontalDivider(color = CompanionColors.Hairline)
                         ReadinessRow(

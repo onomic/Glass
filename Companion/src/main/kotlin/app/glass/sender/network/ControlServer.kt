@@ -4,9 +4,11 @@ import android.util.Log
 import app.glass.protocol.ControlFraming
 import app.glass.protocol.ControlPacket
 import app.glass.protocol.GlassConstants
+import app.glass.protocol.MediaAction
 import app.glass.protocol.NavAction
 import app.glass.protocol.PeerRole
 import app.glass.protocol.StreamState
+import app.glass.protocol.TargetPane
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -45,6 +47,9 @@ interface ControlServerListener {
     fun onSwapPanes() {}
     fun onRequestKeyframe() {}
     fun onNavCommand(action: NavAction) {}
+    fun onMediaCommand(action: MediaAction) {}
+    fun onTriggerAssistant() {}
+    fun onLaunchApp(targetPane: TargetPane, packageName: String) {}
     fun onTouchEvent(event: ControlPacket.TouchEvent) {}
     fun onClientConnected(peerName: String, peerIp: String) {}
     fun onClientDisconnected() {}
@@ -254,11 +259,37 @@ class ControlServer(
                             listener.onNavCommand(packet.action)
                         }
 
+                        is ControlPacket.MediaCommand -> {
+                            connectedState = connectedState.copy(
+                                lastControlSummary = "Media: ${packet.action.name}",
+                            )
+                            _state.value = connectedState
+                            listener.onMediaCommand(packet.action)
+                        }
+
+                        ControlPacket.TriggerAssistant -> {
+                            connectedState = connectedState.copy(
+                                lastControlSummary = "Voice Assistant",
+                            )
+                            _state.value = connectedState
+                            listener.onTriggerAssistant()
+                        }
+
+                        is ControlPacket.LaunchApp -> {
+                            connectedState = connectedState.copy(
+                                lastControlSummary = "Launch: ${packet.packageName.ifBlank { packet.targetPane.name }}",
+                            )
+                            _state.value = connectedState
+                            listener.onLaunchApp(packet.targetPane, packet.packageName)
+                        }
+
                         is ControlPacket.TouchEvent -> {
                             listener.onTouchEvent(packet)
                         }
 
-                        is ControlPacket.SenderStatus -> Unit
+                        is ControlPacket.SenderStatus,
+                        is ControlPacket.MediaState,
+                        is ControlPacket.DockApps -> Unit
                     }
                 }
             } catch (e: SocketTimeoutException) {

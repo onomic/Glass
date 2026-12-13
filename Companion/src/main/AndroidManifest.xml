@@ -31,15 +31,27 @@
             </intent-filter>
         </activity>
 
-        <!-- Native 768x820 automotive launcher displayed inside the virtual Car Display (supports dual split panes) -->
+        <!-- Native automotive launcher displayed inside the virtual Car Display (supports dual split panes) -->
         <activity
             android:name=".carhome.GlassCarHomeActivity"
+            android:autoRemoveFromRecents="true"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|density|keyboardHidden"
+            android:excludeFromRecents="true"
             android:exported="true"
             android:launchMode="standard"
             android:resizeableActivity="true"
             android:taskAffinity="app.glass.carhome"
             android:theme="@style/Theme.GlassSender" />
+
+        <service
+            android:name=".media.GlassNotificationListenerService"
+            android:exported="true"
+            android:label="Glass Media &amp; Car Alerts"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
 
         <service
             android:name=".touch.GlassAccessibilityService"

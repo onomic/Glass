@@ -1,27 +1,28 @@
 package app.glass.receiver.data
 
 import android.content.Context
+import android.view.KeyEvent
 import app.glass.protocol.CarLayoutMode
 import app.glass.protocol.QualityPreset
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
-enum class NavBarMode(
+enum class TaskbarPosition(
     val displayName: String,
     val subtitle: String,
 ) {
-    FLOATING_PILL(
-        displayName = "Floating Pill",
-        subtitle = "Draggable left-edge pill over fullscreen video",
+    BOTTOM(
+        displayName = "Bottom Taskbar",
+        subtitle = "Coolwalk-style bottom dock with wide Now Playing widget",
     ),
-    DRIVER_DOCK(
-        displayName = "Left Driver Dock",
-        subtitle = "Always-visible left bar beside video (CarPlay style)",
+    LEFT(
+        displayName = "Left Dock",
+        subtitle = "CarPlay-style driver-side dock (clear of right-edge dead zone)",
     ),
-    NO_BAR(
-        displayName = "No Bar",
-        subtitle = "Pure fullscreen · Head unit Back = Back, 3× Back = Menu",
+    RIGHT(
+        displayName = "Right Dock",
+        subtitle = "Vertical dock anchored along the right edge",
     ),
 }
 
@@ -29,11 +30,39 @@ data class ReceiverSettings(
     val autoConnect: Boolean = true,
     val showStatsHud: Boolean = false,
     val qualityPreset: QualityPreset = QualityPreset.BALANCED,
-    val navBarMode: NavBarMode = NavBarMode.FLOATING_PILL,
+    val taskbarPosition: TaskbarPosition = TaskbarPosition.BOTTOM,
     val carLayoutMode: CarLayoutMode = CarLayoutMode.FULL,
     val manualIp: String = "",
     val lastConnectedHost: String = "",
+    // Steering Wheel Control (SWC) mappings
+    val swcVoiceKeyCode: Int = KeyEvent.KEYCODE_MEDIA_FAST_FORWARD,
+    val swcPlayPauseKeyCode: Int = KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+    val swcForwardSkipKeys: Boolean = false,
 )
+
+fun swcKeyDisplayName(keyCode: Int): String = when (keyCode) {
+    SWC_KEY_DISABLED -> "Disabled"
+    KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> "Fast Forward (90)"
+    KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> "Play / Pause (85)"
+    KeyEvent.KEYCODE_MEDIA_PLAY -> "Media Play (126)"
+    KeyEvent.KEYCODE_MEDIA_PAUSE -> "Media Pause (127)"
+    KeyEvent.KEYCODE_MEDIA_NEXT -> "Next Track (87)"
+    KeyEvent.KEYCODE_MEDIA_PREVIOUS -> "Previous Track (88)"
+    KeyEvent.KEYCODE_MEDIA_REWIND -> "Rewind (89)"
+    KeyEvent.KEYCODE_VOICE_ASSIST -> "Voice Assist (231)"
+    KeyEvent.KEYCODE_SEARCH -> "Search / Voice (84)"
+    KeyEvent.KEYCODE_HEADSETHOOK -> "Headset / Call (79)"
+    else -> {
+        val raw = KeyEvent.keyCodeToString(keyCode)
+            .removePrefix("KEYCODE_")
+            .replace('_', ' ')
+            .lowercase()
+            .replaceFirstChar { it.uppercase() }
+        "$raw ($keyCode)"
+    }
+}
+
+const val SWC_KEY_DISABLED: Int = -1
 
 class ReceiverPreferences(context: Context) {
 
@@ -57,9 +86,9 @@ class ReceiverPreferences(context: Context) {
         _settings.value = _settings.value.copy(qualityPreset = preset)
     }
 
-    fun setNavBarMode(mode: NavBarMode) {
-        prefs.edit().putString(KEY_NAV_BAR_MODE, mode.name).apply()
-        _settings.value = _settings.value.copy(navBarMode = mode)
+    fun setTaskbarPosition(position: TaskbarPosition) {
+        prefs.edit().putString(KEY_TASKBAR_POSITION, position.name).apply()
+        _settings.value = _settings.value.copy(taskbarPosition = position)
     }
 
     fun setCarLayoutMode(mode: CarLayoutMode) {
@@ -80,14 +109,29 @@ class ReceiverPreferences(context: Context) {
         _settings.value = _settings.value.copy(lastConnectedHost = cleaned)
     }
 
+    fun setSwcVoiceKeyCode(keyCode: Int) {
+        prefs.edit().putInt(KEY_SWC_VOICE_KEY, keyCode).apply()
+        _settings.value = _settings.value.copy(swcVoiceKeyCode = keyCode)
+    }
+
+    fun setSwcPlayPauseKeyCode(keyCode: Int) {
+        prefs.edit().putInt(KEY_SWC_PLAY_PAUSE_KEY, keyCode).apply()
+        _settings.value = _settings.value.copy(swcPlayPauseKeyCode = keyCode)
+    }
+
+    fun setSwcForwardSkipKeys(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_SWC_FORWARD_SKIPS, enabled).apply()
+        _settings.value = _settings.value.copy(swcForwardSkipKeys = enabled)
+    }
+
     private fun load(): ReceiverSettings {
         val presetName = prefs.getString(KEY_QUALITY_PRESET, QualityPreset.BALANCED.name)
         val preset = QualityPreset.entries.firstOrNull { it.name == presetName }
             ?: QualityPreset.BALANCED
 
-        val navName = prefs.getString(KEY_NAV_BAR_MODE, NavBarMode.FLOATING_PILL.name)
-        val navMode = NavBarMode.entries.firstOrNull { it.name == navName }
-            ?: NavBarMode.FLOATING_PILL
+        val posName = prefs.getString(KEY_TASKBAR_POSITION, TaskbarPosition.BOTTOM.name)
+        val taskbarPosition = TaskbarPosition.entries.firstOrNull { it.name == posName }
+            ?: TaskbarPosition.BOTTOM
 
         val layoutName = prefs.getString(KEY_CAR_LAYOUT_MODE, CarLayoutMode.FULL.name)
         val layoutMode = CarLayoutMode.entries.firstOrNull { it.name == layoutName }
@@ -97,10 +141,13 @@ class ReceiverPreferences(context: Context) {
             autoConnect = prefs.getBoolean(KEY_AUTO_CONNECT, true),
             showStatsHud = prefs.getBoolean(KEY_SHOW_STATS_HUD, false),
             qualityPreset = preset,
-            navBarMode = navMode,
+            taskbarPosition = taskbarPosition,
             carLayoutMode = layoutMode,
             manualIp = prefs.getString(KEY_MANUAL_IP, "").orEmpty(),
             lastConnectedHost = prefs.getString(KEY_LAST_HOST, "").orEmpty(),
+            swcVoiceKeyCode = prefs.getInt(KEY_SWC_VOICE_KEY, KeyEvent.KEYCODE_MEDIA_FAST_FORWARD),
+            swcPlayPauseKeyCode = prefs.getInt(KEY_SWC_PLAY_PAUSE_KEY, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE),
+            swcForwardSkipKeys = prefs.getBoolean(KEY_SWC_FORWARD_SKIPS, false),
         )
     }
 
@@ -109,9 +156,12 @@ class ReceiverPreferences(context: Context) {
         private const val KEY_AUTO_CONNECT = "auto_connect"
         private const val KEY_SHOW_STATS_HUD = "show_stats_hud"
         private const val KEY_QUALITY_PRESET = "quality_preset"
-        private const val KEY_NAV_BAR_MODE = "nav_bar_mode"
+        private const val KEY_TASKBAR_POSITION = "taskbar_position"
         private const val KEY_CAR_LAYOUT_MODE = "car_layout_mode"
         private const val KEY_MANUAL_IP = "manual_ip"
         private const val KEY_LAST_HOST = "last_connected_host"
+        private const val KEY_SWC_VOICE_KEY = "swc_voice_key_code"
+        private const val KEY_SWC_PLAY_PAUSE_KEY = "swc_play_pause_key_code"
+        private const val KEY_SWC_FORWARD_SKIPS = "swc_forward_skip_keys"
     }
 }

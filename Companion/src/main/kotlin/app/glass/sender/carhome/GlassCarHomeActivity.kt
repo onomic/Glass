@@ -104,6 +104,7 @@ class GlassCarHomeActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        registerInstance(this)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
@@ -156,6 +157,11 @@ class GlassCarHomeActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    override fun onDestroy() {
+        unregisterInstance(this)
+        super.onDestroy()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -245,6 +251,53 @@ class GlassCarHomeActivity : ComponentActivity() {
     companion object {
         private const val ICON_RENDER_PX = 128
 
+        private val instanceLock = Any()
+        private val activeInstances = mutableListOf<java.lang.ref.WeakReference<GlassCarHomeActivity>>()
+
+        private fun registerInstance(activity: GlassCarHomeActivity) {
+            val targetDisplayId = activity.display?.displayId ?: -1
+            val stale = mutableListOf<GlassCarHomeActivity>()
+            synchronized(instanceLock) {
+                val iter = activeInstances.iterator()
+                while (iter.hasNext()) {
+                    val existing = iter.next().get()
+                    if (existing == null || existing.isFinishing || existing.isDestroyed) {
+                        iter.remove()
+                    } else if (existing !== activity && targetDisplayId > 0 && existing.display?.displayId == targetDisplayId) {
+                        stale.add(existing)
+                        iter.remove()
+                    }
+                }
+                activeInstances.add(java.lang.ref.WeakReference(activity))
+            }
+            stale.forEach { old ->
+                runCatching { old.finishAndRemoveTask() }
+            }
+        }
+
+        private fun unregisterInstance(activity: GlassCarHomeActivity) {
+            synchronized(instanceLock) {
+                activeInstances.removeAll { ref ->
+                    val existing = ref.get()
+                    existing == null || existing === activity
+                }
+            }
+        }
+
+        fun finishAllInstances() {
+            val snapshot = synchronized(instanceLock) {
+                val list = activeInstances.mapNotNull { it.get() }
+                activeInstances.clear()
+                list
+            }
+            if (snapshot.isEmpty()) return
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                snapshot.forEach { act ->
+                    runCatching { act.finishAndRemoveTask() }
+                }
+            }
+        }
+
         private val PREFERRED_DRIVING_PACKAGES = listOf(
             "com.google.android.apps.maps",
             "com.waze",
@@ -291,8 +344,14 @@ private fun GlassCarHomeScreen(
             .background(CompanionColors.Canvas),
     ) {
         val isCompactPane = maxWidth < 410.dp
-        val columns = if (isCompactPane) 2 else 3
-        val hPad = if (isCompactPane) 14.dp else 22.dp
+        val isShortStackedPane = maxHeight < 420.dp && maxWidth >= 460.dp
+        val columns = when {
+            isCompactPane -> 2
+            isShortStackedPane -> 4
+            else -> 3
+        }
+        val hPad = if (isCompactPane) 14.dp else 20.dp
+        val vPad = if (isShortStackedPane) 12.dp else 18.dp
 
         Box(
             modifier = Modifier
@@ -311,7 +370,7 @@ private fun GlassCarHomeScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = hPad, vertical = 18.dp),
+                .padding(horizontal = hPad, vertical = vPad),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),

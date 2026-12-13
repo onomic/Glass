@@ -11,6 +11,8 @@ interface IGlassShellService {
     int getSlotDisplayId(int slot);
     boolean injectMotionEventToDisplay(in MotionEvent event, int displayId);
     boolean injectKeyAction(int keyCode, int displayId);
+    boolean injectGlobalKeyEvent(int keyCode);
+    boolean triggerVoiceAssistant();
     boolean launchActivityOnDisplay(String packageName, String className, int displayId, boolean multipleTask);
     void destroy();
 }

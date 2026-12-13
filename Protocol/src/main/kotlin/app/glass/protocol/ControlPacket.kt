@@ -12,13 +12,18 @@ enum class ControlPacketType(val wireId: Byte) {
     HELLO(0x01),
     TOUCH_EVENT(0x10),
     NAV_ACTION(0x11),
+    MEDIA_COMMAND(0x12),
+    TRIGGER_ASSISTANT(0x13),
+    LAUNCH_APP(0x14),
     REQUEST_KEYFRAME(0x20),
     SESSION_CONFIG(0x21),
     LAYOUT_CONFIG(0x22),
     SWAP_PANES(0x23),
     HEARTBEAT_PING(0x30),
     HEARTBEAT_PONG(0x31),
-    SENDER_STATUS(0x40);
+    SENDER_STATUS(0x40),
+    MEDIA_STATE(0x41),
+    DOCK_APPS(0x42);
 
     companion object {
         fun fromWireId(id: Byte): ControlPacketType =
@@ -63,21 +68,76 @@ enum class NavAction(val wireId: Byte) {
     }
 }
 
+enum class MediaAction(val wireId: Byte) {
+    PLAY_PAUSE(0x00),
+    NEXT(0x01),
+    PREVIOUS(0x02),
+    PLAY(0x03),
+    PAUSE(0x04);
+
+    companion object {
+        fun fromWireId(id: Byte): MediaAction =
+            entries.firstOrNull { it.wireId == id }
+                ?: throw ProtocolException("Unknown media action: $id")
+    }
+}
+
+enum class TargetPane(val wireId: Byte) {
+    ACTIVE(0x00),
+    PRIMARY(0x01),
+    SECONDARY(0x02),
+    HOME_PRIMARY(0x03),
+    HOME_SECONDARY(0x04);
+
+    companion object {
+        fun fromWireId(id: Byte): TargetPane =
+            entries.firstOrNull { it.wireId == id }
+                ?: throw ProtocolException("Unknown target pane: $id")
+    }
+}
+
 enum class CarLayoutMode(
     val wireId: Byte,
     val displayName: String,
     val shortLabel: String,
+    val isVerticalSplit: Boolean,
+    val primaryFraction: Float,
 ) {
-    FULL(0x00, "Full Screen", "Full"),
-    SPLIT_50_50(0x01, "50 / 50 Split", "50/50"),
-    SPLIT_60_40(0x02, "60 / 40 Split", "60/40");
+    FULL(0x00, "Full Screen", "Full", false, 1.0f),
+    SPLIT_50_50(0x01, "Side-by-Side 50 / 50", "50/50", false, 0.50f),
+    SPLIT_60_40(0x02, "Side-by-Side 60 / 40", "60/40", false, 0.60f),
+    SPLIT_40_60(0x03, "Side-by-Side 40 / 60", "40/60", false, 0.40f),
+    STACK_50_50(0x04, "Stacked 50 / 50", "Top 50/50", true, 0.50f),
+    STACK_60_40(0x05, "Stacked 60 / 40", "Top 60/40", true, 0.60f),
+    STACK_40_60(0x06, "Stacked 40 / 60", "Top 40/60", true, 0.40f);
 
     val isSplit: Boolean get() = this != FULL
 
     fun next(): CarLayoutMode = when (this) {
+        FULL -> SPLIT_60_40
+        SPLIT_60_40 -> SPLIT_50_50
+        SPLIT_50_50 -> STACK_60_40
+        STACK_60_40 -> STACK_50_50
+        else -> FULL
+    }
+
+    fun flipOrientation(): CarLayoutMode = when (this) {
         FULL -> SPLIT_50_50
-        SPLIT_50_50 -> SPLIT_60_40
-        SPLIT_60_40 -> FULL
+        SPLIT_50_50 -> STACK_50_50
+        SPLIT_60_40 -> STACK_60_40
+        SPLIT_40_60 -> STACK_40_60
+        STACK_50_50 -> SPLIT_50_50
+        STACK_60_40 -> SPLIT_60_40
+        STACK_40_60 -> SPLIT_40_60
+    }
+
+    fun withPrimaryRatio(ratioPercent: Int): CarLayoutMode = when {
+        isVerticalSplit && ratioPercent >= 55 -> STACK_60_40
+        isVerticalSplit && ratioPercent <= 45 -> STACK_40_60
+        isVerticalSplit -> STACK_50_50
+        ratioPercent >= 55 -> SPLIT_60_40
+        ratioPercent <= 45 -> SPLIT_40_60
+        else -> SPLIT_50_50
     }
 
     companion object {
@@ -96,6 +156,27 @@ enum class StreamState(val wireId: Byte) {
         fun fromWireId(id: Byte): StreamState =
             entries.firstOrNull { it.wireId == id }
                 ?: throw ProtocolException("Unknown stream state: $id")
+    }
+}
+
+data class DockAppEntry(
+    val packageName: String,
+    val label: String,
+    val iconBytes: ByteArray = ByteArray(0),
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is DockAppEntry) return false
+        return packageName == other.packageName &&
+            label == other.label &&
+            iconBytes.contentEquals(other.iconBytes)
+    }
+
+    override fun hashCode(): Int {
+        var result = packageName.hashCode()
+        result = 31 * result + label.hashCode()
+        result = 31 * result + iconBytes.contentHashCode()
+        return result
     }
 }
 
@@ -137,6 +218,23 @@ sealed class ControlPacket {
         val action: NavAction,
     ) : ControlPacket() {
         override val packetType: ControlPacketType = ControlPacketType.NAV_ACTION
+    }
+
+    data class MediaCommand(
+        val action: MediaAction,
+    ) : ControlPacket() {
+        override val packetType: ControlPacketType = ControlPacketType.MEDIA_COMMAND
+    }
+
+    data object TriggerAssistant : ControlPacket() {
+        override val packetType: ControlPacketType = ControlPacketType.TRIGGER_ASSISTANT
+    }
+
+    data class LaunchApp(
+        val targetPane: TargetPane,
+        val packageName: String = "",
+    ) : ControlPacket() {
+        override val packetType: ControlPacketType = ControlPacketType.LAUNCH_APP
     }
 
     data object RequestKeyframe : ControlPacket() {
@@ -200,6 +298,46 @@ sealed class ControlPacket {
     ) : ControlPacket() {
         override val packetType: ControlPacketType = ControlPacketType.SENDER_STATUS
     }
+
+    data class MediaState(
+        val isPlaying: Boolean = false,
+        val title: String = "",
+        val artist: String = "",
+        val packageName: String = "",
+        val appLabel: String = "",
+        val artworkBytes: ByteArray = ByteArray(0),
+    ) : ControlPacket() {
+        override val packetType: ControlPacketType = ControlPacketType.MEDIA_STATE
+
+        val hasMedia: Boolean get() = title.isNotBlank() || packageName.isNotBlank()
+
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is MediaState) return false
+            return isPlaying == other.isPlaying &&
+                title == other.title &&
+                artist == other.artist &&
+                packageName == other.packageName &&
+                appLabel == other.appLabel &&
+                artworkBytes.contentEquals(other.artworkBytes)
+        }
+
+        override fun hashCode(): Int {
+            var result = isPlaying.hashCode()
+            result = 31 * result + title.hashCode()
+            result = 31 * result + artist.hashCode()
+            result = 31 * result + packageName.hashCode()
+            result = 31 * result + appLabel.hashCode()
+            result = 31 * result + artworkBytes.contentHashCode()
+            return result
+        }
+    }
+
+    data class DockApps(
+        val apps: List<DockAppEntry>,
+    ) : ControlPacket() {
+        override val packetType: ControlPacketType = ControlPacketType.DOCK_APPS
+    }
 }
 
 /**
@@ -209,11 +347,13 @@ sealed class ControlPacket {
 object ControlFraming {
     private const val TOUCH_PAYLOAD_SIZE = 18
     private const val NAV_PAYLOAD_SIZE = 1
+    private const val MEDIA_CMD_PAYLOAD_SIZE = 1
     private const val SESSION_CONFIG_PAYLOAD_SIZE = 16
     private const val LAYOUT_CONFIG_PAYLOAD_SIZE = 9
     private const val HEARTBEAT_PAYLOAD_SIZE = 8
     private const val SENDER_STATUS_PAYLOAD_SIZE = 2
     private const val FLAG_ACCESSIBILITY_ENABLED = 0x01
+    private const val FLAG_MEDIA_PLAYING = 0x01
 
     fun write(output: DataOutputStream, packet: ControlPacket, flush: Boolean = true) {
         val payload = encodePayload(packet)
@@ -298,6 +438,19 @@ object ControlFraming {
 
         is ControlPacket.NavCommand -> byteArrayOf(packet.action.wireId)
 
+        is ControlPacket.MediaCommand -> byteArrayOf(packet.action.wireId)
+
+        ControlPacket.TriggerAssistant -> ByteArray(0)
+
+        is ControlPacket.LaunchApp -> {
+            val pkgBytes = truncateUtf8(packet.packageName, GlassConstants.MAX_MEDIA_TEXT_BYTES)
+            ByteBuffer.allocate(3 + pkgBytes.size).apply {
+                put(packet.targetPane.wireId)
+                putShort(pkgBytes.size.toShort())
+                put(pkgBytes)
+            }.array()
+        }
+
         ControlPacket.RequestKeyframe -> ByteArray(0)
 
         is ControlPacket.SessionConfig -> ByteBuffer.allocate(SESSION_CONFIG_PAYLOAD_SIZE).apply {
@@ -327,6 +480,57 @@ object ControlFraming {
             packet.streamState.wireId,
             if (packet.accessibilityEnabled) FLAG_ACCESSIBILITY_ENABLED.toByte() else 0,
         )
+
+        is ControlPacket.MediaState -> {
+            val titleBytes = truncateUtf8(packet.title, GlassConstants.MAX_MEDIA_TEXT_BYTES)
+            val artistBytes = truncateUtf8(packet.artist, GlassConstants.MAX_MEDIA_TEXT_BYTES)
+            val pkgBytes = truncateUtf8(packet.packageName, GlassConstants.MAX_MEDIA_TEXT_BYTES)
+            val labelBytes = truncateUtf8(packet.appLabel, GlassConstants.MAX_MEDIA_TEXT_BYTES)
+            val artBytes = if (packet.artworkBytes.size <= GlassConstants.MAX_MEDIA_ARTWORK_BYTES) {
+                packet.artworkBytes
+            } else {
+                ByteArray(0)
+            }
+            val totalSize = 1 + 2 + titleBytes.size + 2 + artistBytes.size +
+                2 + pkgBytes.size + 2 + labelBytes.size + 4 + artBytes.size
+            ByteBuffer.allocate(totalSize).apply {
+                put(if (packet.isPlaying) FLAG_MEDIA_PLAYING.toByte() else 0)
+                putShort(titleBytes.size.toShort())
+                put(titleBytes)
+                putShort(artistBytes.size.toShort())
+                put(artistBytes)
+                putShort(pkgBytes.size.toShort())
+                put(pkgBytes)
+                putShort(labelBytes.size.toShort())
+                put(labelBytes)
+                putInt(artBytes.size)
+                put(artBytes)
+            }.array()
+        }
+
+        is ControlPacket.DockApps -> {
+            val capped = packet.apps.take(GlassConstants.MAX_DOCK_APPS)
+            val baos = ByteArrayOutputStream()
+            val out = DataOutputStream(baos)
+            out.writeByte(capped.size)
+            for (app in capped) {
+                val pkgBytes = truncateUtf8(app.packageName, GlassConstants.MAX_MEDIA_TEXT_BYTES)
+                val labelBytes = truncateUtf8(app.label, GlassConstants.MAX_DEVICE_NAME_BYTES)
+                val iconBytes = if (app.iconBytes.size <= GlassConstants.MAX_DOCK_ICON_BYTES) {
+                    app.iconBytes
+                } else {
+                    ByteArray(0)
+                }
+                out.writeShort(pkgBytes.size)
+                out.write(pkgBytes)
+                out.writeShort(labelBytes.size)
+                out.write(labelBytes)
+                out.writeInt(iconBytes.size)
+                out.write(iconBytes)
+            }
+            out.flush()
+            baos.toByteArray()
+        }
     }
 
     private fun decodePayload(type: ControlPacketType, payload: ByteArray): ControlPacket = when (type) {
@@ -365,6 +569,34 @@ object ControlFraming {
         ControlPacketType.NAV_ACTION -> {
             requireExactSize(type, payload, NAV_PAYLOAD_SIZE)
             ControlPacket.NavCommand(NavAction.fromWireId(payload[0]))
+        }
+
+        ControlPacketType.MEDIA_COMMAND -> {
+            requireExactSize(type, payload, MEDIA_CMD_PAYLOAD_SIZE)
+            ControlPacket.MediaCommand(MediaAction.fromWireId(payload[0]))
+        }
+
+        ControlPacketType.TRIGGER_ASSISTANT -> {
+            requireExactSize(type, payload, 0)
+            ControlPacket.TriggerAssistant
+        }
+
+        ControlPacketType.LAUNCH_APP -> {
+            if (payload.size < 3) {
+                throw ProtocolException("LAUNCH_APP payload too short: ${payload.size}")
+            }
+            val buf = ByteBuffer.wrap(payload)
+            val targetPane = TargetPane.fromWireId(buf.get())
+            val pkgLen = buf.short.toInt() and 0xFFFF
+            if (pkgLen > GlassConstants.MAX_MEDIA_TEXT_BYTES || payload.size != 3 + pkgLen) {
+                throw ProtocolException("Invalid LAUNCH_APP package length: $pkgLen")
+            }
+            val pkgBytes = ByteArray(pkgLen)
+            buf.get(pkgBytes)
+            ControlPacket.LaunchApp(
+                targetPane = targetPane,
+                packageName = String(pkgBytes, StandardCharsets.UTF_8),
+            )
         }
 
         ControlPacketType.REQUEST_KEYFRAME -> {
@@ -417,6 +649,78 @@ object ControlFraming {
                 accessibilityEnabled = (flags and FLAG_ACCESSIBILITY_ENABLED) != 0,
             )
         }
+
+        ControlPacketType.MEDIA_STATE -> {
+            val buf = ByteBuffer.wrap(payload)
+            if (buf.remaining() < 13) {
+                throw ProtocolException("MEDIA_STATE payload too short: ${payload.size}")
+            }
+            val flags = buf.get().toInt() and 0xFF
+            val title = readUtf8Short(buf, GlassConstants.MAX_MEDIA_TEXT_BYTES, "title")
+            val artist = readUtf8Short(buf, GlassConstants.MAX_MEDIA_TEXT_BYTES, "artist")
+            val pkg = readUtf8Short(buf, GlassConstants.MAX_MEDIA_TEXT_BYTES, "packageName")
+            val label = readUtf8Short(buf, GlassConstants.MAX_MEDIA_TEXT_BYTES, "appLabel")
+            if (buf.remaining() < 4) {
+                throw ProtocolException("MEDIA_STATE missing artwork length")
+            }
+            val artLen = buf.int
+            if (artLen < 0 || artLen > GlassConstants.MAX_MEDIA_ARTWORK_BYTES || buf.remaining() != artLen) {
+                throw ProtocolException("Invalid MEDIA_STATE artwork length: $artLen")
+            }
+            val artBytes = ByteArray(artLen)
+            if (artLen > 0) buf.get(artBytes)
+            ControlPacket.MediaState(
+                isPlaying = (flags and FLAG_MEDIA_PLAYING) != 0,
+                title = title,
+                artist = artist,
+                packageName = pkg,
+                appLabel = label,
+                artworkBytes = artBytes,
+            )
+        }
+
+        ControlPacketType.DOCK_APPS -> {
+            val buf = ByteBuffer.wrap(payload)
+            if (buf.remaining() < 1) {
+                throw ProtocolException("DOCK_APPS payload empty")
+            }
+            val count = buf.get().toInt() and 0xFF
+            if (count > GlassConstants.MAX_DOCK_APPS) {
+                throw ProtocolException("Invalid DOCK_APPS count: $count")
+            }
+            val entries = ArrayList<DockAppEntry>(count)
+            repeat(count) {
+                val pkg = readUtf8Short(buf, GlassConstants.MAX_MEDIA_TEXT_BYTES, "dock.packageName")
+                val label = readUtf8Short(buf, GlassConstants.MAX_DEVICE_NAME_BYTES, "dock.label")
+                if (buf.remaining() < 4) {
+                    throw ProtocolException("DOCK_APPS missing icon length")
+                }
+                val iconLen = buf.int
+                if (iconLen < 0 || iconLen > GlassConstants.MAX_DOCK_ICON_BYTES || buf.remaining() < iconLen) {
+                    throw ProtocolException("Invalid DOCK_APPS icon length: $iconLen")
+                }
+                val iconBytes = ByteArray(iconLen)
+                if (iconLen > 0) buf.get(iconBytes)
+                entries.add(DockAppEntry(packageName = pkg, label = label, iconBytes = iconBytes))
+            }
+            if (buf.remaining() != 0) {
+                throw ProtocolException("Trailing bytes in DOCK_APPS payload: ${buf.remaining()}")
+            }
+            ControlPacket.DockApps(entries)
+        }
+    }
+
+    private fun readUtf8Short(buf: ByteBuffer, maxBytes: Int, field: String): String {
+        if (buf.remaining() < 2) {
+            throw ProtocolException("Truncated length for $field")
+        }
+        val len = buf.short.toInt() and 0xFFFF
+        if (len > maxBytes || buf.remaining() < len) {
+            throw ProtocolException("Invalid $field length: $len (remaining=${buf.remaining()})")
+        }
+        val bytes = ByteArray(len)
+        if (len > 0) buf.get(bytes)
+        return String(bytes, StandardCharsets.UTF_8)
     }
 
     private fun requireExactSize(type: ControlPacketType, payload: ByteArray, expected: Int) {

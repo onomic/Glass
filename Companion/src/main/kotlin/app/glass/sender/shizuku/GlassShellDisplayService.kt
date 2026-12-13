@@ -216,6 +216,69 @@ class GlassShellDisplayService : IGlassShellService.Stub {
         }
     }
 
+    override fun injectGlobalKeyEvent(keyCode: Int): Boolean {
+        return try {
+            val now = SystemClock.uptimeMillis()
+            val down = KeyEvent(
+                now,
+                now,
+                KeyEvent.ACTION_DOWN,
+                keyCode,
+                0,
+                0,
+                -1,
+                0,
+                KeyEvent.FLAG_FROM_SYSTEM,
+                InputDevice.SOURCE_KEYBOARD,
+            )
+            val up = KeyEvent(
+                now,
+                now + 14L,
+                KeyEvent.ACTION_UP,
+                keyCode,
+                0,
+                0,
+                -1,
+                0,
+                KeyEvent.FLAG_FROM_SYSTEM,
+                InputDevice.SOURCE_KEYBOARD,
+            )
+            injectInputEventInternal(down) && injectInputEventInternal(up)
+        } catch (e: Exception) {
+            Log.w(TAG, "injectGlobalKeyEvent($keyCode) failed: ${e.message}")
+            false
+        }
+    }
+
+    override fun triggerVoiceAssistant(): Boolean {
+        val ctx = shellContext
+        val actions = listOf(Intent.ACTION_VOICE_COMMAND, Intent.ACTION_ASSIST)
+        if (ctx != null) {
+            for (action in actions) {
+                val ok = runCatching {
+                    val intent = Intent(action).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    ctx.startActivity(intent)
+                    true
+                }.getOrDefault(false)
+                if (ok) return true
+            }
+        }
+
+        // Shell fallback for Gemini / Google Assistant on OxygenOS / Android 16
+        val amStarted = runCatching {
+            val proc = ProcessBuilder("am", "start", "-a", Intent.ACTION_VOICE_COMMAND)
+                .redirectErrorStream(true)
+                .start()
+            proc.waitFor() == 0
+        }.getOrDefault(false)
+        if (amStarted) return true
+
+        return injectGlobalKeyEvent(KeyEvent.KEYCODE_VOICE_ASSIST) ||
+            injectGlobalKeyEvent(KeyEvent.KEYCODE_ASSIST)
+    }
+
     override fun launchActivityOnDisplay(
         packageName: String,
         className: String,

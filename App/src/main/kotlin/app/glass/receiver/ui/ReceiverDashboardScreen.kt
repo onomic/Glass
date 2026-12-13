@@ -58,11 +58,15 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import android.view.KeyEvent
 import app.glass.protocol.CarLayoutMode
 import app.glass.protocol.NavAction
 import app.glass.protocol.QualityPreset
 import app.glass.protocol.StreamState
-import app.glass.receiver.data.NavBarMode
+import app.glass.receiver.data.SWC_KEY_DISABLED
+import app.glass.receiver.data.TaskbarPosition
+import app.glass.receiver.data.swcKeyDisplayName
+import app.glass.receiver.input.SwcLearnTarget
 import app.glass.receiver.network.ConnectedSessionInfo
 import app.glass.receiver.network.DiscoveredSender
 import app.glass.receiver.network.ReceiverLinkState
@@ -75,14 +79,21 @@ import app.glass.receiver.ui.theme.GlassColors
 @Composable
 fun ReceiverDashboardScreen(
     uiState: ReceiverUiState,
+    swcLearningTarget: SwcLearnTarget?,
+    swcLastLearnedSummary: String?,
     onConnectClick: () -> Unit,
     onDisconnectClick: () -> Unit,
     onSelectDiscovered: (DiscoveredSender) -> Unit,
     onToggleAutoConnect: (Boolean) -> Unit,
     onToggleStatsHud: (Boolean) -> Unit,
     onSelectPreset: (QualityPreset) -> Unit,
-    onSelectNavBarMode: (NavBarMode) -> Unit,
+    onSelectTaskbarPosition: (TaskbarPosition) -> Unit,
     onSelectCarLayoutMode: (CarLayoutMode) -> Unit,
+    onSetSwcVoiceKeyCode: (Int) -> Unit,
+    onSetSwcPlayPauseKeyCode: (Int) -> Unit,
+    onToggleSwcForwardSkipKeys: (Boolean) -> Unit,
+    onStartSwcLearning: (SwcLearnTarget) -> Unit,
+    onCancelSwcLearning: () -> Unit,
     onManualIpChange: (String) -> Unit,
     onSendNavAction: (NavAction) -> Unit,
     onRequestKeyframe: () -> Unit,
@@ -259,10 +270,20 @@ fun ReceiverDashboardScreen(
         ReceiverSettingsSheet(
             selectedPreset = uiState.settings.qualityPreset,
             onSelectPreset = onSelectPreset,
-            selectedNavBarMode = uiState.settings.navBarMode,
-            onSelectNavBarMode = onSelectNavBarMode,
+            selectedTaskbarPosition = uiState.settings.taskbarPosition,
+            onSelectTaskbarPosition = onSelectTaskbarPosition,
             selectedCarLayoutMode = uiState.settings.carLayoutMode,
             onSelectCarLayoutMode = onSelectCarLayoutMode,
+            swcVoiceKeyCode = uiState.settings.swcVoiceKeyCode,
+            swcPlayPauseKeyCode = uiState.settings.swcPlayPauseKeyCode,
+            swcForwardSkipKeys = uiState.settings.swcForwardSkipKeys,
+            swcLearningTarget = swcLearningTarget,
+            swcLastLearnedSummary = swcLastLearnedSummary,
+            onSetSwcVoiceKeyCode = onSetSwcVoiceKeyCode,
+            onSetSwcPlayPauseKeyCode = onSetSwcPlayPauseKeyCode,
+            onToggleSwcForwardSkipKeys = onToggleSwcForwardSkipKeys,
+            onStartSwcLearning = onStartSwcLearning,
+            onCancelSwcLearning = onCancelSwcLearning,
             autoConnect = uiState.settings.autoConnect,
             onToggleAutoConnect = onToggleAutoConnect,
             showStatsHud = uiState.settings.showStatsHud,
@@ -270,10 +291,14 @@ fun ReceiverDashboardScreen(
             manualIp = uiState.settings.manualIp,
             onManualIpChange = onManualIpChange,
             onConnectManualNow = {
+                onCancelSwcLearning()
                 showSettingsSheet = false
                 onConnectClick()
             },
-            onDismiss = { showSettingsSheet = false },
+            onDismiss = {
+                onCancelSwcLearning()
+                showSettingsSheet = false
+            },
         )
     }
 }
@@ -720,10 +745,20 @@ private fun CockpitBeaconOrb(
 internal fun ReceiverSettingsSheet(
     selectedPreset: QualityPreset,
     onSelectPreset: (QualityPreset) -> Unit,
-    selectedNavBarMode: NavBarMode,
-    onSelectNavBarMode: (NavBarMode) -> Unit,
+    selectedTaskbarPosition: TaskbarPosition,
+    onSelectTaskbarPosition: (TaskbarPosition) -> Unit,
     selectedCarLayoutMode: CarLayoutMode,
     onSelectCarLayoutMode: (CarLayoutMode) -> Unit,
+    swcVoiceKeyCode: Int,
+    swcPlayPauseKeyCode: Int,
+    swcForwardSkipKeys: Boolean,
+    swcLearningTarget: SwcLearnTarget?,
+    swcLastLearnedSummary: String?,
+    onSetSwcVoiceKeyCode: (Int) -> Unit,
+    onSetSwcPlayPauseKeyCode: (Int) -> Unit,
+    onToggleSwcForwardSkipKeys: (Boolean) -> Unit,
+    onStartSwcLearning: (SwcLearnTarget) -> Unit,
+    onCancelSwcLearning: () -> Unit,
     autoConnect: Boolean,
     onToggleAutoConnect: (Boolean) -> Unit,
     showStatsHud: Boolean,
@@ -754,20 +789,20 @@ internal fun ReceiverSettingsSheet(
             verticalArrangement = Arrangement.spacedBy(18.dp),
         ) {
             Text(
-                text = "Display & Connection",
+                text = "Car OS & Controls",
                 style = MaterialTheme.typography.headlineMedium,
                 color = GlassColors.TextPrimary,
             )
 
-            // Navigation Bar Style selector (Floating Pill / Left Driver Dock / No Bar)
+            // Taskbar Position selector (Bottom default / Left / Right)
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "NAVIGATION BAR",
+                    text = "TASKBAR POSITION",
                     style = MaterialTheme.typography.labelMedium,
                     color = GlassColors.TextTertiary,
                 )
-                NavBarMode.entries.forEach { mode ->
-                    val selected = mode == selectedNavBarMode
+                TaskbarPosition.entries.forEach { position ->
+                    val selected = position == selectedTaskbarPosition
                     Surface(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -778,7 +813,7 @@ internal fun ReceiverSettingsSheet(
                             width = if (selected) 1.5.dp else 1.dp,
                             color = if (selected) GlassColors.Accent else GlassColors.Hairline,
                         ),
-                        onClick = { onSelectNavBarMode(mode) },
+                        onClick = { onSelectTaskbarPosition(position) },
                     ) {
                         Row(
                             modifier = Modifier
@@ -789,12 +824,12 @@ internal fun ReceiverSettingsSheet(
                         ) {
                             Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
                                 Text(
-                                    text = mode.displayName,
+                                    text = position.displayName,
                                     style = MaterialTheme.typography.titleMedium,
                                     color = GlassColors.TextPrimary,
                                 )
                                 Text(
-                                    text = mode.subtitle,
+                                    text = position.subtitle,
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = GlassColors.TextSecondary,
                                 )
@@ -805,39 +840,126 @@ internal fun ReceiverSettingsSheet(
                 }
             }
 
-            // Car Display Split Layout selector (Full / 50-50 / 60-40)
+            // Car Display Split Layout selector (Full + Side-by-Side + Top/Bottom)
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "CAR DISPLAY LAYOUT",
+                    text = "WINDOW LAYOUT",
                     style = MaterialTheme.typography.labelMedium,
                     color = GlassColors.TextTertiary,
                 )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    CarLayoutMode.entries.forEach { layout ->
-                        val selected = layout == selectedCarLayoutMode
-                        Surface(
-                            modifier = Modifier
-                                .weight(1f)
-                                .defaultMinSize(minHeight = 54.dp),
-                            shape = RoundedCornerShape(16.dp),
-                            color = if (selected) GlassColors.AccentSoft else GlassColors.CardTop,
-                            border = BorderStroke(
-                                width = if (selected) 1.5.dp else 1.dp,
-                                color = if (selected) GlassColors.Accent else GlassColors.Hairline,
-                            ),
+                    listOf(
+                        CarLayoutMode.FULL to "Full",
+                        CarLayoutMode.SPLIT_60_40 to "Side 60/40",
+                        CarLayoutMode.SPLIT_50_50 to "Side 50/50",
+                    ).forEach { (layout, label) ->
+                        LayoutOptionButton(
+                            label = label,
+                            selected = layout == selectedCarLayoutMode,
                             onClick = { onSelectCarLayoutMode(layout) },
-                        ) {
-                            Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 8.dp)) {
-                                Text(
-                                    text = layout.shortLabel,
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = if (selected) GlassColors.TextPrimary else GlassColors.TextSecondary,
-                                )
-                            }
-                        }
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    listOf(
+                        CarLayoutMode.STACK_60_40 to "Top 60/40",
+                        CarLayoutMode.STACK_50_50 to "Top 50/50",
+                        CarLayoutMode.STACK_40_60 to "Top 40/60",
+                    ).forEach { (layout, label) ->
+                        LayoutOptionButton(
+                            label = label,
+                            selected = layout == selectedCarLayoutMode,
+                            onClick = { onSelectCarLayoutMode(layout) },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
+
+            // Steering Wheel Controls & Relay-style Button Learner
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = GlassIcons.SteeringWheel,
+                        contentDescription = null,
+                        tint = GlassColors.Accent,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                        text = "STEERING WHEEL CONTROLS",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = GlassColors.TextTertiary,
+                    )
+                }
+
+                if (swcLastLearnedSummary != null) {
+                    Text(
+                        text = swcLastLearnedSummary,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = GlassColors.Ready,
+                        modifier = Modifier.padding(start = 4.dp),
+                    )
+                }
+
+                GlassPanel(shape = RoundedCornerShape(20.dp)) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        SwcMappingRow(
+                            title = "Voice Assistant Button",
+                            currentKeyCode = swcVoiceKeyCode,
+                            isLearning = swcLearningTarget == SwcLearnTarget.VOICE_ASSISTANT,
+                            presets = listOf(
+                                KeyEvent.KEYCODE_MEDIA_FAST_FORWARD to "Fast Fwd",
+                                KeyEvent.KEYCODE_VOICE_ASSIST to "Voice",
+                                SWC_KEY_DISABLED to "Off",
+                            ),
+                            onSelectPreset = onSetSwcVoiceKeyCode,
+                            onToggleLearn = {
+                                if (swcLearningTarget == SwcLearnTarget.VOICE_ASSISTANT) {
+                                    onCancelSwcLearning()
+                                } else {
+                                    onStartSwcLearning(SwcLearnTarget.VOICE_ASSISTANT)
+                                }
+                            },
+                        )
+
+                        HorizontalDivider(color = GlassColors.Hairline)
+
+                        SwcMappingRow(
+                            title = "Play / Pause Button",
+                            currentKeyCode = swcPlayPauseKeyCode,
+                            isLearning = swcLearningTarget == SwcLearnTarget.PLAY_PAUSE,
+                            presets = listOf(
+                                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE to "Play/Pause",
+                                SWC_KEY_DISABLED to "Off",
+                            ),
+                            onSelectPreset = onSetSwcPlayPauseKeyCode,
+                            onToggleLearn = {
+                                if (swcLearningTarget == SwcLearnTarget.PLAY_PAUSE) {
+                                    onCancelSwcLearning()
+                                } else {
+                                    onStartSwcLearning(SwcLearnTarget.PLAY_PAUSE)
+                                }
+                            },
+                        )
+
+                        HorizontalDivider(color = GlassColors.Hairline)
+
+                        SettingsToggleRow(
+                            title = "Forward Next / Previous Keys",
+                            subtitle = "Keep OFF if car Bluetooth already skips tracks to avoid double-skips",
+                            checked = swcForwardSkipKeys,
+                            onCheckedChange = onToggleSwcForwardSkipKeys,
+                        )
                     }
                 }
             }
@@ -1040,6 +1162,121 @@ internal fun ReceiverSettingsSheet(
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LayoutOptionButton(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        modifier = modifier.defaultMinSize(minHeight = 50.dp),
+        shape = RoundedCornerShape(15.dp),
+        color = if (selected) GlassColors.AccentSoft else GlassColors.CardTop,
+        border = BorderStroke(
+            width = if (selected) 1.5.dp else 1.dp,
+            color = if (selected) GlassColors.Accent else GlassColors.Hairline,
+        ),
+        onClick = onClick,
+    ) {
+        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 6.dp)) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelLarge,
+                color = if (selected) GlassColors.TextPrimary else GlassColors.TextSecondary,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+@Composable
+private fun SwcMappingRow(
+    title: String,
+    currentKeyCode: Int,
+    isLearning: Boolean,
+    presets: List<Pair<Int, String>>,
+    onSelectPreset: (Int) -> Unit,
+    onToggleLearn: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 18.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = GlassColors.TextPrimary,
+                )
+                Text(
+                    text = if (isLearning) {
+                        "Press steering wheel button now…"
+                    } else {
+                        "Mapped: ${swcKeyDisplayName(currentKeyCode)}"
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (isLearning) GlassColors.Searching else GlassColors.TextSecondary,
+                )
+            }
+
+            Surface(
+                shape = CircleShape,
+                color = if (isLearning) GlassColors.Searching.copy(alpha = 0.22f) else GlassColors.AccentSoft,
+                border = BorderStroke(
+                    1.dp,
+                    if (isLearning) GlassColors.Searching else GlassColors.Accent,
+                ),
+                onClick = onToggleLearn,
+            ) {
+                Text(
+                    text = if (isLearning) "Listening…" else "Learn",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = if (isLearning) GlassColors.Searching else GlassColors.Accent,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
+                )
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            presets.forEach { (code, label) ->
+                val selected = currentKeyCode == code
+                Surface(
+                    modifier = Modifier
+                        .weight(1f)
+                        .defaultMinSize(minHeight = 40.dp),
+                    shape = CircleShape,
+                    color = if (selected) GlassColors.AccentSoft else Color.White.copy(alpha = 0.04f),
+                    border = BorderStroke(
+                        1.dp,
+                        if (selected) GlassColors.Accent else GlassColors.Hairline,
+                    ),
+                    onClick = { onSelectPreset(code) },
+                ) {
+                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 8.dp)) {
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (selected) GlassColors.TextPrimary else GlassColors.TextSecondary,
+                            maxLines = 1,
+                        )
                     }
                 }
             }

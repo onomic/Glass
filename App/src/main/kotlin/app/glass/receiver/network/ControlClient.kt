@@ -57,6 +57,8 @@ class ControlClient(
         initialConfig: ControlPacket.SessionConfig,
         onConnected: (ConnectedSessionInfo) -> Unit,
         onSessionUpdated: (ConnectedSessionInfo) -> Unit,
+        onMediaState: (ControlPacket.MediaState) -> Unit = {},
+        onDockApps: (ControlPacket.DockApps) -> Unit = {},
     ) = withContext(Dispatchers.IO) {
         val socket = Socket()
         try {
@@ -145,6 +147,14 @@ class ControlClient(
 
                             is ControlPacket.HeartbeatPing -> {
                                 send(ControlPacket.HeartbeatPong(packet.timestampMs))
+                            }
+
+                            is ControlPacket.MediaState -> {
+                                onMediaState(packet)
+                            }
+
+                            is ControlPacket.DockApps -> {
+                                onDockApps(packet)
                             }
 
                             else -> Unit

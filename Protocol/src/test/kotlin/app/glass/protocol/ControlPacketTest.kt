@@ -24,14 +24,35 @@ class ControlPacketTest {
             ControlPacket.NavCommand(NavAction.BACK),
             ControlPacket.NavCommand(NavAction.HOME),
             ControlPacket.NavCommand(NavAction.RECENTS),
+            ControlPacket.MediaCommand(MediaAction.PLAY_PAUSE),
+            ControlPacket.MediaCommand(MediaAction.NEXT),
+            ControlPacket.MediaCommand(MediaAction.PREVIOUS),
+            ControlPacket.TriggerAssistant,
+            ControlPacket.LaunchApp(TargetPane.SECONDARY, "com.spotify.music"),
+            ControlPacket.LaunchApp(TargetPane.HOME_PRIMARY, ""),
             ControlPacket.RequestKeyframe,
             QualityPreset.BALANCED.toSessionConfig(),
             ControlPacket.LayoutConfig(CarLayoutMode.SPLIT_60_40, viewportWidth = 768, viewportHeight = 820),
+            ControlPacket.LayoutConfig(CarLayoutMode.STACK_60_40, viewportWidth = 768, viewportHeight = 740),
             ControlPacket.SwapPanes,
             ControlPacket.HeartbeatPing(timestampMs = 1_796_969_215_772L),
             ControlPacket.HeartbeatPong(echoedTimestampMs = 1_796_969_215_772L),
             ControlPacket.SenderStatus(streamState = StreamState.STREAMING, accessibilityEnabled = true),
             ControlPacket.SenderStatus(streamState = StreamState.IDLE, accessibilityEnabled = false),
+            ControlPacket.MediaState(
+                isPlaying = true,
+                title = "Midnight City",
+                artist = "M83",
+                packageName = "com.spotify.music",
+                appLabel = "Spotify",
+                artworkBytes = byteArrayOf(1, 2, 3, 4, 5, 6),
+            ),
+            ControlPacket.DockApps(
+                apps = listOf(
+                    DockAppEntry("com.google.android.apps.maps", "Maps", byteArrayOf(9, 8, 7)),
+                    DockAppEntry("com.spotify.music", "Spotify", byteArrayOf(4, 5)),
+                ),
+            ),
         )
 
         val baos = ByteArrayOutputStream()

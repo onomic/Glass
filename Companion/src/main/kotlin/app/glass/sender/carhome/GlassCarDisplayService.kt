@@ -21,6 +21,7 @@ import app.glass.protocol.GlassConstants
 import app.glass.protocol.NavAction
 import app.glass.protocol.SplitLayoutSpec
 import app.glass.protocol.StreamState
+import app.glass.protocol.TargetPane
 import app.glass.sender.GlassSenderApplication
 import app.glass.sender.MainActivity
 import app.glass.sender.R
@@ -162,8 +163,7 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
         if (config == currentLayoutConfig) return
         currentLayoutConfig = config
         if (!config.layoutMode.isSplit) {
-            swapped = false
-            inputInjector.setActivePane(VisualPane.LEFT)
+            inputInjector.setActivePane(VisualPane.PRIMARY)
         }
         scheduleUpdate()
     }
@@ -171,9 +171,67 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
     override fun swapPanes() {
         serviceScope.launch {
             pipelineMutex.withLock {
-                if (!currentSpec.isSplit || slot1DisplayId <= 0) return@withLock
+                if (slot1DisplayId <= 0) return@withLock
                 swapped = !swapped
                 applyLayoutInPlaceLocked()
+            }
+        }
+    }
+
+    override fun launchPackageInPane(targetPane: TargetPane, packageName: String) {
+        serviceScope.launch {
+            // Cancel any pending debounce and apply the latest layout immediately so Secondary exists!
+            reconfigureJob?.cancel()
+            reconfigureJob = null
+            if (currentLayoutConfig.layoutMode != currentSpec.layoutMode ||
+                (targetPane == TargetPane.SECONDARY && !currentSpec.isSplit && currentLayoutConfig.layoutMode.isSplit)
+            ) {
+                updatePipelineLocked()
+            }
+
+            pipelineMutex.withLock {
+                val svc = shellService ?: return@withLock
+                val visualPane = when (targetPane) {
+                    TargetPane.PRIMARY, TargetPane.HOME_PRIMARY -> VisualPane.PRIMARY
+                    TargetPane.SECONDARY, TargetPane.HOME_SECONDARY ->
+                        if (currentSpec.isSplit && slot1DisplayId > 0) VisualPane.SECONDARY else VisualPane.PRIMARY
+                    TargetPane.ACTIVE ->
+                        if (currentSpec.isSplit) inputInjector.activeVisualPane else VisualPane.PRIMARY
+                }
+                val displayId = resolveDisplayIdForVisualPane(visualPane)
+                if (displayId <= 0) return@withLock
+
+                inputInjector.setActivePane(visualPane)
+
+                if (targetPane == TargetPane.HOME_PRIMARY ||
+                    targetPane == TargetPane.HOME_SECONDARY ||
+                    packageName.isBlank()
+                ) {
+                    runCatching {
+                        svc.launchActivityOnDisplay(
+                            this@GlassCarDisplayService.packageName,
+                            GlassCarHomeActivity::class.java.name,
+                            displayId,
+                            true,
+                        )
+                    }
+                } else {
+                    val component = hostManager.mediaDockBridge.resolveLaunchActivity(packageName)
+                    if (component != null) {
+                        runCatching {
+                            svc.launchActivityOnDisplay(
+                                component.packageName,
+                                component.className,
+                                displayId,
+                                false,
+                            )
+                        }
+                    } else {
+                        Log.w(TAG, "No launcher component found for package $packageName")
+                    }
+                }
+                compositor?.triggerRedraw()
+                encoder?.requestSyncFrame()
             }
         }
     }
@@ -214,10 +272,13 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
     }
 
     private fun resolveDisplayIdForVisualPane(pane: VisualPane): Int {
-        if (!currentSpec.isSplit) return slot0DisplayId
+        val effectiveSwapped = swapped && slot1DisplayId > 0
+        if (!currentSpec.isSplit) {
+            return if (!effectiveSwapped) slot0DisplayId else slot1DisplayId
+        }
         val slot = when (pane) {
-            VisualPane.LEFT -> if (!swapped) SLOT_PRIMARY else SLOT_SECONDARY
-            VisualPane.RIGHT -> if (!swapped) SLOT_SECONDARY else SLOT_PRIMARY
+            VisualPane.PRIMARY -> if (!effectiveSwapped) SLOT_PRIMARY else SLOT_SECONDARY
+            VisualPane.SECONDARY -> if (!effectiveSwapped) SLOT_SECONDARY else SLOT_PRIMARY
         }
         return if (slot == SLOT_PRIMARY) slot0DisplayId else slot1DisplayId
     }
@@ -279,14 +340,14 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
             val (surface0, surface1) = glComp.start()
             compositor = glComp
 
-            // Create Slot 0 (Primary / Left) VirtualDisplay
-            val slot0W = spec.leftWidth
+            // Create Slot 0 (Primary) VirtualDisplay matching rounded primary card bounds
+            val pRect = spec.primaryRect
             val id0 = svc.createSlotDisplay(
                 SLOT_PRIMARY,
                 "GlassCarPrimary",
-                slot0W,
-                spec.canvasHeight,
-                spec.leftDpi,
+                pRect.width,
+                pRect.height,
+                spec.primaryDpi,
                 surface0,
             )
             if (id0 <= 0) {
@@ -294,14 +355,15 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
             }
             slot0DisplayId = id0
 
-            // If starting directly in Split Mode, also spin up Slot 1 (Secondary / Right)
-            if (spec.isSplit) {
+            // If starting directly in Split Mode, also spin up Slot 1 (Secondary)
+            val sRect = spec.secondaryRect
+            if (spec.isSplit && sRect != null) {
                 val id1 = svc.createSlotDisplay(
                     SLOT_SECONDARY,
                     "GlassCarSecondary",
-                    spec.rightWidth,
-                    spec.canvasHeight,
-                    spec.rightDpi,
+                    sRect.width,
+                    sRect.height,
+                    spec.secondaryDpi,
                     surface1,
                 )
                 slot1DisplayId = id1
@@ -402,31 +464,45 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
         val s0 = comp.slot0Surface ?: return
         val s1 = comp.slot1Surface ?: return
 
-        val slot0W = if (!spec.isSplit || !swapped) spec.leftWidth else spec.rightWidth
-        val slot0Dpi = if (!spec.isSplit || !swapped) spec.leftDpi else spec.rightDpi
+        val effectiveSwapped = swapped && slot1DisplayId > 0
+        val pRect = spec.primaryRect
+        val sRect = spec.secondaryRect
 
-        val slot1W = if (!swapped) spec.rightWidth else spec.leftWidth
-        val slot1Dpi = if (!swapped) spec.rightDpi else spec.leftDpi
+        val slot0Rect = if (!effectiveSwapped) pRect else sRect
+        val slot0Dpi = if (!effectiveSwapped) spec.primaryDpi else spec.secondaryDpi
 
-        comp.updateLayout(spec, swapped, inputInjector.activeVisualPane)
+        val slot1Rect = if (!effectiveSwapped) sRect else pRect
+        val slot1Dpi = if (!effectiveSwapped) spec.secondaryDpi else spec.primaryDpi
 
-        // Resize Slot 0 in place (preserves running Google Maps / primary app!)
-        val resized0 = svc.resizeSlotDisplay(SLOT_PRIMARY, slot0W, spec.canvasHeight, slot0Dpi, s0)
-        if (!resized0) {
-            val id0 = svc.createSlotDisplay(SLOT_PRIMARY, "GlassCarPrimary", slot0W, spec.canvasHeight, slot0Dpi, s0)
-            slot0DisplayId = id0
-            if (id0 > 0) {
-                svc.launchActivityOnDisplay(packageName, GlassCarHomeActivity::class.java.name, id0, true)
+        comp.updateLayout(spec, effectiveSwapped, inputInjector.activeVisualPane)
+
+        // Resize Slot 0 in place whenever it is visible (preserves running primary app!)
+        if (slot0Rect != null) {
+            val resized0 = svc.resizeSlotDisplay(SLOT_PRIMARY, slot0Rect.width, slot0Rect.height, slot0Dpi, s0)
+            if (!resized0) {
+                val id0 = svc.createSlotDisplay(
+                    SLOT_PRIMARY,
+                    "GlassCarPrimary",
+                    slot0Rect.width,
+                    slot0Rect.height,
+                    slot0Dpi,
+                    s0,
+                )
+                slot0DisplayId = id0
+                if (id0 > 0) {
+                    svc.launchActivityOnDisplay(packageName, GlassCarHomeActivity::class.java.name, id0, true)
+                }
             }
         }
 
-        if (spec.isSplit) {
+        // Create or resize Slot 1 in place whenever it is visible (split OR expanded full!)
+        if (slot1Rect != null) {
             if (slot1DisplayId <= 0) {
                 val id1 = svc.createSlotDisplay(
                     SLOT_SECONDARY,
                     "GlassCarSecondary",
-                    slot1W,
-                    spec.canvasHeight,
+                    slot1Rect.width,
+                    slot1Rect.height,
                     slot1Dpi,
                     s1,
                 )
@@ -436,13 +512,13 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
                     svc.launchActivityOnDisplay(packageName, GlassCarHomeActivity::class.java.name, id1, true)
                 }
             } else {
-                val resized1 = svc.resizeSlotDisplay(SLOT_SECONDARY, slot1W, spec.canvasHeight, slot1Dpi, s1)
+                val resized1 = svc.resizeSlotDisplay(SLOT_SECONDARY, slot1Rect.width, slot1Rect.height, slot1Dpi, s1)
                 if (!resized1) {
                     val id1 = svc.createSlotDisplay(
                         SLOT_SECONDARY,
                         "GlassCarSecondary",
-                        slot1W,
-                        spec.canvasHeight,
+                        slot1Rect.width,
+                        slot1Rect.height,
                         slot1Dpi,
                         s1,
                     )
@@ -491,6 +567,7 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
         reconfigureJob?.cancel()
         reconfigureJob = null
         inputInjector.cancelAllPointers()
+        GlassCarHomeActivity.finishAllInstances()
 
         val svc = shellService
         shellService = null

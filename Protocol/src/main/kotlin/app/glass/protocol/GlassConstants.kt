@@ -19,9 +19,13 @@ object GlassConstants {
     const val CONTROL_HEADER_SIZE: Int = 5
 
     const val MAX_VIDEO_PAYLOAD_BYTES: Int = 8 * 1024 * 1024 // 8 MB safety cap
-    const val MAX_CONTROL_PAYLOAD_BYTES: Int = 4 * 1024       // 4 KB safety cap
+    const val MAX_CONTROL_PAYLOAD_BYTES: Int = 128 * 1024    // 128 KB cap (album art + dock icons + future alerts)
     const val MAX_DISCOVERY_PACKET_BYTES: Int = 512
     const val MAX_DEVICE_NAME_BYTES: Int = 128
+    const val MAX_MEDIA_TEXT_BYTES: Int = 256
+    const val MAX_MEDIA_ARTWORK_BYTES: Int = 48 * 1024
+    const val MAX_DOCK_APPS: Int = 4
+    const val MAX_DOCK_ICON_BYTES: Int = 16 * 1024
 
     const val HEARTBEAT_INTERVAL_MS: Long = 2_000L
     const val HEARTBEAT_TIMEOUT_MS: Long = 5_000L
@@ -30,7 +34,9 @@ object GlassConstants {
     const val DEFAULT_CAR_VIEWPORT_WIDTH: Int = 768
     const val DEFAULT_CAR_VIEWPORT_HEIGHT: Int = 820
     const val DEFAULT_CAR_DISPLAY_DPI: Int = 220
-    const val DEFAULT_SPLIT_DIVIDER_PX: Int = 4
+    const val DEFAULT_CAR_CARD_INSET_PX: Int = 8
+    const val DEFAULT_SPLIT_GUTTER_PX: Int = 12
+    const val DEFAULT_CARD_CORNER_RADIUS_PX: Int = 22
 }
 
 /**

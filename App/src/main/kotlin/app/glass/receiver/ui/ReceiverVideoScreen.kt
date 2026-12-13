@@ -4,21 +4,12 @@ import android.graphics.SurfaceTexture
 import android.view.Surface
 import android.view.TextureView
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -30,7 +21,6 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -45,32 +35,30 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.pointerInteropFilter
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import app.glass.protocol.CarLayoutMode
 import app.glass.protocol.ControlPacket
 import app.glass.protocol.CoordinateMapper
+import app.glass.protocol.DockAppEntry
+import app.glass.protocol.MediaAction
 import app.glass.protocol.NavAction
+import app.glass.protocol.TargetPane
 import app.glass.protocol.VideoRect
-import app.glass.receiver.data.NavBarMode
+import app.glass.receiver.data.TaskbarPosition
 import app.glass.receiver.network.ConnectedSessionInfo
 import app.glass.receiver.touch.VideoTouchForwarder
 import app.glass.receiver.ui.components.GlassIcons
@@ -79,14 +67,11 @@ import app.glass.receiver.video.VideoTelemetry
 import kotlin.math.roundToInt
 
 /**
- * Full-viewport automotive streaming screen using [TextureView] for flawless overlay
- * compositing on Android 10/11 FYT UIS7862 head units.
- *
- * Supports all 3 driver navigation bar modes (kept on the LEFT edge, well away from
- * the right-edge touchscreen dead zone):
- * - [NavBarMode.FLOATING_PILL] (default): draggable left-edge frosted pill expanding rightwards
- * - [NavBarMode.DRIVER_DOCK]: dedicated CarPlay-style left dock beside the video canvas
- * - [NavBarMode.NO_BAR]: zero visible chrome (head unit Back = Back, 3× Back = Quick Command Menu)
+ * Flagship bespoke Car OS Receiver canvas:
+ * - Permanent docked Taskbar (`Bottom` default, `Left`, or `Right`) with Apps Grid, quick app shortcuts,
+ *   and live Now Playing Music Widget
+ * - Hardware-decoded [TextureView] rendering floating GL rounded cards (Full, Side-by-Side, Stacked)
+ * - Native 60 fps Center 3-Dot Drag/Tap Handle & OnePlus Open-style Top-of-Pane `⋯` menus
  */
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
@@ -94,7 +79,110 @@ fun ReceiverVideoScreen(
     session: ConnectedSessionInfo,
     telemetry: VideoTelemetry,
     showStatsHud: Boolean,
-    navBarMode: NavBarMode,
+    taskbarPosition: TaskbarPosition,
+    carLayoutMode: CarLayoutMode,
+    mediaState: ControlPacket.MediaState,
+    dockApps: List<DockAppEntry>,
+    commandOverlayVisible: Boolean,
+    onDismissCommandOverlay: () -> Unit,
+    onSurfaceAvailable: (Surface) -> Unit,
+    onSurfaceDestroyed: () -> Unit,
+    onViewportSizeChanged: (widthPx: Int, heightPx: Int) -> Unit,
+    onVideoRectChanged: (VideoRect) -> Unit,
+    onTouchEvent: (ControlPacket.TouchEvent) -> Unit,
+    onNavAction: (NavAction) -> Unit,
+    onMediaAction: (MediaAction) -> Unit,
+    onTriggerAssistant: () -> Unit,
+    onLaunchApp: (TargetPane, String) -> Unit,
+    onCycleLayoutMode: () -> Unit,
+    onSelectLayoutMode: (CarLayoutMode) -> Unit,
+    onSwapPanes: () -> Unit,
+    onFlipOrientation: () -> Unit,
+    onExpandPaneFull: (isSecondaryPane: Boolean) -> Unit,
+    onRefreshVideo: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onDisconnect: () -> Unit,
+) {
+    val videoContent: @Composable (Modifier) -> Unit = { boxModifier ->
+        VideoCanvasContainer(
+            session = session,
+            telemetry = telemetry,
+            showStatsHud = showStatsHud,
+            carLayoutMode = carLayoutMode,
+            commandOverlayVisible = commandOverlayVisible,
+            onDismissCommandOverlay = onDismissCommandOverlay,
+            onSurfaceAvailable = onSurfaceAvailable,
+            onSurfaceDestroyed = onSurfaceDestroyed,
+            onViewportSizeChanged = onViewportSizeChanged,
+            onVideoRectChanged = onVideoRectChanged,
+            onTouchEvent = onTouchEvent,
+            onNavAction = onNavAction,
+            onSelectLayoutMode = onSelectLayoutMode,
+            onSwapPanes = onSwapPanes,
+            onFlipOrientation = onFlipOrientation,
+            onExpandPaneFull = onExpandPaneFull,
+            onLaunchHomeInPane = { pane -> onLaunchApp(pane, "") },
+            onTriggerAssistant = onTriggerAssistant,
+            onRefreshVideo = onRefreshVideo,
+            onOpenSettings = onOpenSettings,
+            onDisconnect = onDisconnect,
+            modifier = boxModifier,
+        )
+    }
+
+    val taskbarContent: @Composable () -> Unit = {
+        CarOsTaskbar(
+            position = taskbarPosition,
+            carLayoutMode = carLayoutMode,
+            mediaState = mediaState,
+            dockApps = dockApps,
+            onNavAction = onNavAction,
+            onMediaAction = onMediaAction,
+            onTriggerAssistant = onTriggerAssistant,
+            onLaunchApp = onLaunchApp,
+            onCycleLayoutMode = onCycleLayoutMode,
+            onOpenSettings = onOpenSettings,
+        )
+    }
+
+    val canvasBackdrop = Color(0xFF06080D)
+
+    when (taskbarPosition) {
+        TaskbarPosition.BOTTOM -> Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(canvasBackdrop),
+        ) {
+            videoContent(Modifier.weight(1f).fillMaxWidth())
+            taskbarContent()
+        }
+
+        TaskbarPosition.LEFT -> Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(canvasBackdrop),
+        ) {
+            taskbarContent()
+            videoContent(Modifier.weight(1f).fillMaxHeight())
+        }
+
+        TaskbarPosition.RIGHT -> Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(canvasBackdrop),
+        ) {
+            videoContent(Modifier.weight(1f).fillMaxHeight())
+            taskbarContent()
+        }
+    }
+}
+
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+private fun VideoCanvasContainer(
+    session: ConnectedSessionInfo,
+    telemetry: VideoTelemetry,
+    showStatsHud: Boolean,
     carLayoutMode: CarLayoutMode,
     commandOverlayVisible: Boolean,
     onDismissCommandOverlay: () -> Unit,
@@ -104,730 +192,431 @@ fun ReceiverVideoScreen(
     onVideoRectChanged: (VideoRect) -> Unit,
     onTouchEvent: (ControlPacket.TouchEvent) -> Unit,
     onNavAction: (NavAction) -> Unit,
-    onCycleLayoutMode: () -> Unit,
+    onSelectLayoutMode: (CarLayoutMode) -> Unit,
+    onSwapPanes: () -> Unit,
+    onFlipOrientation: () -> Unit,
+    onExpandPaneFull: (isSecondaryPane: Boolean) -> Unit,
+    onLaunchHomeInPane: (TargetPane) -> Unit,
+    onTriggerAssistant: () -> Unit,
+    onRefreshVideo: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onDisconnect: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    BoxWithConstraints(
+        modifier = modifier.background(Color(0xFF06080D)),
+    ) {
+        val density = LocalDensity.current
+        val boxMaxWidth = maxWidth
+        val boxMaxHeight = maxHeight
+        val containerWidthPx = with(density) { boxMaxWidth.toPx() }.coerceAtLeast(1f)
+        val containerHeightPx = with(density) { boxMaxHeight.toPx() }.coerceAtLeast(1f)
+
+        val latestViewportCallback by rememberUpdatedState(onViewportSizeChanged)
+        LaunchedEffect(containerWidthPx.roundToInt(), containerHeightPx.roundToInt()) {
+            latestViewportCallback(containerWidthPx.roundToInt(), containerHeightPx.roundToInt())
+        }
+
+        val videoRect = remember(
+            containerWidthPx,
+            containerHeightPx,
+            telemetry.videoWidth,
+            telemetry.videoHeight,
+        ) {
+            if (telemetry.videoWidth > 0 && telemetry.videoHeight > 0) {
+                CoordinateMapper.computeAspectFitRect(
+                    containerWidth = containerWidthPx,
+                    containerHeight = containerHeightPx,
+                    videoWidth = telemetry.videoWidth,
+                    videoHeight = telemetry.videoHeight,
+                )
+            } else {
+                VideoRect(0f, 0f, containerWidthPx, containerHeightPx)
+            }
+        }
+
+        LaunchedEffect(videoRect) {
+            onVideoRectChanged(videoRect)
+        }
+
+        val latestVideoRect by rememberUpdatedState(videoRect)
+        val latestOnTouch by rememberUpdatedState(onTouchEvent)
+        val touchForwarder = remember {
+            VideoTouchForwarder(
+                videoRectProvider = { latestVideoRect },
+                onTouchPacket = { packet -> latestOnTouch(packet) },
+            )
+        }
+
+        // Hardware-accelerated TextureView (perfect Compose Z-order compositing on Android 10/11 FYT ROMs)
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInteropFilter { motionEvent ->
+                    touchForwarder.onMotionEvent(motionEvent)
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            val viewWidthDp = if (telemetry.videoWidth > 0) with(density) { videoRect.width.toDp() } else boxMaxWidth
+            val viewHeightDp = if (telemetry.videoHeight > 0) with(density) { videoRect.height.toDp() } else boxMaxHeight
+
+            VideoTextureViewHost(
+                onSurfaceAvailable = onSurfaceAvailable,
+                onSurfaceDestroyed = onSurfaceDestroyed,
+                modifier = Modifier.size(width = viewWidthDp, height = viewHeightDp),
+            )
+        }
+
+        // Native 60 fps Center 3-Dot Handle & Top-of-Pane `⋯` Popovers
+        if (telemetry.hasDecodedFrame) {
+            SplitOverlayControls(
+                carLayoutMode = carLayoutMode,
+                videoRect = videoRect,
+                canvasWidthPx = containerWidthPx.roundToInt(),
+                canvasHeightPx = containerHeightPx.roundToInt(),
+                onSelectLayoutMode = onSelectLayoutMode,
+                onSwapPanes = onSwapPanes,
+                onFlipOrientation = onFlipOrientation,
+                onExpandPaneFull = onExpandPaneFull,
+                onLaunchHomeInPane = onLaunchHomeInPane,
+                onTriggerAssistant = onTriggerAssistant,
+                onOpenSettings = onOpenSettings,
+            )
+        }
+
+        // Brief loading scrim before the very first decoded frame arrives
+        AnimatedVisibility(
+            visible = !telemetry.hasDecodedFrame,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.align(Alignment.Center),
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(24.dp))
+                    .background(GlassColors.Surface.copy(alpha = 0.90f))
+                    .border(1.dp, GlassColors.Hairline, RoundedCornerShape(24.dp))
+                    .padding(horizontal = 28.dp, vertical = 22.dp),
+            ) {
+                Text(
+                    text = "Connecting to ${session.peerName}",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = GlassColors.TextPrimary,
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "Starting native Car OS display…",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = GlassColors.TextSecondary,
+                )
+            }
+        }
+
+        // Optional translucent Performance HUD (top-left, clear of right-edge dead zone)
+        if (showStatsHud && telemetry.hasDecodedFrame) {
+            StreamStatsHud(
+                telemetry = telemetry,
+                rttMs = session.rttMs,
+                carLayoutMode = carLayoutMode,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(start = 14.dp, top = 26.dp),
+            )
+        }
+
+        // Quick Command Overlay (opened via 3× native FYT Back)
+        AnimatedVisibility(
+            visible = commandOverlayVisible,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            QuickCommandOverlay(
+                carLayoutMode = carLayoutMode,
+                onDismiss = onDismissCommandOverlay,
+                onNavAction = { action ->
+                    onDismissCommandOverlay()
+                    onNavAction(action)
+                },
+                onSelectLayoutMode = { mode ->
+                    onDismissCommandOverlay()
+                    onSelectLayoutMode(mode)
+                },
+                onSwapPanes = {
+                    onDismissCommandOverlay()
+                    onSwapPanes()
+                },
+                onRefreshVideo = {
+                    onDismissCommandOverlay()
+                    onRefreshVideo()
+                },
+                onOpenSettings = {
+                    onDismissCommandOverlay()
+                    onOpenSettings()
+                },
+                onDisconnect = {
+                    onDismissCommandOverlay()
+                    onDisconnect()
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun QuickCommandOverlay(
+    carLayoutMode: CarLayoutMode,
+    onDismiss: () -> Unit,
+    onNavAction: (NavAction) -> Unit,
     onSelectLayoutMode: (CarLayoutMode) -> Unit,
     onSwapPanes: () -> Unit,
     onRefreshVideo: () -> Unit,
     onOpenSettings: () -> Unit,
     onDisconnect: () -> Unit,
 ) {
-    var pillExpanded by rememberSaveable { mutableStateOf(false) }
-
-    Row(
+    Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black),
+            .background(Color.Black.copy(alpha = 0.65f))
+            .clickable(onClick = onDismiss)
+            .padding(start = 24.dp, end = 48.dp),
+        contentAlignment = Alignment.Center,
     ) {
-        // Option A: Dedicated CarPlay-style Left Driver Dock (never overlaps video)
-        if (navBarMode == NavBarMode.DRIVER_DOCK) {
-            LeftDriverDock(
-                carLayoutMode = carLayoutMode,
-                onNavAction = onNavAction,
-                onCycleLayoutMode = onCycleLayoutMode,
-                onSwapPanes = onSwapPanes,
-                onRefreshVideo = onRefreshVideo,
-                onOpenSettings = onOpenSettings,
-                onDisconnect = onDisconnect,
-            )
-        }
-
-        // Video Canvas Area (fills 100% in Floating Pill / No Bar, or remaining width beside Driver Dock)
-        BoxWithConstraints(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxHeight()
-                .background(Color.Black),
+        ComposeSurface(
+            shape = RoundedCornerShape(28.dp),
+            color = Color(0xF5101824),
+            border = BorderStroke(1.dp, GlassColors.Accent.copy(alpha = 0.35f)),
+            shadowElevation = 20.dp,
         ) {
-            val density = LocalDensity.current
-            val containerWidthPx = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
-            val containerHeightPx = with(density) { maxHeight.toPx() }.coerceAtLeast(1f)
-
-            LaunchedEffect(containerWidthPx.roundToInt(), containerHeightPx.roundToInt()) {
-                onViewportSizeChanged(containerWidthPx.roundToInt(), containerHeightPx.roundToInt())
-            }
-
-            val videoW = if (telemetry.videoWidth > 0) telemetry.videoWidth else containerWidthPx.roundToInt()
-            val videoH = if (telemetry.videoHeight > 0) telemetry.videoHeight else containerHeightPx.roundToInt()
-
-            val videoRect = remember(containerWidthPx, containerHeightPx, videoW, videoH) {
-                CoordinateMapper.computeAspectFitRect(
-                    containerWidth = containerWidthPx,
-                    containerHeight = containerHeightPx,
-                    videoWidth = videoW,
-                    videoHeight = videoH,
-                )
-            }
-            val latestVideoRect by rememberUpdatedState(videoRect)
-            val latestOnTouch by rememberUpdatedState(onTouchEvent)
-            val latestSurfaceAvailable by rememberUpdatedState(onSurfaceAvailable)
-            val latestSurfaceDestroyed by rememberUpdatedState(onSurfaceDestroyed)
-
-            val touchForwarder = remember {
-                VideoTouchForwarder(
-                    videoRectProvider = { latestVideoRect },
-                    onTouchPacket = { packet -> latestOnTouch(packet) },
-                    onAnyTouchDown = {
-                        if (pillExpanded) {
-                            pillExpanded = false
-                        }
-                    },
-                )
-            }
-
-            DisposableEffect(videoRect) {
-                onVideoRectChanged(videoRect)
-                onDispose {}
-            }
-
-            DisposableEffect(Unit) {
-                onDispose { touchForwarder.reset() }
-            }
-
-            val widthDp = with(density) { videoRect.width.toDp() }
-            val heightDp = with(density) { videoRect.height.toDp() }
-
-            // Layer 1: Aspect-fitted TextureView (zero Z-order overlay conflicts on Android 10/11!)
-            Box(
+            Column(
                 modifier = Modifier
-                    .offset { IntOffset(videoRect.left.roundToInt(), videoRect.top.roundToInt()) }
-                    .size(width = widthDp, height = heightDp),
+                    .fillMaxWidth()
+                    .clickable(enabled = false, onClick = {})
+                    .padding(22.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                AndroidView(
-                    modifier = Modifier.fillMaxSize(),
-                    factory = { ctx ->
-                        var activeSurface: Surface? = null
-                        TextureView(ctx).apply {
-                            isOpaque = true
-                            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                                override fun onSurfaceTextureAvailable(
-                                    st: SurfaceTexture,
-                                    width: Int,
-                                    height: Int,
-                                ) {
-                                    activeSurface?.release()
-                                    val surf = Surface(st)
-                                    activeSurface = surf
-                                    latestSurfaceAvailable(surf)
-                                }
-
-                                override fun onSurfaceTextureSizeChanged(
-                                    st: SurfaceTexture,
-                                    width: Int,
-                                    height: Int,
-                                ) {
-                                    val surf = activeSurface ?: Surface(st).also { activeSurface = it }
-                                    latestSurfaceAvailable(surf)
-                                }
-
-                                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                                    latestSurfaceDestroyed()
-                                    activeSurface?.release()
-                                    activeSurface = null
-                                    return true
-                                }
-
-                                override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
-                            }
-                        }
-                    },
-                )
-            }
-
-            // Layer 2: Multi-touch capture overlay (mapped 1:1 to videoRect with relative timestamps)
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .pointerInteropFilter { motionEvent ->
-                        touchForwarder.onMotionEvent(motionEvent)
-                    },
-            )
-
-            // Calm starting state while awaiting the very first IDR frame
-            androidx.compose.animation.AnimatedVisibility(
-                visible = !telemetry.hasDecodedFrame,
-                enter = fadeIn(tween(200)),
-                exit = fadeOut(tween(260)),
-                modifier = Modifier.align(Alignment.Center),
-            ) {
-                StartingStreamOverlay(peerName = session.peerName)
-            }
-
-            // Optional Performance Telemetry HUD (top-left frosted capsule, padded safely)
-            if (showStatsHud) {
-                val resLabel = if (telemetry.videoWidth > 0) {
-                    "${telemetry.videoWidth}×${telemetry.videoHeight}"
-                } else {
-                    "—"
-                }
-                val mbpsLabel = "%.1f Mbps".format(telemetry.bitrateKbps / 1000f)
-                val rttLabel = session.rttMs?.let { "${it}ms" } ?: "—"
-
                 Row(
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .padding(start = 14.dp, top = 12.dp)
-                        .clip(CircleShape)
-                        .background(Color(0xC8090E16))
-                        .border(1.dp, GlassColors.Hairline, CircleShape)
-                        .padding(horizontal = 14.dp, vertical = 7.dp),
+                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(7.dp)
-                            .clip(CircleShape)
-                            .background(if (telemetry.hasDecodedFrame) GlassColors.Ready else GlassColors.Searching),
-                    )
                     Text(
-                        text = "$resLabel · ${telemetry.decodedFps} fps · $mbpsLabel · $rttLabel",
-                        style = MaterialTheme.typography.labelMedium.copy(
-                            fontFeatureSettings = "tnum",
-                        ),
+                        text = "Glass Quick Controls",
+                        style = MaterialTheme.typography.titleLarge,
                         color = GlassColors.TextPrimary,
                     )
+                    ComposeSurface(
+                        modifier = Modifier.size(40.dp),
+                        shape = CircleShape,
+                        color = Color.White.copy(alpha = 0.08f),
+                        onClick = onDismiss,
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = GlassIcons.Close,
+                                contentDescription = "Close",
+                                tint = GlassColors.TextSecondary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
                 }
-            }
-
-            // Layer 3: Option B (Default) — Bold, unmistakable draggable LEFT-EDGE Floating Pill
-            if (navBarMode == NavBarMode.FLOATING_PILL) {
-                val maxDragY = (containerHeightPx - with(density) { 120.dp.toPx() }).coerceAtLeast(40f)
-                var pillOffsetY by rememberSaveable { mutableFloatStateOf(containerHeightPx * 0.38f) }
-                val clampedY = pillOffsetY.coerceIn(with(density) { 48.dp.toPx() }, maxDragY)
 
                 Row(
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .offset { IntOffset(x = with(density) { 10.dp.roundToPx() }, y = clampedY.roundToInt()) },
-                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    // Draggable frosted Glass pull-button on LEFT edge (completely clear of right-edge dead zone!)
-                    Box(
-                        modifier = Modifier
-                            .size(width = 48.dp, height = 56.dp)
-                            .clip(RoundedCornerShape(18.dp))
-                            .background(Color(0xDC0E1726))
-                            .border(
-                                width = 1.5.dp,
-                                color = if (pillExpanded) GlassColors.Accent else GlassColors.Accent.copy(alpha = 0.55f),
-                                shape = RoundedCornerShape(18.dp),
-                            )
-                            .pointerInput(maxDragY) {
-                                detectDragGestures { change, dragAmount ->
-                                    change.consume()
-                                    pillOffsetY = (pillOffsetY + dragAmount.y)
-                                        .coerceIn(with(density) { 48.dp.toPx() }, maxDragY)
-                                }
-                            }
-                            .clickable { pillExpanded = !pillExpanded },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = if (pillExpanded) GlassIcons.Close else GlassIcons.AppsMenu,
-                            contentDescription = "Glass Controls",
-                            tint = if (pillExpanded) GlassColors.Accent else GlassColors.TextPrimary,
-                            modifier = Modifier.size(22.dp),
-                        )
-                    }
-
-                    // Expanded control drawer opening rightwards (padded cleanly away from right edge)
-                    AnimatedVisibility(
-                        visible = pillExpanded,
-                        enter = fadeIn(tween(170)) + expandHorizontally(expandFrom = Alignment.Start),
-                        exit = fadeOut(tween(140)) + shrinkHorizontally(shrinkTowards = Alignment.Start),
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .padding(start = 10.dp, end = 44.dp)
-                                .clip(RoundedCornerShape(24.dp))
-                                .background(Color(0xEB0A101B))
-                                .border(1.dp, GlassColors.HairlineStrong, RoundedCornerShape(24.dp))
-                                .padding(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            // Row 1: Core Navigation (Home, Back, Recents)
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                FloatingPillAction(
-                                    icon = GlassIcons.Home,
-                                    label = "Home",
-                                    tint = GlassColors.Accent,
-                                    onClick = {
-                                        onNavAction(NavAction.HOME)
-                                        pillExpanded = false
-                                    },
-                                )
-                                FloatingPillAction(
-                                    icon = GlassIcons.ArrowBack,
-                                    label = "Back",
-                                    tint = GlassColors.TextPrimary,
-                                    onClick = { onNavAction(NavAction.BACK) },
-                                )
-                                FloatingPillAction(
-                                    icon = GlassIcons.ViewCarousel,
-                                    label = "Recents",
-                                    tint = GlassColors.TextPrimary,
-                                    onClick = {
-                                        onNavAction(NavAction.RECENTS)
-                                        pillExpanded = false
-                                    },
-                                )
-                            }
-
-                            HorizontalDivider(color = GlassColors.Hairline)
-
-                            // Row 2: Layout & Session (Full/50-50/60-40, Swap, Refresh, Settings, Disconnect)
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                FloatingPillAction(
-                                    icon = GlassIcons.SplitScreen,
-                                    label = carLayoutMode.shortLabel,
-                                    tint = if (carLayoutMode.isSplit) GlassColors.Ready else GlassColors.TextPrimary,
-                                    onClick = onCycleLayoutMode,
-                                )
-                                if (carLayoutMode.isSplit) {
-                                    FloatingPillAction(
-                                        icon = GlassIcons.SwapHoriz,
-                                        label = "Swap",
-                                        tint = GlassColors.Accent,
-                                        onClick = onSwapPanes,
-                                    )
-                                }
-                                FloatingPillAction(
-                                    icon = GlassIcons.Refresh,
-                                    label = "Sync",
-                                    tint = GlassColors.TextSecondary,
-                                    onClick = {
-                                        onRefreshVideo()
-                                        pillExpanded = false
-                                    },
-                                )
-                                FloatingPillAction(
-                                    icon = GlassIcons.Settings,
-                                    label = "Settings",
-                                    tint = GlassColors.TextPrimary,
-                                    onClick = {
-                                        pillExpanded = false
-                                        onOpenSettings()
-                                    },
-                                )
-                                FloatingPillAction(
-                                    icon = GlassIcons.LinkOff,
-                                    label = "Exit",
-                                    tint = GlassColors.Danger,
-                                    onClick = {
-                                        pillExpanded = false
-                                        onDisconnect()
-                                    },
-                                )
-                            }
-                        }
-                    }
+                    CommandTile(GlassIcons.ArrowBack, "Back", Modifier.weight(1f)) { onNavAction(NavAction.BACK) }
+                    CommandTile(GlassIcons.AppsGrid, "Apps", Modifier.weight(1f)) { onNavAction(NavAction.HOME) }
+                    CommandTile(GlassIcons.ViewCarousel, "Recents", Modifier.weight(1f)) { onNavAction(NavAction.RECENTS) }
                 }
-            }
 
-            // Layer 4: Triple-Tap FYT Back Quick Command Overlay (primary escape hatch in No-Bar mode!)
-            androidx.compose.animation.AnimatedVisibility(
-                visible = commandOverlayVisible,
-                enter = fadeIn(tween(180)),
-                exit = fadeOut(tween(150)),
-                modifier = Modifier.fillMaxSize(),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(Color(0x99000000))
-                        .clickable { onDismissCommandOverlay() }
-                        // Extra right margin keeps all overlay controls well clear of right-edge dead zone.
-                        .padding(start = 24.dp, end = 48.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(28.dp))
-                            .background(Color(0xF50B111C))
-                            .border(1.dp, GlassColors.HairlineStrong, RoundedCornerShape(28.dp))
-                            .clickable(enabled = false) {}
-                            .padding(22.dp),
-                        verticalArrangement = Arrangement.spacedBy(16.dp),
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Text(
-                                text = "Glass Controls",
-                                style = MaterialTheme.typography.headlineMedium,
-                                color = GlassColors.TextPrimary,
-                            )
-                            ComposeSurface(
-                                shape = CircleShape,
-                                color = GlassColors.CardTop,
-                                border = BorderStroke(1.dp, GlassColors.Hairline),
-                                onClick = onDismissCommandOverlay,
-                            ) {
-                                Text(
-                                    text = "Resume",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = GlassColors.Accent,
-                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-                                )
-                            }
-                        }
+                HorizontalDivider(color = GlassColors.Hairline)
 
-                        // Layout Switcher: Full / 50-50 / 60-40
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            CarLayoutMode.entries.forEach { layout ->
-                                val selected = layout == carLayoutMode
-                                ComposeSurface(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .defaultMinSize(minHeight = 54.dp),
-                                    shape = RoundedCornerShape(16.dp),
-                                    color = if (selected) GlassColors.AccentSoft else GlassColors.CardTop,
-                                    border = BorderStroke(
-                                        if (selected) 1.5.dp else 1.dp,
-                                        if (selected) GlassColors.Accent else GlassColors.Hairline,
-                                    ),
-                                    onClick = { onSelectLayoutMode(layout) },
-                                ) {
-                                    Box(contentAlignment = Alignment.Center) {
-                                        Text(
-                                            text = layout.shortLabel,
-                                            style = MaterialTheme.typography.labelLarge,
-                                            color = if (selected) GlassColors.TextPrimary else GlassColors.TextSecondary,
-                                        )
-                                    }
-                                }
-                            }
-                        }
-
-                        // Primary actions row
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            CommandOverlayButton(
-                                icon = GlassIcons.Home,
-                                label = "Car Home",
-                                tint = GlassColors.Accent,
-                                onClick = {
-                                    onNavAction(NavAction.HOME)
-                                    onDismissCommandOverlay()
-                                },
-                                modifier = Modifier.weight(1f),
-                            )
-                            if (carLayoutMode.isSplit) {
-                                CommandOverlayButton(
-                                    icon = GlassIcons.SwapHoriz,
-                                    label = "Swap",
-                                    tint = GlassColors.Ready,
-                                    onClick = {
-                                        onSwapPanes()
-                                        onDismissCommandOverlay()
-                                    },
-                                    modifier = Modifier.weight(1f),
-                                )
-                            } else {
-                                CommandOverlayButton(
-                                    icon = GlassIcons.ViewCarousel,
-                                    label = "Recents",
-                                    tint = GlassColors.TextPrimary,
-                                    onClick = {
-                                        onNavAction(NavAction.RECENTS)
-                                        onDismissCommandOverlay()
-                                    },
-                                    modifier = Modifier.weight(1f),
-                                )
-                            }
-                            CommandOverlayButton(
-                                icon = GlassIcons.Refresh,
-                                label = "Sync",
-                                tint = GlassColors.TextSecondary,
-                                onClick = {
-                                    onRefreshVideo()
-                                    onDismissCommandOverlay()
-                                },
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            CommandOverlayButton(
-                                icon = GlassIcons.Settings,
-                                label = "Settings",
-                                tint = GlassColors.TextPrimary,
-                                onClick = {
-                                    onDismissCommandOverlay()
-                                    onOpenSettings()
-                                },
-                                modifier = Modifier.weight(1f),
-                            )
-                            CommandOverlayButton(
-                                icon = GlassIcons.LinkOff,
-                                label = "Disconnect",
-                                tint = GlassColors.Danger,
-                                onClick = {
-                                    onDismissCommandOverlay()
-                                    onDisconnect()
-                                },
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun LeftDriverDock(
-    carLayoutMode: CarLayoutMode,
-    onNavAction: (NavAction) -> Unit,
-    onCycleLayoutMode: () -> Unit,
-    onSwapPanes: () -> Unit,
-    onRefreshVideo: () -> Unit,
-    onOpenSettings: () -> Unit,
-    onDisconnect: () -> Unit,
-) {
-    Column(
-        modifier = Modifier
-            .width(64.dp)
-            .fillMaxHeight()
-            .background(Color(0xFF080D15))
-            .border(width = 1.dp, color = GlassColors.Hairline)
-            .padding(vertical = 12.dp, horizontal = 5.dp),
-        verticalArrangement = Arrangement.SpaceBetween,
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Column(
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            DriverDockButton(
-                icon = GlassIcons.Home,
-                label = "Home",
-                tint = GlassColors.Accent,
-                onClick = { onNavAction(NavAction.HOME) },
-            )
-            DriverDockButton(
-                icon = GlassIcons.ArrowBack,
-                label = "Back",
-                tint = GlassColors.TextPrimary,
-                onClick = { onNavAction(NavAction.BACK) },
-            )
-            DriverDockButton(
-                icon = GlassIcons.ViewCarousel,
-                label = "Apps",
-                tint = GlassColors.TextPrimary,
-                onClick = { onNavAction(NavAction.RECENTS) },
-            )
-            HorizontalDivider(modifier = Modifier.width(34.dp), color = GlassColors.Hairline)
-            DriverDockButton(
-                icon = GlassIcons.SplitScreen,
-                label = carLayoutMode.shortLabel,
-                tint = if (carLayoutMode.isSplit) GlassColors.Ready else GlassColors.TextPrimary,
-                onClick = onCycleLayoutMode,
-            )
-            if (carLayoutMode.isSplit) {
-                DriverDockButton(
-                    icon = GlassIcons.SwapHoriz,
-                    label = "Swap",
-                    tint = GlassColors.Accent,
-                    onClick = onSwapPanes,
+                Text(
+                    text = "WINDOW LAYOUT",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = GlassColors.TextTertiary,
                 )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    listOf(
+                        CarLayoutMode.FULL to "Full",
+                        CarLayoutMode.SPLIT_60_40 to "Side 60/40",
+                        CarLayoutMode.SPLIT_50_50 to "Side 50/50",
+                        CarLayoutMode.STACK_60_40 to "Top 60/40",
+                    ).forEach { (mode, label) ->
+                        val selected = mode == carLayoutMode
+                        ComposeSurface(
+                            modifier = Modifier
+                                .weight(1f)
+                                .defaultMinSize(minHeight = 46.dp),
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (selected) GlassColors.AccentSoft else Color.White.copy(alpha = 0.05f),
+                            border = BorderStroke(
+                                1.dp,
+                                if (selected) GlassColors.Accent else GlassColors.Hairline,
+                            ),
+                            onClick = { onSelectLayoutMode(mode) },
+                        ) {
+                            Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 4.dp)) {
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (selected) GlassColors.TextPrimary else GlassColors.TextSecondary,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (carLayoutMode.isSplit) {
+                    CommandTile(GlassIcons.SwapHoriz, "Swap Split Panes", Modifier.fillMaxWidth(), accent = true) {
+                        onSwapPanes()
+                    }
+                }
+
+                HorizontalDivider(color = GlassColors.Hairline)
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    CommandTile(GlassIcons.Refresh, "Resync", Modifier.weight(1f)) { onRefreshVideo() }
+                    CommandTile(GlassIcons.Settings, "Settings", Modifier.weight(1f)) { onOpenSettings() }
+                    CommandTile(GlassIcons.LinkOff, "Exit", Modifier.weight(1f), danger = true) { onDisconnect() }
+                }
             }
         }
-
-        Column(
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            DriverDockButton(
-                icon = GlassIcons.Refresh,
-                label = "Sync",
-                tint = GlassColors.TextSecondary,
-                onClick = onRefreshVideo,
-            )
-            DriverDockButton(
-                icon = GlassIcons.Settings,
-                label = "Menu",
-                tint = GlassColors.TextPrimary,
-                onClick = onOpenSettings,
-            )
-            DriverDockButton(
-                icon = GlassIcons.LinkOff,
-                label = "Exit",
-                tint = GlassColors.Danger,
-                onClick = onDisconnect,
-            )
-        }
     }
 }
 
 @Composable
-private fun DriverDockButton(
+private fun CommandTile(
     icon: ImageVector,
     label: String,
-    tint: Color,
+    modifier: Modifier = Modifier,
+    accent: Boolean = false,
+    danger: Boolean = false,
     onClick: () -> Unit,
 ) {
+    val bg = when {
+        danger -> GlassColors.Danger.copy(alpha = 0.16f)
+        accent -> GlassColors.AccentSoft
+        else -> Color.White.copy(alpha = 0.06f)
+    }
+    val borderColor = when {
+        danger -> GlassColors.Danger.copy(alpha = 0.45f)
+        accent -> GlassColors.Accent.copy(alpha = 0.65f)
+        else -> GlassColors.Hairline
+    }
+    val tint = when {
+        danger -> GlassColors.Danger
+        accent -> GlassColors.Accent
+        else -> GlassColors.TextPrimary
+    }
+
     ComposeSurface(
-        modifier = Modifier.size(width = 54.dp, height = 54.dp),
+        modifier = modifier.defaultMinSize(minHeight = 52.dp),
         shape = RoundedCornerShape(16.dp),
-        color = GlassColors.CardTop.copy(alpha = 0.85f),
-        border = BorderStroke(1.dp, GlassColors.Hairline),
+        color = bg,
+        border = BorderStroke(1.dp, borderColor),
         onClick = onClick,
     ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center,
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 11.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
         ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = label,
-                tint = tint,
-                modifier = Modifier.size(20.dp),
-            )
-            Spacer(Modifier.height(2.dp))
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelMedium.copy(fontSize = 10.sp),
-                color = GlassColors.TextSecondary,
-                maxLines = 1,
-            )
+            Icon(imageVector = icon, contentDescription = null, tint = tint, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(7.dp))
+            Text(text = label, style = MaterialTheme.typography.labelLarge, color = GlassColors.TextPrimary)
         }
     }
 }
 
 @Composable
-private fun FloatingPillAction(
-    icon: ImageVector,
-    label: String,
-    tint: Color,
-    onClick: () -> Unit,
-) {
-    ComposeSurface(
-        modifier = Modifier.size(width = 58.dp, height = 58.dp),
-        shape = RoundedCornerShape(16.dp),
-        color = GlassColors.CardTop.copy(alpha = 0.92f),
-        border = BorderStroke(1.dp, GlassColors.Hairline),
-        onClick = onClick,
-    ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center,
-            modifier = Modifier.padding(4.dp),
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = label,
-                tint = tint,
-                modifier = Modifier.size(20.dp),
-            )
-            Spacer(Modifier.height(3.dp))
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelMedium.copy(fontSize = 10.sp),
-                color = GlassColors.TextSecondary,
-                maxLines = 1,
-            )
-        }
-    }
-}
-
-@Composable
-private fun CommandOverlayButton(
-    icon: ImageVector,
-    label: String,
-    tint: Color,
-    onClick: () -> Unit,
+private fun VideoTextureViewHost(
+    onSurfaceAvailable: (Surface) -> Unit,
+    onSurfaceDestroyed: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    ComposeSurface(
-        modifier = modifier.defaultMinSize(minHeight = 68.dp),
-        shape = RoundedCornerShape(18.dp),
-        color = GlassColors.CardTop,
-        border = BorderStroke(1.dp, GlassColors.Hairline),
-        onClick = onClick,
-    ) {
-        Column(
-            modifier = Modifier.padding(vertical = 12.dp, horizontal = 8.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center,
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = label,
-                tint = tint,
-                modifier = Modifier.size(22.dp),
-            )
-            Spacer(Modifier.height(6.dp))
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelMedium,
-                color = GlassColors.TextPrimary,
-                maxLines = 1,
-            )
+    val latestOnAvailable by rememberUpdatedState(onSurfaceAvailable)
+    val latestOnDestroyed by rememberUpdatedState(onSurfaceDestroyed)
+    var activeSurface by remember { mutableStateOf<Surface?>(null) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            activeSurface?.release()
+            activeSurface = null
+            latestOnDestroyed()
         }
     }
+
+    AndroidView(
+        modifier = modifier,
+        factory = { context ->
+            TextureView(context).apply {
+                isOpaque = true
+                surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                    override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
+                        activeSurface?.release()
+                        val surface = Surface(st)
+                        activeSurface = surface
+                        latestOnAvailable(surface)
+                    }
+
+                    override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) = Unit
+
+                    override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                        latestOnDestroyed()
+                        activeSurface?.release()
+                        activeSurface = null
+                        return true
+                    }
+
+                    override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
+                }
+            }
+        },
+    )
 }
 
 @Composable
-private fun StartingStreamOverlay(peerName: String) {
-    val transition = rememberInfiniteTransition(label = "stream_wait")
-    val pulse by transition.animateFloat(
-        initialValue = 0.92f,
-        targetValue = 1.08f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(1100, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "wait_scale",
-    )
+private fun StreamStatsHud(
+    telemetry: VideoTelemetry,
+    rttMs: Long?,
+    carLayoutMode: CarLayoutMode,
+    modifier: Modifier = Modifier,
+) {
+    val mbps = "%.1f".format(telemetry.bitrateKbps / 1000f)
+    val pingText = rttMs?.let { "${it}ms" } ?: "…"
+    val layoutPart = if (carLayoutMode.isSplit) " · ${carLayoutMode.shortLabel}" else ""
+    val hudText = "${telemetry.videoWidth}×${telemetry.videoHeight}$layoutPart · ${telemetry.decodedFps} fps · $mbps Mbps · $pingText"
 
-    Column(
-        horizontalAlignment = Alignment.CenterHorizontally,
-        modifier = Modifier
-            .clip(RoundedCornerShape(24.dp))
-            .background(Color(0xCC0B111B))
-            .border(1.dp, GlassColors.Hairline, RoundedCornerShape(24.dp))
-            .padding(horizontal = 28.dp, vertical = 24.dp),
+    Row(
+        modifier = modifier
+            .clip(CircleShape)
+            .background(Color(0xB8080D14))
+            .border(1.dp, Color.White.copy(alpha = 0.14f), CircleShape)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(
             modifier = Modifier
-                .size(56.dp)
-                .scale(pulse)
+                .size(7.dp)
                 .clip(CircleShape)
-                .background(GlassColors.AccentSoft)
-                .border(1.dp, GlassColors.Accent.copy(alpha = 0.5f), CircleShape),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                imageVector = GlassIcons.Phonelink,
-                contentDescription = null,
-                tint = GlassColors.Accent,
-                modifier = Modifier.size(26.dp),
-            )
-        }
-        Spacer(Modifier.height(14.dp))
-        Text(
-            text = "Connecting display…",
-            style = MaterialTheme.typography.titleMedium,
-            color = GlassColors.TextPrimary,
+                .background(GlassColors.Ready),
         )
-        Spacer(Modifier.height(4.dp))
+        Spacer(Modifier.width(7.dp))
         Text(
-            text = peerName,
-            style = MaterialTheme.typography.bodyMedium,
-            color = GlassColors.TextSecondary,
+            text = hudText,
+            style = MaterialTheme.typography.labelMedium.copy(fontSize = 11.sp),
+            color = GlassColors.TextPrimary.copy(alpha = 0.90f),
         )
     }
 }

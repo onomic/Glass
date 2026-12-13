@@ -20,14 +20,12 @@ private class PaneTouchState {
 }
 
 /**
- * Multi-touch & navigation injector for Single and Side-by-Side Car Display VirtualDisplays.
+ * Multi-touch & navigation injector for Full, Side-by-Side (Left/Right), and Stacked (Top/Bottom)
+ * rounded Car Display VirtualDisplays.
  *
- * Key upgrades:
- * - Preserves Receiver's exact relative touch timestamps (`eventOffsetMs`) so Wi-Fi TCP
- *   packet bunching never fools Android's `VelocityTracker` into reverse flings.
- * - Routes touches independently to Left or Right VirtualDisplay in 50/50 & 60/40 split modes,
- *   locking each pointer to its originating pane for the duration of the drag.
- * - Tracks `activeVisualPane` so Back / Home / Recents control whichever pane you touched last.
+ * Uses [SplitLayoutSpec]'s exact [app.glass.protocol.PaneRect] bounds so touches map pixel-for-pixel
+ * inside each rounded card across both horizontal and vertical splits while preserving Receiver's
+ * relative timestamps (`eventOffsetMs`) for butter-smooth fling physics.
  */
 class CarDisplayInputInjector(
     private val appPackageName: String,
@@ -37,12 +35,12 @@ class CarDisplayInputInjector(
     private val onActivePaneChanged: (VisualPane) -> Unit,
 ) {
     private val lock = Any()
-    private val leftState = PaneTouchState()
-    private val rightState = PaneTouchState()
+    private val primaryState = PaneTouchState()
+    private val secondaryState = PaneTouchState()
     private val pointerPaneMap = HashMap<Int, VisualPane>()
 
     @Volatile
-    var activeVisualPane: VisualPane = VisualPane.LEFT
+    var activeVisualPane: VisualPane = VisualPane.PRIMARY
         private set
 
     fun onTouchEvent(event: ControlPacket.TouchEvent) {
@@ -57,14 +55,7 @@ class CarDisplayInputInjector(
 
             when (event.action) {
                 TouchAction.DOWN -> {
-                    val pane = if (!spec.isSplit) {
-                        VisualPane.LEFT
-                    } else if (canvasX < spec.leftWidth + (spec.dividerWidth / 2f)) {
-                        VisualPane.LEFT
-                    } else {
-                        VisualPane.RIGHT
-                    }
-
+                    val pane = resolveHitPane(canvasX, canvasY, spec)
                     pointerPaneMap[event.pointerId] = pane
                     if (activeVisualPane != pane) {
                         activeVisualPane = pane
@@ -94,7 +85,7 @@ class CarDisplayInputInjector(
 
                 TouchAction.MOVE -> {
                     val pane = pointerPaneMap[event.pointerId]
-                        ?: if (!spec.isSplit) VisualPane.LEFT else return
+                        ?: if (!spec.isSplit) VisualPane.PRIMARY else return
                     val targetDisplayId = displayIdForPaneProvider(pane)
                     if (targetDisplayId <= 0) return
 
@@ -163,7 +154,7 @@ class CarDisplayInputInjector(
     fun onNavAction(action: NavAction) {
         val service = shellServiceProvider() ?: return
         val spec = layoutSpecProvider()
-        val pane = if (spec.isSplit) activeVisualPane else VisualPane.LEFT
+        val pane = if (spec.isSplit) activeVisualPane else VisualPane.PRIMARY
         val displayId = displayIdForPaneProvider(pane)
         if (displayId <= 0) return
 
@@ -189,13 +180,24 @@ class CarDisplayInputInjector(
         }
     }
 
+    private fun resolveHitPane(canvasX: Float, canvasY: Float, spec: SplitLayoutSpec): VisualPane {
+        val sec = spec.secondaryRect
+        if (!spec.isSplit || sec == null) return VisualPane.PRIMARY
+        return if (spec.isVerticalSplit) {
+            val midY = (spec.primaryRect.bottom + sec.y) / 2f
+            if (canvasY < midY) VisualPane.PRIMARY else VisualPane.SECONDARY
+        } else {
+            val midX = (spec.primaryRect.right + sec.x) / 2f
+            if (canvasX < midX) VisualPane.PRIMARY else VisualPane.SECONDARY
+        }
+    }
+
     private fun computeMonotonicEventTime(
         state: PaneTouchState,
         receiverOffsetMs: Int,
         nowMs: Long,
     ): Long {
         val candidate = if (receiverOffsetMs > 0) {
-            // Preserve Receiver's real inter-event spacing while preventing excessive clock drift.
             val mapped = state.gestureDownTimeMs + receiverOffsetMs.toLong()
             mapped.coerceIn(state.lastEventTimeMs + 1L, nowMs + 40L)
         } else {
@@ -211,39 +213,36 @@ class CarDisplayInputInjector(
         spec: SplitLayoutSpec,
         pane: VisualPane,
     ): Pair<Float, Float> {
-        val maxY = (spec.canvasHeight - 1).coerceAtLeast(0).toFloat()
-        val y = canvasY.coerceIn(0f, maxY)
-        return when {
-            !spec.isSplit || pane == VisualPane.LEFT -> {
-                val maxX = (spec.leftWidth - 1).coerceAtLeast(0).toFloat()
-                canvasX.coerceIn(0f, maxX) to y
-            }
-
-            else -> {
-                val maxX = (spec.rightWidth - 1).coerceAtLeast(0).toFloat()
-                (canvasX - spec.rightStartX).coerceIn(0f, maxX) to y
-            }
+        val rect = if (!spec.isSplit || pane == VisualPane.PRIMARY) {
+            spec.primaryRect
+        } else {
+            spec.secondaryRect ?: spec.primaryRect
         }
+        val maxX = (rect.width - 1).coerceAtLeast(0).toFloat()
+        val maxY = (rect.height - 1).coerceAtLeast(0).toFloat()
+        val localX = (canvasX - rect.x).coerceIn(0f, maxX)
+        val localY = (canvasY - rect.y).coerceIn(0f, maxY)
+        return localX to localY
     }
 
     private fun stateFor(pane: VisualPane): PaneTouchState =
-        if (pane == VisualPane.LEFT) leftState else rightState
+        if (pane == VisualPane.PRIMARY) primaryState else secondaryState
 
     private fun cancelAllLocked(service: IGlassShellService, now: Long) {
         pointerPaneMap.clear()
-        if (leftState.activePointers.isNotEmpty()) {
-            val id = displayIdForPaneProvider(VisualPane.LEFT)
+        if (primaryState.activePointers.isNotEmpty()) {
+            val id = displayIdForPaneProvider(VisualPane.PRIMARY)
             if (id > 0) {
-                dispatchMotionLocked(service, id, leftState, MotionEvent.ACTION_CANCEL, now)
+                dispatchMotionLocked(service, id, primaryState, MotionEvent.ACTION_CANCEL, now)
             }
-            leftState.activePointers.clear()
+            primaryState.activePointers.clear()
         }
-        if (rightState.activePointers.isNotEmpty()) {
-            val id = displayIdForPaneProvider(VisualPane.RIGHT)
+        if (secondaryState.activePointers.isNotEmpty()) {
+            val id = displayIdForPaneProvider(VisualPane.SECONDARY)
             if (id > 0) {
-                dispatchMotionLocked(service, id, rightState, MotionEvent.ACTION_CANCEL, now)
+                dispatchMotionLocked(service, id, secondaryState, MotionEvent.ACTION_CANCEL, now)
             }
-            rightState.activePointers.clear()
+            secondaryState.activePointers.clear()
         }
     }
 
