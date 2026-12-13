@@ -40,12 +40,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.input.pointer.pointerInteropFilter
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -73,7 +73,6 @@ import kotlin.math.roundToInt
  * - Hardware-decoded [TextureView] rendering floating GL rounded cards (Full, Side-by-Side, Stacked)
  * - Native 60 fps Center 3-Dot Drag/Tap Handle & OnePlus Open-style Top-of-Pane `⋯` menus
  */
-@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun ReceiverVideoScreen(
     session: ConnectedSessionInfo,
@@ -122,7 +121,6 @@ fun ReceiverVideoScreen(
             onFlipOrientation = onFlipOrientation,
             onExpandPaneFull = onExpandPaneFull,
             onLaunchHomeInPane = { pane -> onLaunchApp(pane, "") },
-            onTriggerAssistant = onTriggerAssistant,
             onRefreshVideo = onRefreshVideo,
             onOpenSettings = onOpenSettings,
             onDisconnect = onDisconnect,
@@ -177,7 +175,6 @@ fun ReceiverVideoScreen(
     }
 }
 
-@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 private fun VideoCanvasContainer(
     session: ConnectedSessionInfo,
@@ -197,7 +194,6 @@ private fun VideoCanvasContainer(
     onFlipOrientation: () -> Unit,
     onExpandPaneFull: (isSecondaryPane: Boolean) -> Unit,
     onLaunchHomeInPane: (TargetPane) -> Unit,
-    onTriggerAssistant: () -> Unit,
     onRefreshVideo: () -> Unit,
     onOpenSettings: () -> Unit,
     onDisconnect: () -> Unit,
@@ -248,13 +244,9 @@ private fun VideoCanvasContainer(
             )
         }
 
-        // Hardware-accelerated TextureView (perfect Compose Z-order compositing on Android 10/11 FYT ROMs)
+        // 1. Pure passive hardware-accelerated TextureView (no Android View touch conflict!)
         Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .pointerInteropFilter { motionEvent ->
-                    touchForwarder.onMotionEvent(motionEvent)
-                },
+            modifier = Modifier.fillMaxSize(),
             contentAlignment = Alignment.Center,
         ) {
             val viewWidthDp = if (telemetry.videoWidth > 0) with(density) { videoRect.width.toDp() } else boxMaxWidth
@@ -267,7 +259,21 @@ private fun VideoCanvasContainer(
             )
         }
 
-        // Native 60 fps Center 3-Dot Handle & Top-of-Pane `⋯` Popovers
+        // 2. Pure Compose multi-touch capture layer (shares the exact same pointer pipeline as overlays!)
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            val pointerEvent = awaitPointerEvent(PointerEventPass.Main)
+                            touchForwarder.onPointerEvent(pointerEvent)
+                        }
+                    }
+                },
+        )
+
+        // 3. Single native-Android gutter slider & tap-anchored split menu (Option B)
         if (telemetry.hasDecodedFrame) {
             SplitOverlayControls(
                 carLayoutMode = carLayoutMode,
@@ -279,8 +285,6 @@ private fun VideoCanvasContainer(
                 onFlipOrientation = onFlipOrientation,
                 onExpandPaneFull = onExpandPaneFull,
                 onLaunchHomeInPane = onLaunchHomeInPane,
-                onTriggerAssistant = onTriggerAssistant,
-                onOpenSettings = onOpenSettings,
             )
         }
 
@@ -562,6 +566,8 @@ private fun VideoTextureViewHost(
         factory = { context ->
             TextureView(context).apply {
                 isOpaque = true
+                isClickable = false
+                isFocusable = false
                 surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                     override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
                         activeSurface?.release()

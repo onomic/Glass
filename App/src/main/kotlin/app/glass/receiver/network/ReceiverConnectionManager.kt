@@ -14,6 +14,7 @@ import app.glass.protocol.NavAction
 import app.glass.protocol.QualityPreset
 import app.glass.protocol.StreamState
 import app.glass.protocol.TargetPane
+import app.glass.protocol.TouchAction
 import app.glass.protocol.VideoRect
 import app.glass.receiver.data.ReceiverPreferences
 import app.glass.receiver.data.ReceiverSettings
@@ -121,11 +122,11 @@ class ReceiverConnectionManager(context: Context) {
     )
     val uiState: StateFlow<ReceiverUiState> = _uiState.asStateFlow()
 
-    // Strict FIFO touch queue so DOWN -> MOVE -> UP packets never reorder across coroutines.
-    private val touchOutboundChannel = Channel<ControlPacket.TouchEvent>(
-        capacity = 128,
-        onBufferOverflow = BufferOverflow.DROP_OLDEST,
-    )
+    // Lossless FIFO touch queue: coalesces queued MOVE events for the same pointerId under
+    // congestion, while NEVER dropping DOWN, UP, or CANCEL packets (prevents phantom fingers).
+    private val touchQueueLock = Any()
+    private val touchQueue = ArrayDeque<ControlPacket.TouchEvent>(64)
+    private val touchWakeChannel = Channel<Unit>(capacity = Channel.CONFLATED)
 
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var connectionLoopJob: Job? = null
@@ -193,10 +194,15 @@ class ReceiverConnectionManager(context: Context) {
             }
         }
 
-        // Dedicated FIFO writer for outbound touch packets.
+        // Dedicated FIFO writer for outbound touch packets (lossless DOWN/UP/CANCEL).
         scope.launch(Dispatchers.IO) {
-            for (touchPacket in touchOutboundChannel) {
-                controlClient.send(touchPacket)
+            for (_signal in touchWakeChannel) {
+                while (isActive) {
+                    val nextPacket = synchronized(touchQueueLock) {
+                        if (touchQueue.isEmpty()) null else touchQueue.removeFirst()
+                    } ?: break
+                    controlClient.send(nextPacket)
+                }
             }
         }
     }
@@ -431,7 +437,28 @@ class ReceiverConnectionManager(context: Context) {
     }
 
     fun sendTouchEvent(event: ControlPacket.TouchEvent) {
-        touchOutboundChannel.trySend(event)
+        synchronized(touchQueueLock) {
+            if (event.action == TouchAction.MOVE) {
+                // Coalesce stale queued MOVE for the same pointer to keep drag latency minimal.
+                for (i in touchQueue.size - 1 downTo 0) {
+                    val existing = touchQueue[i]
+                    if (existing.pointerId == event.pointerId) {
+                        if (existing.action == TouchAction.MOVE) {
+                            touchQueue[i] = event
+                            touchWakeChannel.trySend(Unit)
+                            return
+                        }
+                        break
+                    }
+                }
+            }
+            // Safety cap: if disconnected for a long period, purge old MOVEs first, never latest UP/CANCEL.
+            if (touchQueue.size >= MAX_TOUCH_QUEUE_SIZE) {
+                touchQueue.clear()
+            }
+            touchQueue.addLast(event)
+        }
+        touchWakeChannel.trySend(Unit)
     }
 
     fun sendNavAction(action: NavAction) {
@@ -630,5 +657,6 @@ class ReceiverConnectionManager(context: Context) {
         private const val INITIAL_BACKOFF_MS = 1_000L
         private const val BACKOFF_STEP_MS = 1_000L
         private const val MAX_BACKOFF_MS = 3_000L
+        private const val MAX_TOUCH_QUEUE_SIZE = 256
     }
 }

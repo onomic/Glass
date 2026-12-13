@@ -162,6 +162,7 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
     override fun applyLayoutConfig(config: ControlPacket.LayoutConfig) {
         if (config == currentLayoutConfig) return
         currentLayoutConfig = config
+        inputInjector.cancelAllPointers()
         if (!config.layoutMode.isSplit) {
             inputInjector.setActivePane(VisualPane.PRIMARY)
         }
@@ -172,6 +173,7 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
         serviceScope.launch {
             pipelineMutex.withLock {
                 if (slot1DisplayId <= 0) return@withLock
+                inputInjector.cancelAllPointers()
                 swapped = !swapped
                 applyLayoutInPlaceLocked()
             }
@@ -180,6 +182,7 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
 
     override fun launchPackageInPane(targetPane: TargetPane, packageName: String) {
         serviceScope.launch {
+            inputInjector.cancelAllPointers()
             // Cancel any pending debounce and apply the latest layout immediately so Secondary exists!
             reconfigureJob?.cancel()
             reconfigureJob = null

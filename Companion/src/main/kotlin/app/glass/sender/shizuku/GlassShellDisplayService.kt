@@ -251,10 +251,23 @@ class GlassShellDisplayService : IGlassShellService.Stub {
     }
 
     override fun triggerVoiceAssistant(): Boolean {
+        // Primary Android 15/16 path: KEYCODE_ASSIST (219) triggers the system Default Digital
+        // Assistant role (Gemini) cleanly without legacy ACTION_VOICE_COMMAND app-chooser dialogs.
+        if (injectGlobalKeyEvent(KeyEvent.KEYCODE_ASSIST)) {
+            return true
+        }
+
+        val shellKeyOk = runCatching {
+            val proc = ProcessBuilder("input", "keyevent", KeyEvent.KEYCODE_ASSIST.toString())
+                .redirectErrorStream(true)
+                .start()
+            proc.waitFor() == 0
+        }.getOrDefault(false)
+        if (shellKeyOk) return true
+
         val ctx = shellContext
-        val actions = listOf(Intent.ACTION_VOICE_COMMAND, Intent.ACTION_ASSIST)
         if (ctx != null) {
-            for (action in actions) {
+            for (action in listOf("android.intent.action.VOICE_ASSIST", Intent.ACTION_ASSIST)) {
                 val ok = runCatching {
                     val intent = Intent(action).apply {
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -266,17 +279,7 @@ class GlassShellDisplayService : IGlassShellService.Stub {
             }
         }
 
-        // Shell fallback for Gemini / Google Assistant on OxygenOS / Android 16
-        val amStarted = runCatching {
-            val proc = ProcessBuilder("am", "start", "-a", Intent.ACTION_VOICE_COMMAND)
-                .redirectErrorStream(true)
-                .start()
-            proc.waitFor() == 0
-        }.getOrDefault(false)
-        if (amStarted) return true
-
-        return injectGlobalKeyEvent(KeyEvent.KEYCODE_VOICE_ASSIST) ||
-            injectGlobalKeyEvent(KeyEvent.KEYCODE_ASSIST)
+        return injectGlobalKeyEvent(KeyEvent.KEYCODE_VOICE_ASSIST)
     }
 
     override fun launchActivityOnDisplay(

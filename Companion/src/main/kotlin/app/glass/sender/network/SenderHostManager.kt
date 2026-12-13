@@ -150,7 +150,7 @@ class SenderHostManager(context: Context) {
                     val triggeredViaShell = runCatching { svc?.triggerVoiceAssistant() == true }.getOrDefault(false)
                     if (!triggeredViaShell) {
                         runCatching {
-                            val intent = Intent(Intent.ACTION_VOICE_COMMAND).apply {
+                            val intent = Intent(Intent.ACTION_ASSIST).apply {
                                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                             }
                             appContext.startActivity(intent)

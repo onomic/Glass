@@ -68,6 +68,19 @@ class CarDisplayInputInjector(
                     val state = stateFor(pane)
                     val (localX, localY) = toLocalPaneCoords(canvasX, canvasY, spec, pane)
 
+                    // Self-healing guard: if a prior pointer missed UP (duplicate pointerId or idle >2s),
+                    // cancel and reset this pane cleanly before injecting a fresh ACTION_DOWN so touch
+                    // can NEVER permanently lock into an invalid ACTION_POINTER_DOWN state.
+                    val hasDuplicatePointer = state.activePointers.containsKey(event.pointerId)
+                    val hasStalePointers = state.activePointers.isNotEmpty() &&
+                        (now - state.lastEventTimeMs) > STALE_POINTER_TIMEOUT_MS
+                    if (hasDuplicatePointer || hasStalePointers) {
+                        Log.w(TAG, "Recovering stale pointers on $pane (dup=$hasDuplicatePointer, stale=$hasStalePointers)")
+                        dispatchMotionLocked(service, targetDisplayId, state, MotionEvent.ACTION_CANCEL, now)
+                        state.activePointers.clear()
+                        pointerPaneMap.entries.removeAll { it.value == pane && it.key != event.pointerId }
+                    }
+
                     if (state.activePointers.isEmpty()) {
                         state.gestureDownTimeMs = now
                         state.lastEventTimeMs = now
@@ -91,6 +104,19 @@ class CarDisplayInputInjector(
 
                     val state = stateFor(pane)
                     val (localX, localY) = toLocalPaneCoords(canvasX, canvasY, spec, pane)
+
+                    // Self-healing guard: if a prior pointer missed UP (duplicate pointerId or idle >2s),
+                    // cancel and reset this pane cleanly before injecting a fresh ACTION_DOWN so touch
+                    // can NEVER permanently lock into an invalid ACTION_POINTER_DOWN state.
+                    val hasDuplicatePointer = state.activePointers.containsKey(event.pointerId)
+                    val hasStalePointers = state.activePointers.isNotEmpty() &&
+                        (now - state.lastEventTimeMs) > STALE_POINTER_TIMEOUT_MS
+                    if (hasDuplicatePointer || hasStalePointers) {
+                        Log.w(TAG, "Recovering stale pointers on $pane (dup=$hasDuplicatePointer, stale=$hasStalePointers)")
+                        dispatchMotionLocked(service, targetDisplayId, state, MotionEvent.ACTION_CANCEL, now)
+                        state.activePointers.clear()
+                        pointerPaneMap.entries.removeAll { it.value == pane && it.key != event.pointerId }
+                    }
 
                     if (state.activePointers.isEmpty()) {
                         state.gestureDownTimeMs = now
@@ -298,5 +324,6 @@ class CarDisplayInputInjector(
 
     companion object {
         private const val TAG = "GlassCarTouchInject"
+        private const val STALE_POINTER_TIMEOUT_MS = 2_000L
     }
 }

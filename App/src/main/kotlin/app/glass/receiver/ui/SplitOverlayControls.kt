@@ -1,8 +1,11 @@
 package app.glass.receiver.ui
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -16,7 +19,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -55,25 +57,14 @@ import app.glass.receiver.ui.components.GlassIcons
 import app.glass.receiver.ui.theme.GlassColors
 import kotlin.math.roundToInt
 
-private enum class ActivePanePopover {
-    NONE,
-    PRIMARY,
-    SECONDARY,
-    DIVIDER,
-}
-
 /**
- * Native 60 fps OnePlus Open / iPadOS-inspired split-screen controls overlaid directly over the
- * GL rounded cards' dark gutter and top edges:
- *
- * 1. **Center 3-Dot Gutter Handle (`⋮` / `⋯`)**:
- *    - Dragging renders a silky-smooth translucent ghost preview with magnetic detents
- *      (`Expand Full` ← `40/60` · `50/50` · `60/40` → `Expand Full`) and sends ONE clean resize
- *      command on release (zero mid-drag VirtualDisplay jank!).
- *    - Tapping opens a compact frosted quick-layout pill right beside the divider.
- * 2. **Top-of-Pane `⋯` Handle Pill** centered cleanly on top of each card:
- *    - Tap to Swap Panes, Switch App inside that exact pane, Flip Side-by-Side ↔ Top/Bottom,
- *      Expand Full, or Close Pane.
+ * Ultra-clean Option B native-Android split-screen control overlay:
+ * - Zero top-of-app handles obscuring Google Maps or media headers.
+ * - ONE single sleek capsule bar (`┃` for Side-by-Side, `━` for Stacked Top/Bottom)
+ *   centered in the dark gutter between the two rounded cards:
+ *   - **Drag** at 60 fps with live ghost guide & magnetic detents (`Full` ← `40/60 · 50/50 · 60/40` → `Full`),
+ *     firing ONE clean resize on release.
+ *   - **Tap** to open a compact frosted popover anchored directly beside the handle you tapped.
  */
 @Composable
 fun SplitOverlayControls(
@@ -86,11 +77,9 @@ fun SplitOverlayControls(
     onFlipOrientation: () -> Unit,
     onExpandPaneFull: (isSecondaryPane: Boolean) -> Unit,
     onLaunchHomeInPane: (TargetPane) -> Unit,
-    onTriggerAssistant: () -> Unit,
-    onOpenSettings: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    if (canvasWidthPx <= 0 || canvasHeightPx <= 0) return
+    if (!carLayoutMode.isSplit || canvasWidthPx <= 0 || canvasHeightPx <= 0) return
 
     val rect = videoRect ?: VideoRect(0f, 0f, canvasWidthPx.toFloat(), canvasHeightPx.toFloat())
     val density = LocalDensity.current
@@ -102,524 +91,228 @@ fun SplitOverlayControls(
         )
     }
 
-    var activePopover by remember(carLayoutMode) { mutableStateOf(ActivePanePopover.NONE) }
+    var popoverOpen by remember(carLayoutMode) { mutableStateOf(false) }
     var isDraggingDivider by remember(carLayoutMode) { mutableStateOf(false) }
     var dragFraction by remember(carLayoutMode) { mutableFloatStateOf(spec.dividerCenterFraction) }
 
-    val scaleX = rect.width / spec.canvasWidth.toFloat()
-    val scaleY = rect.height / spec.canvasHeight.toFloat()
+    val handleHitWidthDp = if (spec.isVerticalSplit) 84.dp else 34.dp
+    val handleHitHeightDp = if (spec.isVerticalSplit) 34.dp else 84.dp
+    val handleHitWidthPx = with(density) { handleHitWidthDp.toPx() }
+    val handleHitHeightPx = with(density) { handleHitHeightDp.toPx() }
+
+    val activeFraction = if (isDraggingDivider) dragFraction else spec.dividerCenterFraction
+
+    val handleCenterX = if (spec.isVerticalSplit) {
+        rect.left + rect.width / 2f
+    } else {
+        rect.left + rect.width * activeFraction
+    }
+    val handleCenterY = if (spec.isVerticalSplit) {
+        rect.top + rect.height * activeFraction
+    } else {
+        rect.top + rect.height / 2f
+    }
+
+    val handleLeftPx = (handleCenterX - handleHitWidthPx / 2f).roundToInt()
+    val handleTopPx = (handleCenterY - handleHitHeightPx / 2f).roundToInt()
 
     Box(modifier = modifier.fillMaxSize()) {
-        // 1. Subtle Top-of-Pane `⋯` handle pills (OnePlus Open style)
-        val primaryCenterX = rect.left + (spec.primaryRect.x + spec.primaryRect.width / 2f) * scaleX
-        val primaryTopY = rect.top + spec.primaryRect.y * scaleY
-
-        TopPanePillHandle(
-            centerX = primaryCenterX,
-            topY = primaryTopY,
-            active = activePopover == ActivePanePopover.PRIMARY,
-            onClick = {
-                activePopover = if (activePopover == ActivePanePopover.PRIMARY) {
-                    ActivePanePopover.NONE
-                } else {
-                    ActivePanePopover.PRIMARY
-                }
-            },
-        )
-
-        val secRect = spec.secondaryRect
-        if (spec.isSplit && secRect != null) {
-            val secCenterX = rect.left + (secRect.x + secRect.width / 2f) * scaleX
-            val secTopY = rect.top + secRect.y * scaleY
-
-            TopPanePillHandle(
-                centerX = secCenterX,
-                topY = secTopY,
-                active = activePopover == ActivePanePopover.SECONDARY,
-                onClick = {
-                    activePopover = if (activePopover == ActivePanePopover.SECONDARY) {
-                        ActivePanePopover.NONE
-                    } else {
-                        ActivePanePopover.SECONDARY
-                    }
-                },
-            )
-
-            // 2. Center Gutter 3-Dot Drag / Tap Handle
-            val handleWidthPx = with(density) { (if (spec.isVerticalSplit) 76.dp else 30.dp).toPx() }
-            val handleHeightPx = with(density) { (if (spec.isVerticalSplit) 30.dp else 76.dp).toPx() }
-
-            val handleX = if (spec.isVerticalSplit) {
-                rect.left + rect.width / 2f - handleWidthPx / 2f
-            } else {
-                val frac = if (isDraggingDivider) dragFraction else spec.dividerCenterFraction
-                rect.left + rect.width * frac - handleWidthPx / 2f
-            }
-
-            val handleY = if (spec.isVerticalSplit) {
-                val frac = if (isDraggingDivider) dragFraction else spec.dividerCenterFraction
-                rect.top + rect.height * frac - handleHeightPx / 2f
-            } else {
-                rect.top + rect.height / 2f - handleHeightPx / 2f
-            }
-
-            // Live 60 fps ghost split line + magnetic ratio snap pill while dragging!
-            if (isDraggingDivider) {
-                val snappedLabel = computeDragSnapLabel(dragFraction, spec.isVerticalSplit)
-                if (spec.isVerticalSplit) {
-                    val lineY = (rect.top + rect.height * dragFraction).roundToInt()
-                    Box(
-                        modifier = Modifier
-                            .offset { IntOffset(rect.left.roundToInt(), lineY - 2) }
-                            .width(with(density) { rect.width.toDp() })
-                            .height(4.dp)
-                            .background(GlassColors.Accent.copy(alpha = 0.85f)),
-                    )
-                } else {
-                    val lineX = (rect.left + rect.width * dragFraction).roundToInt()
-                    Box(
-                        modifier = Modifier
-                            .offset { IntOffset(lineX - 2, rect.top.roundToInt()) }
-                            .width(4.dp)
-                            .height(with(density) { rect.height.toDp() })
-                            .background(GlassColors.Accent.copy(alpha = 0.85f)),
-                    )
-                }
-
-                // Floating magnetic snap ratio pill at center-top of screen
+        // 1. Live 60 fps ghost divider line & magnetic snap pill while dragging
+        if (isDraggingDivider) {
+            val snappedLabel = computeDragSnapLabel(dragFraction, spec.isVerticalSplit)
+            if (spec.isVerticalSplit) {
+                val lineY = (rect.top + rect.height * dragFraction).roundToInt()
                 Box(
                     modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .padding(top = 24.dp),
-                ) {
-                    Surface(
-                        shape = CircleShape,
-                        color = Color(0xEE0B1422),
-                        border = BorderStroke(1.5.dp, GlassColors.Accent),
-                        shadowElevation = 10.dp,
-                    ) {
-                        Text(
-                            text = snappedLabel,
-                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                            color = GlassColors.TextPrimary,
-                            modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
-                        )
-                    }
-                }
+                        .offset { IntOffset(rect.left.roundToInt(), lineY - 2) }
+                        .width(with(density) { rect.width.toDp() })
+                        .height(3.dp)
+                        .background(GlassColors.Accent.copy(alpha = 0.88f)),
+                )
+            } else {
+                val lineX = (rect.left + rect.width * dragFraction).roundToInt()
+                Box(
+                    modifier = Modifier
+                        .offset { IntOffset(lineX - 2, rect.top.roundToInt()) }
+                        .width(3.dp)
+                        .height(with(density) { rect.height.toDp() })
+                        .background(GlassColors.Accent.copy(alpha = 0.88f)),
+                )
             }
 
-            // Interactive 3-dot gutter pill
+            // Snap badge anchored cleanly just above the dragged handle
+            val badgeWidthPx = with(density) { 170.dp.toPx() }
+            val badgeX = (handleCenterX - badgeWidthPx / 2f)
+                .coerceIn(16f, (canvasWidthPx - badgeWidthPx - 40f).coerceAtLeast(16f))
+            val badgeY = (handleCenterY - with(density) { 68.dp.toPx() })
+                .coerceIn(16f, (canvasHeightPx - with(density) { 56.dp.toPx() }).coerceAtLeast(16f))
+
             Box(
-                modifier = Modifier
-                    .offset { IntOffset(handleX.roundToInt(), handleY.roundToInt()) }
-                    .size(
-                        width = if (spec.isVerticalSplit) 76.dp else 30.dp,
-                        height = if (spec.isVerticalSplit) 30.dp else 76.dp,
-                    )
-                    .pointerInput(carLayoutMode, rect) {
-                        detectTapGestures(
-                            onTap = {
-                                activePopover = if (activePopover == ActivePanePopover.DIVIDER) {
-                                    ActivePanePopover.NONE
-                                } else {
-                                    ActivePanePopover.DIVIDER
-                                }
-                            }
-                        )
-                    }
-                    .pointerInput(carLayoutMode, rect) {
-                        detectDragGestures(
-                            onDragStart = {
-                                activePopover = ActivePanePopover.NONE
-                                dragFraction = spec.dividerCenterFraction
-                                isDraggingDivider = true
-                            },
-                            onDrag = { change, dragAmount ->
-                                change.consume()
-                                val deltaFrac = if (spec.isVerticalSplit) {
-                                    dragAmount.y / rect.height.coerceAtLeast(1f)
-                                } else {
-                                    dragAmount.x / rect.width.coerceAtLeast(1f)
-                                }
-                                dragFraction = (dragFraction + deltaFrac).coerceIn(0.08f, 0.92f)
-                            },
-                            onDragEnd = {
-                                val finalFrac = dragFraction
-                                isDraggingDivider = false
-                                commitDividerDrag(
-                                    fraction = finalFrac,
-                                    currentMode = carLayoutMode,
-                                    onSelectLayoutMode = onSelectLayoutMode,
-                                    onExpandPaneFull = onExpandPaneFull,
-                                )
-                            },
-                            onDragCancel = {
-                                isDraggingDivider = false
-                            },
-                        )
-                    },
-                contentAlignment = Alignment.Center,
+                modifier = Modifier.offset { IntOffset(badgeX.roundToInt(), badgeY.roundToInt()) },
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(
-                            width = if (spec.isVerticalSplit) 54.dp else 14.dp,
-                            height = if (spec.isVerticalSplit) 14.dp else 54.dp,
-                        )
-                        .clip(CircleShape)
-                        .background(
-                            if (isDraggingDivider || activePopover == ActivePanePopover.DIVIDER) {
-                                Color(0xF015263C)
-                            } else {
-                                Color(0xE00E1623)
-                            }
-                        )
-                        .border(
-                            width = 1.dp,
-                            color = if (isDraggingDivider || activePopover == ActivePanePopover.DIVIDER) {
-                                GlassColors.Accent
-                            } else {
-                                Color.White.copy(alpha = 0.22f)
-                            },
-                            shape = CircleShape,
-                        ),
-                    contentAlignment = Alignment.Center,
+                Surface(
+                    shape = CircleShape,
+                    color = Color(0xF00B1422),
+                    border = BorderStroke(1.5.dp, GlassColors.Accent),
+                    shadowElevation = 10.dp,
                 ) {
-                    if (spec.isVerticalSplit) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                            HandleDot(highlighted = isDraggingDivider)
-                            HandleDot(highlighted = isDraggingDivider)
-                            HandleDot(highlighted = isDraggingDivider)
-                        }
-                    } else {
-                        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                            HandleDot(highlighted = isDraggingDivider)
-                            HandleDot(highlighted = isDraggingDivider)
-                            HandleDot(highlighted = isDraggingDivider)
-                        }
-                    }
+                    Text(
+                        text = snappedLabel,
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                        color = GlassColors.TextPrimary,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
+                    )
                 }
             }
         }
 
-        // 3. Popover Scrim & Frosted Action Menus
-        AnimatedVisibility(
-            visible = activePopover != ActivePanePopover.NONE,
-            enter = fadeIn(),
-            exit = fadeOut(),
+        // 2. Single sleek native-Android capsule slider handle in the dark gutter (zero triple dots!)
+        Box(
+            modifier = Modifier
+                .offset { IntOffset(handleLeftPx, handleTopPx) }
+                .size(width = handleHitWidthDp, height = handleHitHeightDp)
+                .pointerInput(carLayoutMode, rect) {
+                    detectTapGestures(
+                        onTap = { popoverOpen = !popoverOpen },
+                    )
+                }
+                .pointerInput(carLayoutMode, rect) {
+                    detectDragGestures(
+                        onDragStart = {
+                            popoverOpen = false
+                            dragFraction = spec.dividerCenterFraction
+                            isDraggingDivider = true
+                        },
+                        onDrag = { change, dragAmount ->
+                            change.consume()
+                            val deltaFrac = if (spec.isVerticalSplit) {
+                                dragAmount.y / rect.height.coerceAtLeast(1f)
+                            } else {
+                                dragAmount.x / rect.width.coerceAtLeast(1f)
+                            }
+                            dragFraction = (dragFraction + deltaFrac).coerceIn(0.08f, 0.92f)
+                        },
+                        onDragEnd = {
+                            val finalFrac = dragFraction
+                            isDraggingDivider = false
+                            commitDividerDrag(
+                                fraction = finalFrac,
+                                currentMode = carLayoutMode,
+                                onSelectLayoutMode = onSelectLayoutMode,
+                                onExpandPaneFull = onExpandPaneFull,
+                            )
+                        },
+                        onDragCancel = {
+                            isDraggingDivider = false
+                        },
+                    )
+                },
+            contentAlignment = Alignment.Center,
         ) {
+            val active = isDraggingDivider || popoverOpen
+            // Single clean rounded capsule bar (native OnePlus / Android 16 split handle)
+            Box(
+                modifier = Modifier
+                    .size(
+                        width = if (spec.isVerticalSplit) 46.dp else 6.dp,
+                        height = if (spec.isVerticalSplit) 6.dp else 46.dp,
+                    )
+                    .clip(CircleShape)
+                    .background(
+                        if (active) GlassColors.Accent else Color.White.copy(alpha = 0.72f)
+                    )
+                    .border(
+                        width = 0.75.dp,
+                        color = if (active) Color.White.copy(alpha = 0.45f) else Color.Black.copy(alpha = 0.45f),
+                        shape = CircleShape,
+                    ),
+            )
+        }
+
+        // 3. Compact frosted popover anchored RIGHT AT the handle you tapped!
+        AnimatedVisibility(
+            visible = popoverOpen,
+            enter = fadeIn(tween(130)) + scaleIn(initialScale = 0.92f, animationSpec = tween(150)),
+            exit = fadeOut(tween(110)) + scaleOut(targetScale = 0.94f, animationSpec = tween(110)),
+        ) {
+            val menuWidthDp = 276.dp
+            val menuApproxHeightDp = 228.dp
+            val menuWidthPx = with(density) { menuWidthDp.toPx() }
+            val menuHeightPx = with(density) { menuApproxHeightDp.toPx() }
+            val edgeMarginPx = with(density) { 12.dp.toPx() }
+            val rightSafeMarginPx = with(density) { 40.dp.toPx() }
+            val gapFromHandlePx = with(density) { 18.dp.toPx() }
+
+            // Anchor snugly right at the tapped handle (centered over/beside handle, clamped safely on-screen)
+            val rawMenuX = handleCenterX - menuWidthPx / 2f
+            val clampedMenuX = rawMenuX.coerceIn(
+                edgeMarginPx,
+                (canvasWidthPx - menuWidthPx - rightSafeMarginPx).coerceAtLeast(edgeMarginPx),
+            )
+
+            val rawMenuY = if (spec.isVerticalSplit) {
+                // In stacked mode, open directly below (or above if lower half) the horizontal bar
+                val belowY = handleCenterY + gapFromHandlePx
+                if (belowY + menuHeightPx <= canvasHeightPx - edgeMarginPx) {
+                    belowY
+                } else {
+                    handleCenterY - menuHeightPx - gapFromHandlePx
+                }
+            } else {
+                // In side-by-side mode, center tightly right around the vertical handle you tapped
+                handleCenterY - menuHeightPx / 2f
+            }
+            val clampedMenuY = rawMenuY.coerceIn(
+                edgeMarginPx,
+                (canvasHeightPx - menuHeightPx - edgeMarginPx).coerceAtLeast(edgeMarginPx),
+            )
+
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.35f))
+                    .background(Color.Black.copy(alpha = 0.28f))
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
-                        onClick = { activePopover = ActivePanePopover.NONE },
+                        onClick = { popoverOpen = false },
                     ),
-                contentAlignment = Alignment.TopCenter,
             ) {
-                val menuTopPad = when {
-                    activePopover == ActivePanePopover.SECONDARY && spec.isVerticalSplit ->
-                        with(density) { ((rect.top + (secRect?.y ?: 0) * scaleY).toDp() + 26.dp) }
-                    activePopover == ActivePanePopover.DIVIDER -> 88.dp
-                    else -> 36.dp
-                }
-
                 Box(
-                    modifier = Modifier
-                        .padding(top = menuTopPad, start = 16.dp, end = 40.dp),
+                    modifier = Modifier.offset {
+                        IntOffset(clampedMenuX.roundToInt(), clampedMenuY.roundToInt())
+                    },
                 ) {
-                    when (activePopover) {
-                        ActivePanePopover.PRIMARY -> PaneActionPopoverCard(
-                            title = if (spec.isSplit) {
-                                if (spec.isVerticalSplit) "Top Window" else "Left Window"
-                            } else {
-                                "Window Options"
-                            },
-                            isSplit = spec.isSplit,
-                            isVerticalSplit = spec.isVerticalSplit,
-                            onSwap = {
-                                activePopover = ActivePanePopover.NONE
-                                onSwapPanes()
-                            },
-                            onSwitchApp = {
-                                activePopover = ActivePanePopover.NONE
-                                onLaunchHomeInPane(TargetPane.HOME_PRIMARY)
-                            },
-                            onFlipOrientation = {
-                                activePopover = ActivePanePopover.NONE
-                                onFlipOrientation()
-                            },
-                            onExpandFull = {
-                                activePopover = ActivePanePopover.NONE
-                                onExpandPaneFull(false)
-                            },
-                            onClosePane = {
-                                activePopover = ActivePanePopover.NONE
-                                onExpandPaneFull(true)
-                            },
-                            onSplitSide = {
-                                activePopover = ActivePanePopover.NONE
-                                onSelectLayoutMode(CarLayoutMode.SPLIT_60_40)
-                            },
-                            onSplitStacked = {
-                                activePopover = ActivePanePopover.NONE
-                                onSelectLayoutMode(CarLayoutMode.STACK_60_40)
-                            },
-                            onTriggerAssistant = {
-                                activePopover = ActivePanePopover.NONE
-                                onTriggerAssistant()
-                            },
-                            onOpenSettings = {
-                                activePopover = ActivePanePopover.NONE
-                                onOpenSettings()
-                            },
-                        )
-
-                        ActivePanePopover.SECONDARY -> PaneActionPopoverCard(
-                            title = if (spec.isVerticalSplit) "Bottom Window" else "Right Window",
-                            isSplit = true,
-                            isVerticalSplit = spec.isVerticalSplit,
-                            onSwap = {
-                                activePopover = ActivePanePopover.NONE
-                                onSwapPanes()
-                            },
-                            onSwitchApp = {
-                                activePopover = ActivePanePopover.NONE
-                                onLaunchHomeInPane(TargetPane.HOME_SECONDARY)
-                            },
-                            onFlipOrientation = {
-                                activePopover = ActivePanePopover.NONE
-                                onFlipOrientation()
-                            },
-                            onExpandFull = {
-                                activePopover = ActivePanePopover.NONE
-                                onExpandPaneFull(true)
-                            },
-                            onClosePane = {
-                                activePopover = ActivePanePopover.NONE
-                                onExpandPaneFull(false)
-                            },
-                            onSplitSide = {},
-                            onSplitStacked = {},
-                            onTriggerAssistant = {},
-                            onOpenSettings = {},
-                        )
-
-                        ActivePanePopover.DIVIDER -> DividerQuickPopoverCard(
-                            currentMode = carLayoutMode,
-                            onSwap = {
-                                activePopover = ActivePanePopover.NONE
-                                onSwapPanes()
-                            },
-                            onFlipOrientation = {
-                                activePopover = ActivePanePopover.NONE
-                                onFlipOrientation()
-                            },
-                            onSelectRatio = { ratio ->
-                                activePopover = ActivePanePopover.NONE
-                                onSelectLayoutMode(carLayoutMode.withPrimaryRatio(ratio))
-                            },
-                            onFull = {
-                                activePopover = ActivePanePopover.NONE
-                                onExpandPaneFull(false)
-                            },
-                        )
-
-                        ActivePanePopover.NONE -> Unit
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun TopPanePillHandle(
-    centerX: Float,
-    topY: Float,
-    active: Boolean,
-    onClick: () -> Unit,
-) {
-    val density = LocalDensity.current
-    val hitW = with(density) { 74.dp.toPx() }
-    val offsetX = (centerX - hitW / 2f).roundToInt()
-    val offsetY = topY.roundToInt()
-
-    Box(
-        modifier = Modifier
-            .offset { IntOffset(offsetX, offsetY) }
-            .size(width = 74.dp, height = 28.dp)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onClick,
-            ),
-        contentAlignment = Alignment.TopCenter,
-    ) {
-        Box(
-            modifier = Modifier
-                .padding(top = 4.dp)
-                .size(width = 46.dp, height = 14.dp)
-                .clip(CircleShape)
-                .background(
-                    if (active) Color(0xEA162840) else Color(0xB80A101A)
-                )
-                .border(
-                    width = 1.dp,
-                    color = if (active) GlassColors.Accent else Color.White.copy(alpha = 0.22f),
-                    shape = CircleShape,
-                ),
-            contentAlignment = Alignment.Center,
-        ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                HandleDot(highlighted = active)
-                HandleDot(highlighted = active)
-                HandleDot(highlighted = active)
-            }
-        }
-    }
-}
-
-@Composable
-private fun HandleDot(highlighted: Boolean) {
-    Box(
-        modifier = Modifier
-            .size(3.5.dp)
-            .clip(CircleShape)
-            .background(if (highlighted) GlassColors.Accent else Color.White.copy(alpha = 0.78f)),
-    )
-}
-
-@Composable
-private fun PaneActionPopoverCard(
-    title: String,
-    isSplit: Boolean,
-    isVerticalSplit: Boolean,
-    onSwap: () -> Unit,
-    onSwitchApp: () -> Unit,
-    onFlipOrientation: () -> Unit,
-    onExpandFull: () -> Unit,
-    onClosePane: () -> Unit,
-    onSplitSide: () -> Unit,
-    onSplitStacked: () -> Unit,
-    onTriggerAssistant: () -> Unit,
-    onOpenSettings: () -> Unit,
-) {
-    Surface(
-        shape = RoundedCornerShape(22.dp),
-        color = Color(0xF5101824),
-        border = BorderStroke(1.dp, GlassColors.Accent.copy(alpha = 0.35f)),
-        shadowElevation = 18.dp,
-    ) {
-        Column(
-            modifier = Modifier
-                .width(340.dp)
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Text(
-                text = title.uppercase(),
-                style = MaterialTheme.typography.labelMedium,
-                color = GlassColors.TextTertiary,
-                modifier = Modifier.padding(start = 4.dp),
-            )
-
-            if (isSplit) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    PopoverActionChip(
-                        icon = GlassIcons.SwapHoriz,
-                        label = "Swap",
-                        accent = true,
-                        onClick = onSwap,
-                        modifier = Modifier.weight(1f),
-                    )
-                    PopoverActionChip(
-                        icon = GlassIcons.AppsGrid,
-                        label = "Switch App",
-                        accent = false,
-                        onClick = onSwitchApp,
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    PopoverActionChip(
-                        icon = if (isVerticalSplit) GlassIcons.SplitScreen else GlassIcons.SplitStacked,
-                        label = if (isVerticalSplit) "Side-by-Side" else "Top / Bottom",
-                        accent = false,
-                        onClick = onFlipOrientation,
-                        modifier = Modifier.weight(1f),
-                    )
-                    PopoverActionChip(
-                        icon = GlassIcons.ExpandFull,
-                        label = "Expand Full",
-                        accent = false,
-                        onClick = onExpandFull,
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-
-                PopoverActionChip(
-                    icon = GlassIcons.Close,
-                    label = "Close This Window",
-                    accent = false,
-                    danger = true,
-                    onClick = onClosePane,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            } else {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    PopoverActionChip(
-                        icon = GlassIcons.SplitScreen,
-                        label = "Side-by-Side",
-                        accent = true,
-                        onClick = onSplitSide,
-                        modifier = Modifier.weight(1f),
-                    )
-                    PopoverActionChip(
-                        icon = GlassIcons.SplitStacked,
-                        label = "Top / Bottom",
-                        accent = true,
-                        onClick = onSplitStacked,
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    PopoverActionChip(
-                        icon = GlassIcons.AppsGrid,
-                        label = "Apps",
-                        accent = false,
-                        onClick = onSwitchApp,
-                        modifier = Modifier.weight(1f),
-                    )
-                    PopoverActionChip(
-                        icon = GlassIcons.Mic,
-                        label = "Assistant",
-                        accent = false,
-                        onClick = onTriggerAssistant,
-                        modifier = Modifier.weight(1f),
-                    )
-                    PopoverActionChip(
-                        icon = GlassIcons.Settings,
-                        label = "Settings",
-                        accent = false,
-                        onClick = onOpenSettings,
-                        modifier = Modifier.weight(1f),
+                    AnchoredSplitMenuCard(
+                        currentMode = carLayoutMode,
+                        widthDp = menuWidthDp,
+                        onSwap = {
+                            popoverOpen = false
+                            onSwapPanes()
+                        },
+                        onFlipOrientation = {
+                            popoverOpen = false
+                            onFlipOrientation()
+                        },
+                        onSelectRatio = { ratio ->
+                            popoverOpen = false
+                            onSelectLayoutMode(carLayoutMode.withPrimaryRatio(ratio))
+                        },
+                        onSwitchPrimary = {
+                            popoverOpen = false
+                            onLaunchHomeInPane(TargetPane.HOME_PRIMARY)
+                        },
+                        onSwitchSecondary = {
+                            popoverOpen = false
+                            onLaunchHomeInPane(TargetPane.HOME_SECONDARY)
+                        },
+                        onExpandPrimary = {
+                            popoverOpen = false
+                            onExpandPaneFull(false)
+                        },
+                        onExpandSecondary = {
+                            popoverOpen = false
+                            onExpandPaneFull(true)
+                        },
                     )
                 }
             }
@@ -628,44 +321,44 @@ private fun PaneActionPopoverCard(
 }
 
 @Composable
-private fun DividerQuickPopoverCard(
+private fun AnchoredSplitMenuCard(
     currentMode: CarLayoutMode,
+    widthDp: androidx.compose.ui.unit.Dp,
     onSwap: () -> Unit,
     onFlipOrientation: () -> Unit,
     onSelectRatio: (Int) -> Unit,
-    onFull: () -> Unit,
+    onSwitchPrimary: () -> Unit,
+    onSwitchSecondary: () -> Unit,
+    onExpandPrimary: () -> Unit,
+    onExpandSecondary: () -> Unit,
 ) {
+    val firstLabel = if (currentMode.isVerticalSplit) "Top" else "Left"
+    val secondLabel = if (currentMode.isVerticalSplit) "Bottom" else "Right"
+
     Surface(
-        shape = RoundedCornerShape(22.dp),
-        color = Color(0xF5101824),
-        border = BorderStroke(1.dp, GlassColors.Accent.copy(alpha = 0.35f)),
+        modifier = Modifier.width(widthDp),
+        shape = RoundedCornerShape(20.dp),
+        color = Color(0xF6101824),
+        border = BorderStroke(1.dp, GlassColors.Accent.copy(alpha = 0.40f)),
         shadowElevation = 18.dp,
     ) {
         Column(
-            modifier = Modifier
-                .width(340.dp)
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text(
-                text = "SPLIT LAYOUT",
-                style = MaterialTheme.typography.labelMedium,
-                color = GlassColors.TextTertiary,
-                modifier = Modifier.padding(start = 4.dp),
-            )
-
+            // Row 1: Swap + Orientation flip
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                PopoverActionChip(
+                CompactPopoverChip(
                     icon = GlassIcons.SwapHoriz,
                     label = "Swap",
                     accent = true,
                     onClick = onSwap,
                     modifier = Modifier.weight(1f),
                 )
-                PopoverActionChip(
+                CompactPopoverChip(
                     icon = if (currentMode.isVerticalSplit) GlassIcons.SplitScreen else GlassIcons.SplitStacked,
                     label = if (currentMode.isVerticalSplit) "Side-by-Side" else "Top / Bottom",
                     accent = false,
@@ -674,17 +367,18 @@ private fun DividerQuickPopoverCard(
                 )
             }
 
+            // Row 2: Quick Ratios (60/40 · 50/50 · 40/60)
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 listOf(60 to "60 / 40", 50 to "50 / 50", 40 to "40 / 60").forEach { (pct, label) ->
                     val selected = (currentMode.primaryFraction * 100f).roundToInt() == pct
                     Surface(
                         modifier = Modifier
                             .weight(1f)
-                            .height(46.dp),
-                        shape = RoundedCornerShape(14.dp),
+                            .height(40.dp),
+                        shape = RoundedCornerShape(12.dp),
                         color = if (selected) GlassColors.AccentSoft else Color.White.copy(alpha = 0.06f),
                         border = BorderStroke(
                             1.dp,
@@ -695,7 +389,10 @@ private fun DividerQuickPopoverCard(
                         Box(contentAlignment = Alignment.Center) {
                             Text(
                                 text = label,
-                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                ),
                                 color = if (selected) GlassColors.TextPrimary else GlassColors.TextSecondary,
                             )
                         }
@@ -703,64 +400,87 @@ private fun DividerQuickPopoverCard(
                 }
             }
 
-            PopoverActionChip(
-                icon = GlassIcons.ExpandFull,
-                label = "Exit Split (Full Screen)",
-                accent = false,
-                onClick = onFull,
+            // Row 3: Switch App in Primary / Secondary pane
+            Row(
                 modifier = Modifier.fillMaxWidth(),
-            )
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                CompactPopoverChip(
+                    icon = GlassIcons.AppsGrid,
+                    label = "$firstLabel App",
+                    accent = false,
+                    onClick = onSwitchPrimary,
+                    modifier = Modifier.weight(1f),
+                )
+                CompactPopoverChip(
+                    icon = GlassIcons.AppsGrid,
+                    label = "$secondLabel App",
+                    accent = false,
+                    onClick = onSwitchSecondary,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+
+            // Row 4: Expand Left/Top or Right/Bottom to Full Screen
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                CompactPopoverChip(
+                    icon = GlassIcons.ExpandFull,
+                    label = "Full $firstLabel",
+                    accent = false,
+                    onClick = onExpandPrimary,
+                    modifier = Modifier.weight(1f),
+                )
+                CompactPopoverChip(
+                    icon = GlassIcons.ExpandFull,
+                    label = "Full $secondLabel",
+                    accent = false,
+                    onClick = onExpandSecondary,
+                    modifier = Modifier.weight(1f),
+                )
+            }
         }
     }
 }
 
 @Composable
-private fun PopoverActionChip(
+private fun CompactPopoverChip(
     icon: ImageVector,
     label: String,
     accent: Boolean,
-    danger: Boolean = false,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val bg = when {
-        danger -> GlassColors.Danger.copy(alpha = 0.14f)
-        accent -> GlassColors.AccentSoft
-        else -> Color.White.copy(alpha = 0.06f)
-    }
-    val borderColor = when {
-        danger -> GlassColors.Danger.copy(alpha = 0.45f)
-        accent -> GlassColors.Accent.copy(alpha = 0.65f)
-        else -> GlassColors.Hairline
-    }
-    val iconTint = when {
-        danger -> GlassColors.Danger
-        accent -> GlassColors.Accent
-        else -> GlassColors.TextPrimary
-    }
-
     Surface(
-        modifier = modifier.defaultMinSize(minHeight = 48.dp),
-        shape = RoundedCornerShape(15.dp),
-        color = bg,
-        border = BorderStroke(1.dp, borderColor),
+        modifier = modifier.defaultMinSize(minHeight = 42.dp),
+        shape = RoundedCornerShape(13.dp),
+        color = if (accent) GlassColors.AccentSoft else Color.White.copy(alpha = 0.06f),
+        border = BorderStroke(
+            1.dp,
+            if (accent) GlassColors.Accent.copy(alpha = 0.65f) else GlassColors.Hairline,
+        ),
         onClick = onClick,
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Center,
         ) {
             Icon(
                 imageVector = icon,
                 contentDescription = null,
-                tint = iconTint,
-                modifier = Modifier.size(18.dp),
+                tint = if (accent) GlassColors.Accent else GlassColors.TextPrimary,
+                modifier = Modifier.size(16.dp),
             )
-            Spacer(Modifier.width(7.dp))
+            Spacer(Modifier.width(6.dp))
             Text(
                 text = label,
-                style = MaterialTheme.typography.labelLarge.copy(fontSize = 13.sp),
+                style = MaterialTheme.typography.labelMedium.copy(
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                ),
                 color = GlassColors.TextPrimary,
                 maxLines = 1,
             )
