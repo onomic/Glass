@@ -74,25 +74,29 @@ class GlassShellDisplayService : IGlassShellService.Stub {
             }
 
             val flagTiers = listOf(
-                // Tier 1: Full independent always-unlocked trusted automotive display
+                // IMPORTANT: NEVER set VIRTUAL_DISPLAY_FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS (1 << 9)!
+                // On OnePlus OxygenOS / ColorOS foldables, system decorations cause Android to spawn
+                // the phone's stock System Launcher onto our low-DPI VirtualDisplay, which corrupts
+                // launcher DPI scaling (tiny 2-col Discover) and can wipe home screen widgets/pages!
+                // Glass uses its own GlassCarHomeActivity + Receiver Taskbar, plus local IME policy.
+
+                // Tier 1: Full independent always-unlocked trusted automotive display (no system launcher!)
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
                     DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
                     FLAG_SUPPORTS_TOUCH or
                     FLAG_ROTATES_WITH_CONTENT or
                     FLAG_DESTROY_CONTENT_ON_REMOVAL or
-                    FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS or
                     FLAG_TRUSTED or
                     FLAG_OWN_DISPLAY_GROUP or
                     FLAG_ALWAYS_UNLOCKED or
                     FLAG_TOUCH_FEEDBACK_DISABLED,
 
-                // Tier 2: Without ALWAYS_UNLOCKED
+                // Tier 2: Without ALWAYS_UNLOCKED (no system launcher!)
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
                     DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
                     FLAG_SUPPORTS_TOUCH or
                     FLAG_ROTATES_WITH_CONTENT or
                     FLAG_DESTROY_CONTENT_ON_REMOVAL or
-                    FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS or
                     FLAG_TRUSTED or
                     FLAG_OWN_DISPLAY_GROUP,
 
@@ -110,9 +114,10 @@ class GlassShellDisplayService : IGlassShellService.Stub {
                     if (vd != null) {
                         slotDisplays.put(slot, vd)
                         val displayId = vd.display.displayId
+                        applyLocalImePolicy(displayId)
                         Log.i(
                             TAG,
-                            "Created slot=$slot VirtualDisplay id=$displayId (${width}x$height @ ${dpi}dpi, tier=${index + 1})",
+                            "Created slot=$slot VirtualDisplay id=$displayId (${width}x$height @ ${dpi}dpi, tier=${index + 1}, noSysDecor)",
                         )
                         return displayId
                     }
@@ -375,6 +380,24 @@ class GlassShellDisplayService : IGlassShellService.Stub {
         }.getOrDefault(false)
     }
 
+    @SuppressLint("PrivateApi")
+    private fun applyLocalImePolicy(displayId: Int) {
+        // Keeps the on-screen keyboard opening locally on the Car Display even without
+        // SHOULD_SHOW_SYSTEM_DECORATIONS (same mechanism as `scrcpy --display-ime-policy=local`).
+        runCatching {
+            val wmg = Class.forName("android.view.WindowManagerGlobal")
+            val wmService = wmg.getMethod("getWindowManagerService").invoke(null) ?: return
+            val setIme = wmService.javaClass.getMethod(
+                "setDisplayImePolicy",
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+            )
+            setIme.invoke(wmService, displayId, DISPLAY_IME_POLICY_LOCAL)
+        }.onFailure {
+            Log.d(TAG, "setDisplayImePolicy($displayId) skipped: ${it.message}")
+        }
+    }
+
     private fun resolveShellContext(base: Context): Context {
         if (base.packageName == SHELL_PACKAGE) return base
         return runCatching {
@@ -400,10 +423,10 @@ class GlassShellDisplayService : IGlassShellService.Stub {
         private const val FLAG_SUPPORTS_TOUCH = 1 shl 6
         private const val FLAG_ROTATES_WITH_CONTENT = 1 shl 7
         private const val FLAG_DESTROY_CONTENT_ON_REMOVAL = 1 shl 8
-        private const val FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS = 1 shl 9
         private const val FLAG_TRUSTED = 1 shl 10
         private const val FLAG_OWN_DISPLAY_GROUP = 1 shl 11
         private const val FLAG_ALWAYS_UNLOCKED = 1 shl 12
         private const val FLAG_TOUCH_FEEDBACK_DISABLED = 1 shl 13
+        private const val DISPLAY_IME_POLICY_LOCAL = 0
     }
 }
