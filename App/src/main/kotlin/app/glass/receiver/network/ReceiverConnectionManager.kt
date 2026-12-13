@@ -11,6 +11,7 @@ import app.glass.protocol.DockAppEntry
 import app.glass.protocol.GlassConstants
 import app.glass.protocol.MediaAction
 import app.glass.protocol.NavAction
+import app.glass.protocol.NotificationActionType
 import app.glass.protocol.QualityPreset
 import app.glass.protocol.StreamState
 import app.glass.protocol.TargetPane
@@ -53,6 +54,7 @@ data class ReceiverUiState(
     val videoTelemetry: VideoTelemetry = VideoTelemetry(),
     val mediaState: ControlPacket.MediaState = ControlPacket.MediaState(),
     val dockApps: List<DockAppEntry> = emptyList(),
+    val activeNotification: ControlPacket.CarNotification? = null,
     val lastFeedbackMessage: String? = null,
 ) {
     val isVideoStreaming: Boolean
@@ -82,6 +84,7 @@ class ReceiverConnectionManager(context: Context) {
     private val _linkState = MutableStateFlow<ReceiverLinkState>(ReceiverLinkState.Idle)
     private val _mediaState = MutableStateFlow(ControlPacket.MediaState())
     private val _dockApps = MutableStateFlow<List<DockAppEntry>>(emptyList())
+    private val _activeNotification = MutableStateFlow<ControlPacket.CarNotification?>(null)
     private val _feedbackMessage = MutableStateFlow<String?>(null)
     private val _uiVisible = MutableStateFlow(true)
 
@@ -150,6 +153,7 @@ class ReceiverConnectionManager(context: Context) {
                 videoDecoder.telemetry,
                 _mediaState,
                 _dockApps,
+                _activeNotification,
                 _feedbackMessage,
             ) { values ->
                 @Suppress("UNCHECKED_CAST")
@@ -161,7 +165,8 @@ class ReceiverConnectionManager(context: Context) {
                     videoTelemetry = values[4] as VideoTelemetry,
                     mediaState = values[5] as ControlPacket.MediaState,
                     dockApps = values[6] as List<DockAppEntry>,
-                    lastFeedbackMessage = values[7] as String?,
+                    activeNotification = values[7] as ControlPacket.CarNotification?,
+                    lastFeedbackMessage = values[8] as String?,
                 )
             }.collect { combined ->
                 _uiState.value = combined
@@ -299,6 +304,7 @@ class ReceiverConnectionManager(context: Context) {
         controlClient.closeCurrent()
         _linkState.value = ReceiverLinkState.Idle
         _mediaState.value = ControlPacket.MediaState()
+        _activeNotification.value = null
         _feedbackMessage.value = null
     }
 
@@ -334,6 +340,75 @@ class ReceiverConnectionManager(context: Context) {
 
     fun setSwcForwardSkipKeys(enabled: Boolean) {
         preferences.setSwcForwardSkipKeys(enabled)
+    }
+
+    fun setShowNotifications(enabled: Boolean) {
+        preferences.setShowNotifications(enabled)
+        if (!enabled) {
+            _activeNotification.value = null
+        }
+    }
+
+    fun setNotificationPrivacyMode(enabled: Boolean) {
+        preferences.setNotificationPrivacyMode(enabled)
+    }
+
+    fun dismissNotification(cancelOnPhone: Boolean) {
+        val current = _activeNotification.value
+        _activeNotification.value = null
+        if (cancelOnPhone && current != null) {
+            scope.launch {
+                controlClient.send(
+                    ControlPacket.NotificationAction(
+                        notificationKey = current.key,
+                        action = NotificationActionType.DISMISS,
+                    )
+                )
+            }
+        }
+    }
+
+    fun replyToNotification(notificationKey: String, replyText: String) {
+        val trimmed = replyText.trim()
+        if (trimmed.isEmpty()) return
+        if (_activeNotification.value?.key == notificationKey) {
+            _activeNotification.value = null
+        }
+        scope.launch {
+            controlClient.send(
+                ControlPacket.NotificationAction(
+                    notificationKey = notificationKey,
+                    action = NotificationActionType.REPLY,
+                    replyText = trimmed,
+                )
+            )
+        }
+    }
+
+    fun openNotificationInSplit(notification: ControlPacket.CarNotification) {
+        if (_activeNotification.value?.key == notification.key) {
+            _activeNotification.value = null
+        }
+        scope.launch {
+            val currentMode = preferences.settings.value.carLayoutMode
+            if (!currentMode.isSplit) {
+                val autoMode = CarLayoutMode.SPLIT_60_40
+                preferences.setCarLayoutMode(autoMode)
+                controlClient.send(
+                    ControlPacket.LayoutConfig(
+                        layoutMode = autoMode,
+                        viewportWidth = reportedViewportWidth,
+                        viewportHeight = reportedViewportHeight,
+                    )
+                )
+            }
+            controlClient.send(
+                ControlPacket.NotificationAction(
+                    notificationKey = notification.key,
+                    action = NotificationActionType.OPEN_IN_SPLIT,
+                )
+            )
+        }
     }
 
     fun setCarLayoutMode(mode: CarLayoutMode) {
@@ -539,6 +614,16 @@ class ReceiverConnectionManager(context: Context) {
                             onDockApps = { dock ->
                                 _dockApps.value = dock.apps
                             },
+                            onCarNotification = { notif ->
+                                if (preferences.settings.value.showNotifications) {
+                                    _activeNotification.value = notif
+                                }
+                            },
+                            onCarNotificationDismiss = { dismiss ->
+                                if (_activeNotification.value?.key == dismiss.key) {
+                                    _activeNotification.value = null
+                                }
+                            },
                         )
                     } catch (e: CancellationException) {
                         throw e
@@ -548,6 +633,7 @@ class ReceiverConnectionManager(context: Context) {
 
                     if (connectedAny) {
                         pinnedTarget = null
+                        _activeNotification.value = null
                         break
                     }
                 }

@@ -521,6 +521,48 @@ object GlassIcons {
         }
     }
 
+    val Notifications: ImageVector by lazy {
+        strokeIcon("Notifications") {
+            moveTo(6.5f, 10.5f)
+            arcTo(5.5f, 5.5f, 0f, false, true, 17.5f, 10.5f)
+            lineTo(17.5f, 15.2f)
+            lineTo(19.5f, 17.5f)
+            lineTo(4.5f, 17.5f)
+            lineTo(6.5f, 15.2f)
+            close()
+            moveTo(10f, 17.8f)
+            arcTo(2.1f, 2.1f, 0f, false, false, 14f, 17.8f)
+        }
+    }
+
+    val VolumeUp: ImageVector by lazy {
+        strokeIcon("VolumeUp") {
+            moveTo(4.5f, 9.5f)
+            lineTo(8.5f, 9.5f)
+            lineTo(13f, 5.5f)
+            lineTo(13f, 18.5f)
+            lineTo(8.5f, 14.5f)
+            lineTo(4.5f, 14.5f)
+            close()
+            moveTo(16.2f, 9.2f)
+            arcTo(4f, 4f, 0f, false, true, 16.2f, 14.8f)
+            moveTo(18.6f, 6.8f)
+            arcTo(7.4f, 7.4f, 0f, false, true, 18.6f, 17.2f)
+        }
+    }
+
+    val Send: ImageVector by lazy {
+        strokeIcon("Send") {
+            moveTo(3.5f, 11.8f)
+            lineTo(20.5f, 4.5f)
+            lineTo(15.2f, 20.5f)
+            lineTo(11.4f, 13.8f)
+            close()
+            moveTo(11.4f, 13.8f)
+            lineTo(20.5f, 4.5f)
+        }
+    }
+
     private fun strokeIcon(
         name: String,
         block: PathBuilder.() -> Unit,

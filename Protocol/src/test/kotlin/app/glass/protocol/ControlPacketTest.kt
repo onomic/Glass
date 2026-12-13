@@ -38,7 +38,11 @@ class ControlPacketTest {
             ControlPacket.HeartbeatPing(timestampMs = 1_796_969_215_772L),
             ControlPacket.HeartbeatPong(echoedTimestampMs = 1_796_969_215_772L),
             ControlPacket.SenderStatus(streamState = StreamState.STREAMING, accessibilityEnabled = true),
-            ControlPacket.SenderStatus(streamState = StreamState.IDLE, accessibilityEnabled = false),
+            ControlPacket.SenderStatus(
+                streamState = StreamState.IDLE,
+                accessibilityEnabled = false,
+                lastTouchInjectOk = false,
+            ),
             ControlPacket.MediaState(
                 isPlaying = true,
                 title = "Midnight City",
@@ -52,6 +56,34 @@ class ControlPacketTest {
                     DockAppEntry("com.google.android.apps.maps", "Maps", byteArrayOf(9, 8, 7)),
                     DockAppEntry("com.spotify.music", "Spotify", byteArrayOf(4, 5)),
                 ),
+            ),
+            ControlPacket.CarNotification(
+                key = "0|com.google.android.apps.messaging|42|null|10234",
+                packageName = "com.google.android.apps.messaging",
+                appLabel = "Messages",
+                title = "Sarah",
+                text = "Are you picking up groceries on the way home?",
+                timestampMs = 1_797_150_000_000L,
+                canReply = true,
+                isMessaging = true,
+                smartReplies = listOf("On my way", "Driving — text soon", "Yes"),
+                iconBytes = byteArrayOf(10, 20, 30, 40),
+            ),
+            ControlPacket.CarNotificationDismiss(
+                key = "0|com.google.android.apps.messaging|42|null|10234",
+            ),
+            ControlPacket.NotificationAction(
+                notificationKey = "0|com.google.android.apps.messaging|42|null|10234",
+                action = NotificationActionType.REPLY,
+                replyText = "On my way",
+            ),
+            ControlPacket.NotificationAction(
+                notificationKey = "0|com.google.android.apps.messaging|42|null|10234",
+                action = NotificationActionType.OPEN_IN_SPLIT,
+            ),
+            ControlPacket.NotificationAction(
+                notificationKey = "0|com.google.android.apps.messaging|42|null|10234",
+                action = NotificationActionType.DISMISS,
             ),
         )
 

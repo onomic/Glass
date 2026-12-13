@@ -60,6 +60,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import android.view.KeyEvent
 import app.glass.protocol.CarLayoutMode
+import app.glass.protocol.ControlPacket
 import app.glass.protocol.NavAction
 import app.glass.protocol.QualityPreset
 import app.glass.protocol.StreamState
@@ -86,6 +87,12 @@ fun ReceiverDashboardScreen(
     onSelectDiscovered: (DiscoveredSender) -> Unit,
     onToggleAutoConnect: (Boolean) -> Unit,
     onToggleStatsHud: (Boolean) -> Unit,
+    onToggleShowNotifications: (Boolean) -> Unit,
+    onToggleNotificationPrivacyMode: (Boolean) -> Unit,
+    onDismissNotificationLocal: () -> Unit,
+    onDismissNotificationOnPhone: () -> Unit,
+    onReplyToNotification: (String, String) -> Unit,
+    onOpenNotificationInSplit: (ControlPacket.CarNotification) -> Unit,
     onSelectPreset: (QualityPreset) -> Unit,
     onSelectTaskbarPosition: (TaskbarPosition) -> Unit,
     onSelectCarLayoutMode: (CarLayoutMode) -> Unit,
@@ -264,6 +271,17 @@ fun ReceiverDashboardScreen(
                 }
             }
         }
+
+        // Smart Incoming Notification Glass Pill (visible even before stream starts)
+        CarNotificationBanner(
+            notification = uiState.activeNotification,
+            privacyMode = uiState.settings.notificationPrivacyMode,
+            onDismissLocal = onDismissNotificationLocal,
+            onDismissOnPhone = onDismissNotificationOnPhone,
+            onReply = onReplyToNotification,
+            onOpenInSplit = onOpenNotificationInSplit,
+            modifier = Modifier.align(Alignment.TopCenter),
+        )
     }
 
     if (showSettingsSheet) {
@@ -284,6 +302,10 @@ fun ReceiverDashboardScreen(
             onToggleSwcForwardSkipKeys = onToggleSwcForwardSkipKeys,
             onStartSwcLearning = onStartSwcLearning,
             onCancelSwcLearning = onCancelSwcLearning,
+            showNotifications = uiState.settings.showNotifications,
+            onToggleShowNotifications = onToggleShowNotifications,
+            notificationPrivacyMode = uiState.settings.notificationPrivacyMode,
+            onToggleNotificationPrivacyMode = onToggleNotificationPrivacyMode,
             autoConnect = uiState.settings.autoConnect,
             onToggleAutoConnect = onToggleAutoConnect,
             showStatsHud = uiState.settings.showStatsHud,
@@ -759,6 +781,10 @@ internal fun ReceiverSettingsSheet(
     onToggleSwcForwardSkipKeys: (Boolean) -> Unit,
     onStartSwcLearning: (SwcLearnTarget) -> Unit,
     onCancelSwcLearning: () -> Unit,
+    showNotifications: Boolean,
+    onToggleShowNotifications: (Boolean) -> Unit,
+    notificationPrivacyMode: Boolean,
+    onToggleNotificationPrivacyMode: (Boolean) -> Unit,
     autoConnect: Boolean,
     onToggleAutoConnect: (Boolean) -> Unit,
     showStatsHud: Boolean,
@@ -959,6 +985,44 @@ internal fun ReceiverSettingsSheet(
                             subtitle = "Keep OFF if car Bluetooth already skips tracks to avoid double-skips",
                             checked = swcForwardSkipKeys,
                             onCheckedChange = onToggleSwcForwardSkipKeys,
+                        )
+                    }
+                }
+            }
+
+            // Smart Automotive Notifications
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = GlassIcons.Notifications,
+                        contentDescription = null,
+                        tint = GlassColors.Accent,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                        text = "CAR NOTIFICATIONS",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = GlassColors.TextTertiary,
+                    )
+                }
+
+                GlassPanel(shape = RoundedCornerShape(20.dp)) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        SettingsToggleRow(
+                            title = "Incoming Notifications",
+                            subtitle = "Show floating Glass Pill banners for messages with quick replies & read-aloud",
+                            checked = showNotifications,
+                            onCheckedChange = onToggleShowNotifications,
+                        )
+                        HorizontalDivider(color = GlassColors.Hairline)
+                        SettingsToggleRow(
+                            title = "Passenger Privacy Mode",
+                            subtitle = "Hide message body until you tap the notification pill",
+                            checked = notificationPrivacyMode,
+                            onCheckedChange = onToggleNotificationPrivacyMode,
                         )
                     }
                 }

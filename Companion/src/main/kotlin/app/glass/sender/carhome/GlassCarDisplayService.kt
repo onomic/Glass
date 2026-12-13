@@ -99,6 +99,7 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
     private var swapped: Boolean = false
 
     private var wakeLock: PowerManager.WakeLock? = null
+    private var screenDimWakeLock: PowerManager.WakeLock? = null
     private var reconfigureJob: Job? = null
 
     private val inputInjector by lazy {
@@ -108,6 +109,7 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
             layoutSpecProvider = { currentSpec },
             displayIdForPaneProvider = { pane -> resolveDisplayIdForVisualPane(pane) },
             onActivePaneChanged = { pane -> compositor?.setActiveVisualPane(pane) },
+            onTouchInjectionResult = { ok -> hostManager.reportTouchInjectionHealth(ok) },
         )
     }
 
@@ -590,12 +592,28 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
         hostManager.detachMirrorSession(this)
     }
 
+    @Suppress("DEPRECATION")
     private fun acquireWakeLock() {
-        if (wakeLock?.isHeld == true) return
         val pm = getSystemService(PowerManager::class.java) ?: return
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Glass:CarDisplay").apply {
-            setReferenceCounted(false)
-            acquire(MAX_WAKELOCK_MS)
+        if (wakeLock?.isHeld != true) {
+            runCatching {
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Glass:CarDisplay").apply {
+                    setReferenceCounted(false)
+                    acquire(MAX_WAKELOCK_MS)
+                }
+            }
+        }
+        // Keep Display 0 awake (dimmed) even when Glass Companion is backgrounded so OxygenOS 16
+        // does not power off / lock the phone and suspend secondary VirtualDisplay touch injection.
+        if (screenDimWakeLock?.isHeld != true) {
+            runCatching {
+                screenDimWakeLock = pm.newWakeLock(PowerManager.SCREEN_DIM_WAKE_LOCK, "Glass:CarDisplayScreenDim").apply {
+                    setReferenceCounted(false)
+                    acquire(MAX_WAKELOCK_MS)
+                }
+            }.onFailure {
+                Log.w(TAG, "SCREEN_DIM_WAKE_LOCK unavailable: ${it.message}")
+            }
         }
     }
 
@@ -606,6 +624,12 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
             }
         }
         wakeLock = null
+        runCatching {
+            if (screenDimWakeLock?.isHeld == true) {
+                screenDimWakeLock?.release()
+            }
+        }
+        screenDimWakeLock = null
     }
 
     private fun ensureNotificationChannel() {

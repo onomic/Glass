@@ -38,6 +38,9 @@ data class ReceiverSettings(
     val swcVoiceKeyCode: Int = KeyEvent.KEYCODE_MEDIA_FAST_FORWARD,
     val swcPlayPauseKeyCode: Int = KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
     val swcForwardSkipKeys: Boolean = false,
+    // Smart Automotive Notifications
+    val showNotifications: Boolean = true,
+    val notificationPrivacyMode: Boolean = false,
 )
 
 fun swcKeyDisplayName(keyCode: Int): String = when (keyCode) {
@@ -124,6 +127,16 @@ class ReceiverPreferences(context: Context) {
         _settings.value = _settings.value.copy(swcForwardSkipKeys = enabled)
     }
 
+    fun setShowNotifications(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_SHOW_NOTIFICATIONS, enabled).apply()
+        _settings.value = _settings.value.copy(showNotifications = enabled)
+    }
+
+    fun setNotificationPrivacyMode(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_NOTIFICATION_PRIVACY, enabled).apply()
+        _settings.value = _settings.value.copy(notificationPrivacyMode = enabled)
+    }
+
     private fun load(): ReceiverSettings {
         val presetName = prefs.getString(KEY_QUALITY_PRESET, QualityPreset.BALANCED.name)
         val preset = QualityPreset.entries.firstOrNull { it.name == presetName }
@@ -148,6 +161,8 @@ class ReceiverPreferences(context: Context) {
             swcVoiceKeyCode = prefs.getInt(KEY_SWC_VOICE_KEY, KeyEvent.KEYCODE_MEDIA_FAST_FORWARD),
             swcPlayPauseKeyCode = prefs.getInt(KEY_SWC_PLAY_PAUSE_KEY, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE),
             swcForwardSkipKeys = prefs.getBoolean(KEY_SWC_FORWARD_SKIPS, false),
+            showNotifications = prefs.getBoolean(KEY_SHOW_NOTIFICATIONS, true),
+            notificationPrivacyMode = prefs.getBoolean(KEY_NOTIFICATION_PRIVACY, false),
         )
     }
 
@@ -163,5 +178,7 @@ class ReceiverPreferences(context: Context) {
         private const val KEY_SWC_VOICE_KEY = "swc_voice_key_code"
         private const val KEY_SWC_PLAY_PAUSE_KEY = "swc_play_pause_key_code"
         private const val KEY_SWC_FORWARD_SKIPS = "swc_forward_skip_keys"
+        private const val KEY_SHOW_NOTIFICATIONS = "show_notifications"
+        private const val KEY_NOTIFICATION_PRIVACY = "notification_privacy_mode"
     }
 }

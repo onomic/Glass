@@ -64,6 +64,9 @@ import app.glass.receiver.touch.VideoTouchForwarder
 import app.glass.receiver.ui.components.GlassIcons
 import app.glass.receiver.ui.theme.GlassColors
 import app.glass.receiver.video.VideoTelemetry
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlin.math.roundToInt
 
 /**
@@ -82,6 +85,12 @@ fun ReceiverVideoScreen(
     carLayoutMode: CarLayoutMode,
     mediaState: ControlPacket.MediaState,
     dockApps: List<DockAppEntry>,
+    activeNotification: ControlPacket.CarNotification?,
+    notificationPrivacyMode: Boolean,
+    onDismissNotificationLocal: () -> Unit,
+    onDismissNotificationOnPhone: () -> Unit,
+    onReplyToNotification: (String, String) -> Unit,
+    onOpenNotificationInSplit: (ControlPacket.CarNotification) -> Unit,
     commandOverlayVisible: Boolean,
     onDismissCommandOverlay: () -> Unit,
     onSurfaceAvailable: (Surface) -> Unit,
@@ -108,6 +117,12 @@ fun ReceiverVideoScreen(
             telemetry = telemetry,
             showStatsHud = showStatsHud,
             carLayoutMode = carLayoutMode,
+            activeNotification = activeNotification,
+            notificationPrivacyMode = notificationPrivacyMode,
+            onDismissNotificationLocal = onDismissNotificationLocal,
+            onDismissNotificationOnPhone = onDismissNotificationOnPhone,
+            onReplyToNotification = onReplyToNotification,
+            onOpenNotificationInSplit = onOpenNotificationInSplit,
             commandOverlayVisible = commandOverlayVisible,
             onDismissCommandOverlay = onDismissCommandOverlay,
             onSurfaceAvailable = onSurfaceAvailable,
@@ -181,6 +196,12 @@ private fun VideoCanvasContainer(
     telemetry: VideoTelemetry,
     showStatsHud: Boolean,
     carLayoutMode: CarLayoutMode,
+    activeNotification: ControlPacket.CarNotification?,
+    notificationPrivacyMode: Boolean,
+    onDismissNotificationLocal: () -> Unit,
+    onDismissNotificationOnPhone: () -> Unit,
+    onReplyToNotification: (String, String) -> Unit,
+    onOpenNotificationInSplit: (ControlPacket.CarNotification) -> Unit,
     commandOverlayVisible: Boolean,
     onDismissCommandOverlay: () -> Unit,
     onSurfaceAvailable: (Surface) -> Unit,
@@ -264,10 +285,19 @@ private fun VideoCanvasContainer(
             modifier = Modifier
                 .fillMaxSize()
                 .pointerInput(Unit) {
-                    awaitPointerEventScope {
-                        while (true) {
-                            val pointerEvent = awaitPointerEvent(PointerEventPass.Main)
-                            touchForwarder.onPointerEvent(pointerEvent)
+                    while (currentCoroutineContext().isActive) {
+                        try {
+                            awaitPointerEventScope {
+                                while (true) {
+                                    val pointerEvent = awaitPointerEvent(PointerEventPass.Main)
+                                    touchForwarder.onPointerEvent(pointerEvent)
+                                }
+                            }
+                        } catch (c: CancellationException) {
+                            touchForwarder.reset()
+                            throw c
+                        } catch (_: Throwable) {
+                            touchForwarder.reset()
                         }
                     }
                 },
@@ -323,11 +353,23 @@ private fun VideoCanvasContainer(
                 telemetry = telemetry,
                 rttMs = session.rttMs,
                 carLayoutMode = carLayoutMode,
+                touchOk = session.senderLastTouchInjectOk,
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .padding(start = 14.dp, top = 26.dp),
             )
         }
+
+        // Smart Incoming Notification Glass Pill (top-center, clear of right-edge dead zone)
+        CarNotificationBanner(
+            notification = activeNotification,
+            privacyMode = notificationPrivacyMode,
+            onDismissLocal = onDismissNotificationLocal,
+            onDismissOnPhone = onDismissNotificationOnPhone,
+            onReply = onReplyToNotification,
+            onOpenInSplit = onOpenNotificationInSplit,
+            modifier = Modifier.align(Alignment.TopCenter),
+        )
 
         // Quick Command Overlay (opened via 3× native FYT Back)
         AnimatedVisibility(
@@ -597,18 +639,20 @@ private fun StreamStatsHud(
     telemetry: VideoTelemetry,
     rttMs: Long?,
     carLayoutMode: CarLayoutMode,
+    touchOk: Boolean,
     modifier: Modifier = Modifier,
 ) {
     val mbps = "%.1f".format(telemetry.bitrateKbps / 1000f)
     val pingText = rttMs?.let { "${it}ms" } ?: "…"
     val layoutPart = if (carLayoutMode.isSplit) " · ${carLayoutMode.shortLabel}" else ""
-    val hudText = "${telemetry.videoWidth}×${telemetry.videoHeight}$layoutPart · ${telemetry.decodedFps} fps · $mbps Mbps · $pingText"
+    val touchPart = if (touchOk) " · Touch:OK" else " · Touch:BLOCKED"
+    val hudText = "${telemetry.videoWidth}×${telemetry.videoHeight}$layoutPart · ${telemetry.decodedFps} fps · $mbps Mbps · $pingText$touchPart"
 
     Row(
         modifier = modifier
             .clip(CircleShape)
             .background(Color(0xB8080D14))
-            .border(1.dp, Color.White.copy(alpha = 0.14f), CircleShape)
+            .border(1.dp, if (touchOk) Color.White.copy(alpha = 0.14f) else GlassColors.Danger.copy(alpha = 0.55f), CircleShape)
             .padding(horizontal = 12.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -616,13 +660,13 @@ private fun StreamStatsHud(
             modifier = Modifier
                 .size(7.dp)
                 .clip(CircleShape)
-                .background(GlassColors.Ready),
+                .background(if (touchOk) GlassColors.Ready else GlassColors.Danger),
         )
         Spacer(Modifier.width(7.dp))
         Text(
             text = hudText,
             style = MaterialTheme.typography.labelMedium.copy(fontSize = 11.sp),
-            color = GlassColors.TextPrimary.copy(alpha = 0.90f),
+            color = if (touchOk) GlassColors.TextPrimary.copy(alpha = 0.90f) else GlassColors.Danger,
         )
     }
 }

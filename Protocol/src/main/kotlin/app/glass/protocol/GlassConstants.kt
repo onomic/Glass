@@ -26,6 +26,9 @@ object GlassConstants {
     const val MAX_MEDIA_ARTWORK_BYTES: Int = 48 * 1024
     const val MAX_DOCK_APPS: Int = 4
     const val MAX_DOCK_ICON_BYTES: Int = 16 * 1024
+    const val MAX_NOTIFICATION_TEXT_BYTES: Int = 512
+    const val MAX_NOTIFICATION_ICON_BYTES: Int = 24 * 1024
+    const val MAX_SMART_REPLIES: Int = 4
 
     const val HEARTBEAT_INTERVAL_MS: Long = 2_000L
     const val HEARTBEAT_TIMEOUT_MS: Long = 5_000L

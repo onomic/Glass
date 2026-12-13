@@ -19,6 +19,7 @@ import app.glass.sender.carhome.GlassCarDisplayService
 import app.glass.sender.data.DisplayMode
 import app.glass.sender.data.SenderPreferences
 import app.glass.sender.data.SenderSettings
+import app.glass.sender.media.GlassNotificationListenerService
 import app.glass.sender.media.MediaAndDockBridge
 import app.glass.sender.shizuku.ShizukuController
 import app.glass.sender.shizuku.ShizukuStatus
@@ -75,6 +76,9 @@ class SenderHostManager(context: Context) {
     private val _lastErrorMessage = MutableStateFlow<String?>(null)
 
     @Volatile
+    private var lastTouchInjectOk: Boolean = true
+
+    @Volatile
     private var activeSessionConfig: ControlPacket.SessionConfig = QualityPreset.BALANCED.toSessionConfig()
 
     @Volatile
@@ -100,6 +104,7 @@ class SenderHostManager(context: Context) {
         deviceNameProvider = { deviceName },
         streamStateProvider = { _streamState.value },
         accessibilityEnabledProvider = { isTouchControlReady() },
+        lastTouchInjectOkProvider = { lastTouchInjectOk },
         listener = object : ControlServerListener {
             override fun onClientConnected(peerName: String, peerIp: String) {
                 pushCurrentCarOsMetadata()
@@ -171,6 +176,27 @@ class SenderHostManager(context: Context) {
                         launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                         runCatching { appContext.startActivity(launchIntent) }
                     }
+                }
+            }
+
+            override fun onNotificationAction(action: ControlPacket.NotificationAction) {
+                scope.launch(Dispatchers.IO) {
+                    GlassNotificationListenerService.handleNotificationAction(
+                        context = appContext,
+                        action = action,
+                        openPackageInSplit = { pkg ->
+                            val active = mirrorSession
+                            if (active != null) {
+                                active.launchPackageInPane(TargetPane.SECONDARY, pkg)
+                            } else if (pkg.isNotBlank()) {
+                                val launchIntent = appContext.packageManager.getLaunchIntentForPackage(pkg)
+                                if (launchIntent != null) {
+                                    launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    runCatching { appContext.startActivity(launchIntent) }
+                                }
+                            }
+                        },
+                    )
                 }
             }
 
@@ -324,6 +350,16 @@ class SenderHostManager(context: Context) {
         refreshNetwork()
         shizukuController.refreshStatus()
         mediaDockBridge.start()
+        GlassNotificationListenerService.onCarNotificationPosted = { notif ->
+            scope.launch(Dispatchers.IO) {
+                controlServer.sendPacket(notif)
+            }
+        }
+        GlassNotificationListenerService.onCarNotificationRemoved = { key ->
+            scope.launch(Dispatchers.IO) {
+                controlServer.sendPacket(ControlPacket.CarNotificationDismiss(key))
+            }
+        }
         networkCallback = networkMonitor.registerChangeCallback { refreshNetwork() }
         networkPollJob = scope.launch {
             while (isActive) {
@@ -374,6 +410,18 @@ class SenderHostManager(context: Context) {
         _lastErrorMessage.value = message
     }
 
+    fun reportTouchInjectionHealth(ok: Boolean) {
+        if (lastTouchInjectOk == ok) return
+        lastTouchInjectOk = ok
+        scope.launch {
+            controlServer.pushSenderStatus(
+                streamState = _streamState.value,
+                accessibilityEnabled = isTouchControlReady(),
+                lastTouchInjectOk = ok,
+            )
+        }
+    }
+
     fun currentSessionConfig(): ControlPacket.SessionConfig = activeSessionConfig
 
     fun currentLayoutConfig(): ControlPacket.LayoutConfig = activeLayoutConfig
@@ -382,6 +430,7 @@ class SenderHostManager(context: Context) {
         mirrorSession = controller
         _activeSessionMode.value = controller.activeDisplayMode
         _lastErrorMessage.value = null
+        reportTouchInjectionHealth(true)
     }
 
     fun detachMirrorSession(controller: MirrorSessionController) {
@@ -425,6 +474,8 @@ class SenderHostManager(context: Context) {
         discoveryResponder.stop()
         videoServer.stop()
         controlServer.stop()
+        GlassNotificationListenerService.onCarNotificationPosted = null
+        GlassNotificationListenerService.onCarNotificationRemoved = null
         mediaDockBridge.stop()
         shizukuController.unbind()
     }

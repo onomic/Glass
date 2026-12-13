@@ -15,6 +15,7 @@ enum class ControlPacketType(val wireId: Byte) {
     MEDIA_COMMAND(0x12),
     TRIGGER_ASSISTANT(0x13),
     LAUNCH_APP(0x14),
+    NOTIFICATION_ACTION(0x15),
     REQUEST_KEYFRAME(0x20),
     SESSION_CONFIG(0x21),
     LAYOUT_CONFIG(0x22),
@@ -23,7 +24,9 @@ enum class ControlPacketType(val wireId: Byte) {
     HEARTBEAT_PONG(0x31),
     SENDER_STATUS(0x40),
     MEDIA_STATE(0x41),
-    DOCK_APPS(0x42);
+    DOCK_APPS(0x42),
+    CAR_NOTIFICATION(0x43),
+    CAR_NOTIFICATION_DISMISS(0x44);
 
     companion object {
         fun fromWireId(id: Byte): ControlPacketType =
@@ -93,6 +96,18 @@ enum class TargetPane(val wireId: Byte) {
         fun fromWireId(id: Byte): TargetPane =
             entries.firstOrNull { it.wireId == id }
                 ?: throw ProtocolException("Unknown target pane: $id")
+    }
+}
+
+enum class NotificationActionType(val wireId: Byte) {
+    DISMISS(0x00),
+    REPLY(0x01),
+    OPEN_IN_SPLIT(0x02);
+
+    companion object {
+        fun fromWireId(id: Byte): NotificationActionType =
+            entries.firstOrNull { it.wireId == id }
+                ?: throw ProtocolException("Unknown notification action type: $id")
     }
 }
 
@@ -237,6 +252,14 @@ sealed class ControlPacket {
         override val packetType: ControlPacketType = ControlPacketType.LAUNCH_APP
     }
 
+    data class NotificationAction(
+        val notificationKey: String,
+        val action: NotificationActionType,
+        val replyText: String = "",
+    ) : ControlPacket() {
+        override val packetType: ControlPacketType = ControlPacketType.NOTIFICATION_ACTION
+    }
+
     data object RequestKeyframe : ControlPacket() {
         override val packetType: ControlPacketType = ControlPacketType.REQUEST_KEYFRAME
     }
@@ -295,6 +318,7 @@ sealed class ControlPacket {
     data class SenderStatus(
         val streamState: StreamState,
         val accessibilityEnabled: Boolean,
+        val lastTouchInjectOk: Boolean = true,
     ) : ControlPacket() {
         override val packetType: ControlPacketType = ControlPacketType.SENDER_STATUS
     }
@@ -338,6 +362,56 @@ sealed class ControlPacket {
     ) : ControlPacket() {
         override val packetType: ControlPacketType = ControlPacketType.DOCK_APPS
     }
+
+    data class CarNotification(
+        val key: String,
+        val packageName: String,
+        val appLabel: String,
+        val title: String,
+        val text: String,
+        val timestampMs: Long,
+        val canReply: Boolean = false,
+        val isMessaging: Boolean = false,
+        val smartReplies: List<String> = emptyList(),
+        val iconBytes: ByteArray = ByteArray(0),
+    ) : ControlPacket() {
+        override val packetType: ControlPacketType = ControlPacketType.CAR_NOTIFICATION
+
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is CarNotification) return false
+            return key == other.key &&
+                packageName == other.packageName &&
+                appLabel == other.appLabel &&
+                title == other.title &&
+                text == other.text &&
+                timestampMs == other.timestampMs &&
+                canReply == other.canReply &&
+                isMessaging == other.isMessaging &&
+                smartReplies == other.smartReplies &&
+                iconBytes.contentEquals(other.iconBytes)
+        }
+
+        override fun hashCode(): Int {
+            var result = key.hashCode()
+            result = 31 * result + packageName.hashCode()
+            result = 31 * result + appLabel.hashCode()
+            result = 31 * result + title.hashCode()
+            result = 31 * result + text.hashCode()
+            result = 31 * result + timestampMs.hashCode()
+            result = 31 * result + canReply.hashCode()
+            result = 31 * result + isMessaging.hashCode()
+            result = 31 * result + smartReplies.hashCode()
+            result = 31 * result + iconBytes.contentHashCode()
+            return result
+        }
+    }
+
+    data class CarNotificationDismiss(
+        val key: String,
+    ) : ControlPacket() {
+        override val packetType: ControlPacketType = ControlPacketType.CAR_NOTIFICATION_DISMISS
+    }
 }
 
 /**
@@ -353,7 +427,10 @@ object ControlFraming {
     private const val HEARTBEAT_PAYLOAD_SIZE = 8
     private const val SENDER_STATUS_PAYLOAD_SIZE = 2
     private const val FLAG_ACCESSIBILITY_ENABLED = 0x01
+    private const val FLAG_LAST_TOUCH_INJECT_OK = 0x02
     private const val FLAG_MEDIA_PLAYING = 0x01
+    private const val FLAG_NOTIF_CAN_REPLY = 0x01
+    private const val FLAG_NOTIF_IS_MESSAGING = 0x02
 
     fun write(output: DataOutputStream, packet: ControlPacket, flush: Boolean = true) {
         val payload = encodePayload(packet)
@@ -451,6 +528,18 @@ object ControlFraming {
             }.array()
         }
 
+        is ControlPacket.NotificationAction -> {
+            val keyBytes = truncateUtf8(packet.notificationKey, GlassConstants.MAX_MEDIA_TEXT_BYTES)
+            val replyBytes = truncateUtf8(packet.replyText, GlassConstants.MAX_NOTIFICATION_TEXT_BYTES)
+            ByteBuffer.allocate(1 + 2 + keyBytes.size + 2 + replyBytes.size).apply {
+                put(packet.action.wireId)
+                putShort(keyBytes.size.toShort())
+                put(keyBytes)
+                putShort(replyBytes.size.toShort())
+                put(replyBytes)
+            }.array()
+        }
+
         ControlPacket.RequestKeyframe -> ByteArray(0)
 
         is ControlPacket.SessionConfig -> ByteBuffer.allocate(SESSION_CONFIG_PAYLOAD_SIZE).apply {
@@ -476,10 +565,15 @@ object ControlFraming {
             putLong(packet.echoedTimestampMs)
         }.array()
 
-        is ControlPacket.SenderStatus -> byteArrayOf(
-            packet.streamState.wireId,
-            if (packet.accessibilityEnabled) FLAG_ACCESSIBILITY_ENABLED.toByte() else 0,
-        )
+        is ControlPacket.SenderStatus -> {
+            var flags = 0
+            if (packet.accessibilityEnabled) flags = flags or FLAG_ACCESSIBILITY_ENABLED
+            if (packet.lastTouchInjectOk) flags = flags or FLAG_LAST_TOUCH_INJECT_OK
+            byteArrayOf(
+                packet.streamState.wireId,
+                flags.toByte(),
+            )
+        }
 
         is ControlPacket.MediaState -> {
             val titleBytes = truncateUtf8(packet.title, GlassConstants.MAX_MEDIA_TEXT_BYTES)
@@ -530,6 +624,55 @@ object ControlFraming {
             }
             out.flush()
             baos.toByteArray()
+        }
+
+        is ControlPacket.CarNotification -> {
+            val baos = ByteArrayOutputStream()
+            val out = DataOutputStream(baos)
+            var flags = 0
+            if (packet.canReply) flags = flags or FLAG_NOTIF_CAN_REPLY
+            if (packet.isMessaging) flags = flags or FLAG_NOTIF_IS_MESSAGING
+            out.writeByte(flags)
+            out.writeLong(packet.timestampMs)
+            val keyBytes = truncateUtf8(packet.key, GlassConstants.MAX_MEDIA_TEXT_BYTES)
+            val pkgBytes = truncateUtf8(packet.packageName, GlassConstants.MAX_MEDIA_TEXT_BYTES)
+            val labelBytes = truncateUtf8(packet.appLabel, GlassConstants.MAX_DEVICE_NAME_BYTES)
+            val titleBytes = truncateUtf8(packet.title, GlassConstants.MAX_MEDIA_TEXT_BYTES)
+            val textBytes = truncateUtf8(packet.text, GlassConstants.MAX_NOTIFICATION_TEXT_BYTES)
+            out.writeShort(keyBytes.size)
+            out.write(keyBytes)
+            out.writeShort(pkgBytes.size)
+            out.write(pkgBytes)
+            out.writeShort(labelBytes.size)
+            out.write(labelBytes)
+            out.writeShort(titleBytes.size)
+            out.write(titleBytes)
+            out.writeShort(textBytes.size)
+            out.write(textBytes)
+            val cappedReplies = packet.smartReplies.take(GlassConstants.MAX_SMART_REPLIES)
+            out.writeByte(cappedReplies.size)
+            for (reply in cappedReplies) {
+                val replyBytes = truncateUtf8(reply, GlassConstants.MAX_DEVICE_NAME_BYTES)
+                out.writeShort(replyBytes.size)
+                out.write(replyBytes)
+            }
+            val iconBytes = if (packet.iconBytes.size <= GlassConstants.MAX_NOTIFICATION_ICON_BYTES) {
+                packet.iconBytes
+            } else {
+                ByteArray(0)
+            }
+            out.writeInt(iconBytes.size)
+            out.write(iconBytes)
+            out.flush()
+            baos.toByteArray()
+        }
+
+        is ControlPacket.CarNotificationDismiss -> {
+            val keyBytes = truncateUtf8(packet.key, GlassConstants.MAX_MEDIA_TEXT_BYTES)
+            ByteBuffer.allocate(2 + keyBytes.size).apply {
+                putShort(keyBytes.size.toShort())
+                put(keyBytes)
+            }.array()
         }
     }
 
@@ -599,6 +742,24 @@ object ControlFraming {
             )
         }
 
+        ControlPacketType.NOTIFICATION_ACTION -> {
+            val buf = ByteBuffer.wrap(payload)
+            if (buf.remaining() < 5) {
+                throw ProtocolException("NOTIFICATION_ACTION payload too short: ${payload.size}")
+            }
+            val action = NotificationActionType.fromWireId(buf.get())
+            val key = readUtf8Short(buf, GlassConstants.MAX_MEDIA_TEXT_BYTES, "notificationKey")
+            val replyText = readUtf8Short(buf, GlassConstants.MAX_NOTIFICATION_TEXT_BYTES, "replyText")
+            if (buf.remaining() != 0) {
+                throw ProtocolException("Trailing bytes in NOTIFICATION_ACTION payload: ${buf.remaining()}")
+            }
+            ControlPacket.NotificationAction(
+                notificationKey = key,
+                action = action,
+                replyText = replyText,
+            )
+        }
+
         ControlPacketType.REQUEST_KEYFRAME -> {
             requireExactSize(type, payload, 0)
             ControlPacket.RequestKeyframe
@@ -647,6 +808,7 @@ object ControlFraming {
             ControlPacket.SenderStatus(
                 streamState = state,
                 accessibilityEnabled = (flags and FLAG_ACCESSIBILITY_ENABLED) != 0,
+                lastTouchInjectOk = (flags and FLAG_LAST_TOUCH_INJECT_OK) != 0,
             )
         }
 
@@ -707,6 +869,61 @@ object ControlFraming {
                 throw ProtocolException("Trailing bytes in DOCK_APPS payload: ${buf.remaining()}")
             }
             ControlPacket.DockApps(entries)
+        }
+
+        ControlPacketType.CAR_NOTIFICATION -> {
+            val buf = ByteBuffer.wrap(payload)
+            if (buf.remaining() < 1 + 8 + 10 + 1 + 4) {
+                throw ProtocolException("CAR_NOTIFICATION payload too short: ${payload.size}")
+            }
+            val flags = buf.get().toInt() and 0xFF
+            val timestampMs = buf.long
+            val key = readUtf8Short(buf, GlassConstants.MAX_MEDIA_TEXT_BYTES, "notif.key")
+            val pkg = readUtf8Short(buf, GlassConstants.MAX_MEDIA_TEXT_BYTES, "notif.packageName")
+            val appLabel = readUtf8Short(buf, GlassConstants.MAX_DEVICE_NAME_BYTES, "notif.appLabel")
+            val title = readUtf8Short(buf, GlassConstants.MAX_MEDIA_TEXT_BYTES, "notif.title")
+            val text = readUtf8Short(buf, GlassConstants.MAX_NOTIFICATION_TEXT_BYTES, "notif.text")
+            if (buf.remaining() < 1) {
+                throw ProtocolException("CAR_NOTIFICATION missing smart reply count")
+            }
+            val replyCount = buf.get().toInt() and 0xFF
+            if (replyCount > GlassConstants.MAX_SMART_REPLIES) {
+                throw ProtocolException("Invalid CAR_NOTIFICATION smart reply count: $replyCount")
+            }
+            val replies = ArrayList<String>(replyCount)
+            repeat(replyCount) {
+                replies.add(readUtf8Short(buf, GlassConstants.MAX_DEVICE_NAME_BYTES, "notif.reply"))
+            }
+            if (buf.remaining() < 4) {
+                throw ProtocolException("CAR_NOTIFICATION missing icon length")
+            }
+            val iconLen = buf.int
+            if (iconLen < 0 || iconLen > GlassConstants.MAX_NOTIFICATION_ICON_BYTES || buf.remaining() != iconLen) {
+                throw ProtocolException("Invalid CAR_NOTIFICATION icon length: $iconLen")
+            }
+            val iconBytes = ByteArray(iconLen)
+            if (iconLen > 0) buf.get(iconBytes)
+            ControlPacket.CarNotification(
+                key = key,
+                packageName = pkg,
+                appLabel = appLabel,
+                title = title,
+                text = text,
+                timestampMs = timestampMs,
+                canReply = (flags and FLAG_NOTIF_CAN_REPLY) != 0,
+                isMessaging = (flags and FLAG_NOTIF_IS_MESSAGING) != 0,
+                smartReplies = replies,
+                iconBytes = iconBytes,
+            )
+        }
+
+        ControlPacketType.CAR_NOTIFICATION_DISMISS -> {
+            val buf = ByteBuffer.wrap(payload)
+            val key = readUtf8Short(buf, GlassConstants.MAX_MEDIA_TEXT_BYTES, "dismiss.key")
+            if (buf.remaining() != 0) {
+                throw ProtocolException("Trailing bytes in CAR_NOTIFICATION_DISMISS payload: ${buf.remaining()}")
+            }
+            ControlPacket.CarNotificationDismiss(key = key)
         }
     }
 

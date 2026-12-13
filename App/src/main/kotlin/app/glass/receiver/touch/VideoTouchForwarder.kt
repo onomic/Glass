@@ -2,7 +2,6 @@ package app.glass.receiver.touch
 
 import android.os.SystemClock
 import androidx.compose.ui.input.pointer.PointerEvent
-import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.changedToDownIgnoreConsumed
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import app.glass.protocol.ControlPacket
@@ -43,13 +42,9 @@ class VideoTouchForwarder(
         val changes = event.changes
         val nowUptime = SystemClock.uptimeMillis()
 
-        // If the gesture stream exited or was cancelled externally without an UP, reset cleanly.
-        if (event.type == PointerEventType.Exit ||
-            (activePointers.isNotEmpty() && changes.all { !it.pressed && !it.changedToUpIgnoreConsumed() })
-        ) {
-            if (activePointers.isNotEmpty()) {
-                cancelAllActive()
-            }
+        // If active pointers were cancelled externally without an UP (ignoring hover Exit events), reset cleanly.
+        if (activePointers.isNotEmpty() && changes.none { it.pressed || it.changedToUpIgnoreConsumed() }) {
+            cancelAllActive()
             return
         }
 

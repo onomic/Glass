@@ -45,6 +45,9 @@ class GlassShellDisplayService : IGlassShellService.Stub {
     private val lock = Any()
     private val slotDisplays = SparseArray<VirtualDisplay>()
 
+    @Volatile
+    private var lastTouchWarnMs: Long = 0L
+
     private val setDisplayIdMethod: Method? by lazy {
         runCatching {
             InputEvent::class.java.getMethod("setDisplayId", Int::class.javaPrimitiveType)
@@ -73,40 +76,54 @@ class GlassShellDisplayService : IGlassShellService.Stub {
                 return -1
             }
 
-            val flagTiers = listOf(
-                // IMPORTANT: NEVER set VIRTUAL_DISPLAY_FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS (1 << 9)!
-                // On OnePlus OxygenOS / ColorOS foldables, system decorations cause Android to spawn
-                // the phone's stock System Launcher onto our low-DPI VirtualDisplay, which corrupts
-                // launcher DPI scaling (tiny 2-col Discover) and can wipe home screen widgets/pages!
-                // Glass uses its own GlassCarHomeActivity + Receiver Taskbar, plus local IME policy.
+            // IMPORTANT: NEVER set VIRTUAL_DISPLAY_FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS (1 << 9)!
+            // On OnePlus OxygenOS / ColorOS foldables, system decorations cause Android to spawn
+            // the phone's stock System Launcher onto our low-DPI VirtualDisplay, which corrupts
+            // launcher DPI scaling (tiny 2-col Discover) and can wipe home screen widgets/pages!
+            // Glass uses its own GlassCarHomeActivity + Receiver Taskbar, plus local IME policy.
+            val baseFull = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
+                FLAG_SUPPORTS_TOUCH or
+                FLAG_ROTATES_WITH_CONTENT or
+                FLAG_DESTROY_CONTENT_ON_REMOVAL or
+                FLAG_TRUSTED or
+                FLAG_OWN_DISPLAY_GROUP or
+                FLAG_ALWAYS_UNLOCKED or
+                FLAG_TOUCH_FEEDBACK_DISABLED
 
-                // Tier 1: Full independent always-unlocked trusted automotive display (no system launcher!)
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
-                    DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
-                    FLAG_SUPPORTS_TOUCH or
-                    FLAG_ROTATES_WITH_CONTENT or
-                    FLAG_DESTROY_CONTENT_ON_REMOVAL or
-                    FLAG_TRUSTED or
-                    FLAG_OWN_DISPLAY_GROUP or
-                    FLAG_ALWAYS_UNLOCKED or
-                    FLAG_TOUCH_FEEDBACK_DISABLED,
+            val flagTiers = buildList {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    // Tier 1 (API 34+): Independent per-display focus + never steal Display 0 top focus
+                    // Prevents Android 14-16 InputDispatcher from dropping virtual display touches
+                    // when Display 0 updates, dims/blackouts, or receives a notification.
+                    add(baseFull or FLAG_OWN_FOCUS or FLAG_STEAL_TOP_FOCUS_DISABLED)
+                    // Tier 2 (API 34+): Independent per-display focus without STEAL_TOP_FOCUS_DISABLED
+                    add(baseFull or FLAG_OWN_FOCUS)
+                }
 
-                // Tier 2: Without ALWAYS_UNLOCKED (no system launcher!)
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
-                    DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
-                    FLAG_SUPPORTS_TOUCH or
-                    FLAG_ROTATES_WITH_CONTENT or
-                    FLAG_DESTROY_CONTENT_ON_REMOVAL or
-                    FLAG_TRUSTED or
-                    FLAG_OWN_DISPLAY_GROUP,
+                // Tier 3: Full independent always-unlocked trusted automotive display (no system launcher!)
+                add(baseFull)
 
-                // Tier 3: Core trusted touch-capable virtual display
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
-                    DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
-                    FLAG_SUPPORTS_TOUCH or
-                    FLAG_DESTROY_CONTENT_ON_REMOVAL or
-                    FLAG_TRUSTED,
-            )
+                // Tier 4: Without ALWAYS_UNLOCKED (no system launcher!)
+                add(
+                    DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
+                        DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
+                        FLAG_SUPPORTS_TOUCH or
+                        FLAG_ROTATES_WITH_CONTENT or
+                        FLAG_DESTROY_CONTENT_ON_REMOVAL or
+                        FLAG_TRUSTED or
+                        FLAG_OWN_DISPLAY_GROUP,
+                )
+
+                // Tier 5: Core trusted touch-capable virtual display
+                add(
+                    DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
+                        DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
+                        FLAG_SUPPORTS_TOUCH or
+                        FLAG_DESTROY_CONTENT_ON_REMOVAL or
+                        FLAG_TRUSTED,
+                )
+            }
 
             for ((index, flags) in flagTiers.withIndex()) {
                 try {
@@ -117,7 +134,7 @@ class GlassShellDisplayService : IGlassShellService.Stub {
                         applyLocalImePolicy(displayId)
                         Log.i(
                             TAG,
-                            "Created slot=$slot VirtualDisplay id=$displayId (${width}x$height @ ${dpi}dpi, tier=${index + 1}, noSysDecor)",
+                            "Created slot=$slot VirtualDisplay id=$displayId (${width}x$height @ ${dpi}dpi, tier=${index + 1}, ownFocus=${(flags and FLAG_OWN_FOCUS) != 0}, noSysDecor)",
                         )
                         return displayId
                     }
@@ -179,6 +196,84 @@ class GlassShellDisplayService : IGlassShellService.Stub {
         } catch (e: Exception) {
             Log.w(TAG, "injectMotionEventToDisplay($displayId) failed: ${e.message}")
             false
+        }
+    }
+
+    override fun injectTouchPointers(
+        action: Int,
+        downTimeMs: Long,
+        eventTimeMs: Long,
+        pointerCount: Int,
+        pointerIds: IntArray?,
+        xs: FloatArray?,
+        ys: FloatArray?,
+        displayId: Int,
+    ): Boolean {
+        if (displayId <= 0 || pointerCount <= 0 || pointerIds == null || xs == null || ys == null) {
+            return false
+        }
+        val count = minOf(pointerCount, pointerIds.size, xs.size, ys.size, 16)
+        if (count <= 0) return false
+
+        val now = SystemClock.uptimeMillis()
+        val safeEventTime = eventTimeMs.coerceIn(1L, now)
+        val safeDownTime = downTimeMs.coerceIn(1L, safeEventTime)
+        val maskedAction = action and MotionEvent.ACTION_MASK
+        val isFullUpOrCancel = maskedAction == MotionEvent.ACTION_UP || maskedAction == MotionEvent.ACTION_CANCEL
+        val liftedIndex = if (maskedAction == MotionEvent.ACTION_POINTER_UP) {
+            (action and MotionEvent.ACTION_POINTER_INDEX_MASK) shr MotionEvent.ACTION_POINTER_INDEX_SHIFT
+        } else {
+            -1
+        }
+
+        val props = Array(count) { i ->
+            MotionEvent.PointerProperties().apply {
+                id = pointerIds[i] and 0x0F
+                toolType = MotionEvent.TOOL_TYPE_FINGER
+            }
+        }
+        val coords = Array(count) { i ->
+            MotionEvent.PointerCoords().apply {
+                x = xs[i]
+                y = ys[i]
+                pressure = if (isFullUpOrCancel || i == liftedIndex) 0f else 1.0f
+                size = 1.0f
+            }
+        }
+
+        val event = MotionEvent.obtain(
+            safeDownTime,
+            safeEventTime,
+            action,
+            count,
+            props,
+            coords,
+            0,
+            0,
+            1.0f,
+            1.0f,
+            0,
+            0,
+            InputDevice.SOURCE_TOUCHSCREEN,
+            0,
+        )
+        return try {
+            event.source = InputDevice.SOURCE_TOUCHSCREEN
+            setDisplayIdMethod?.invoke(event, displayId)
+            val ok = injectInputEventInternal(event)
+            if (!ok && (now - lastTouchWarnMs) >= TOUCH_WARN_THROTTLE_MS) {
+                lastTouchWarnMs = now
+                Log.w(TAG, "injectTouchPointers(display=$displayId, action=$maskedAction, count=$count) returned false")
+            }
+            ok
+        } catch (e: Exception) {
+            if ((now - lastTouchWarnMs) >= TOUCH_WARN_THROTTLE_MS) {
+                lastTouchWarnMs = now
+                Log.w(TAG, "injectTouchPointers($displayId) failed: ${e.message}")
+            }
+            false
+        } finally {
+            event.recycle()
         }
     }
 
@@ -427,6 +522,9 @@ class GlassShellDisplayService : IGlassShellService.Stub {
         private const val FLAG_OWN_DISPLAY_GROUP = 1 shl 11
         private const val FLAG_ALWAYS_UNLOCKED = 1 shl 12
         private const val FLAG_TOUCH_FEEDBACK_DISABLED = 1 shl 13
+        private const val FLAG_OWN_FOCUS = 1 shl 14
+        private const val FLAG_STEAL_TOP_FOCUS_DISABLED = 1 shl 16
         private const val DISPLAY_IME_POLICY_LOCAL = 0
+        private const val TOUCH_WARN_THROTTLE_MS = 1_000L
     }
 }

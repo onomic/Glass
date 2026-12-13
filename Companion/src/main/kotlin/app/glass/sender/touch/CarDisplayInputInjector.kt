@@ -2,7 +2,6 @@ package app.glass.sender.touch
 
 import android.os.SystemClock
 import android.util.Log
-import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import app.glass.protocol.ControlPacket
@@ -18,6 +17,7 @@ private class PaneTouchState {
     val nativeIdByRemoteId = HashMap<Int, Int>()                  // remotePointerId -> safe 0..15 Android slot
     var gestureDownTimeMs: Long = 0L
     var lastEventTimeMs: Long = 0L
+    var firstReceiverOffsetMs: Int = 0
 
     fun assignNativeId(remoteId: Int): Int {
         nativeIdByRemoteId[remoteId]?.let { return it }
@@ -41,6 +41,7 @@ private class PaneTouchState {
     fun clearAll() {
         activePointers.clear()
         nativeIdByRemoteId.clear()
+        firstReceiverOffsetMs = 0
     }
 }
 
@@ -60,6 +61,7 @@ class CarDisplayInputInjector(
     private val layoutSpecProvider: () -> SplitLayoutSpec,
     private val displayIdForPaneProvider: (VisualPane) -> Int,
     private val onActivePaneChanged: (VisualPane) -> Unit,
+    private val onTouchInjectionResult: (Boolean) -> Unit = {},
 ) {
     private val lock = Any()
     private val primaryState = PaneTouchState()
@@ -111,6 +113,7 @@ class CarDisplayInputInjector(
                     if (state.activePointers.isEmpty()) {
                         state.gestureDownTimeMs = now
                         state.lastEventTimeMs = now
+                        state.firstReceiverOffsetMs = event.eventOffsetMs
                         state.activePointers[event.pointerId] = localX to localY
                         dispatchMotionLocked(service, targetDisplayId, state, MotionEvent.ACTION_DOWN, now)
                     } else {
@@ -136,6 +139,7 @@ class CarDisplayInputInjector(
                     if (state.activePointers.isEmpty()) {
                         state.gestureDownTimeMs = now
                         state.lastEventTimeMs = now
+                        state.firstReceiverOffsetMs = event.eventOffsetMs
                         state.activePointers[event.pointerId] = localX to localY
                         dispatchMotionLocked(service, targetDisplayId, state, MotionEvent.ACTION_DOWN, now)
                     } else {
@@ -238,11 +242,13 @@ class CarDisplayInputInjector(
         receiverOffsetMs: Int,
         nowMs: Long,
     ): Long {
-        val candidate = if (receiverOffsetMs > 0) {
-            val mapped = state.gestureDownTimeMs + receiverOffsetMs.toLong()
-            mapped.coerceIn(state.lastEventTimeMs + 1L, nowMs + 40L)
+        val minTime = state.lastEventTimeMs
+        val maxTime = maxOf(minTime, nowMs)
+        val deltaMs = (receiverOffsetMs - state.firstReceiverOffsetMs).coerceAtLeast(0)
+        val candidate = if (deltaMs > 0) {
+            (state.gestureDownTimeMs + deltaMs.toLong()).coerceIn(minTime, maxTime)
         } else {
-            nowMs.coerceAtLeast(state.lastEventTimeMs + 1L)
+            maxTime
         }
         state.lastEventTimeMs = candidate
         return candidate
@@ -297,44 +303,37 @@ class CarDisplayInputInjector(
         val count = state.activePointers.size
         if (count == 0) return
 
-        val props = Array(count) { MotionEvent.PointerProperties() }
-        val coords = Array(count) { MotionEvent.PointerCoords() }
+        val pointerIds = IntArray(count)
+        val xs = FloatArray(count)
+        val ys = FloatArray(count)
 
         var idx = 0
         for ((ptrId, pos) in state.activePointers) {
             // Strictly guaranteed 0..15 native pointer ID (Android InputDispatcher drops any id > 31!)
-            props[idx].id = state.assignNativeId(ptrId)
-            props[idx].toolType = MotionEvent.TOOL_TYPE_FINGER
-
-            coords[idx].x = pos.first
-            coords[idx].y = pos.second
-            coords[idx].pressure = 1.0f
-            coords[idx].size = 1.0f
+            pointerIds[idx] = state.assignNativeId(ptrId)
+            xs[idx] = pos.first
+            ys[idx] = pos.second
             idx++
         }
 
-        val motionEvent = MotionEvent.obtain(
-            state.gestureDownTimeMs,
-            eventTimeMs,
-            action,
-            count,
-            props,
-            coords,
-            0,
-            0,
-            1.0f,
-            1.0f,
-            0,
-            0,
-            InputDevice.SOURCE_TOUCHSCREEN,
-            0,
-        )
-        try {
-            service.injectMotionEventToDisplay(motionEvent, displayId)
+        val isDown = (action and MotionEvent.ACTION_MASK) == MotionEvent.ACTION_DOWN
+        val ok = try {
+            service.injectTouchPointers(
+                action,
+                state.gestureDownTimeMs,
+                eventTimeMs,
+                count,
+                pointerIds,
+                xs,
+                ys,
+                displayId,
+            )
         } catch (e: Exception) {
-            Log.w(TAG, "CarDisplay injectMotionEvent($displayId) failed: ${e.message}")
-        } finally {
-            motionEvent.recycle()
+            Log.w(TAG, "CarDisplay injectTouchPointers($displayId) failed: ${e.message}")
+            false
+        }
+        if (isDown) {
+            runCatching { onTouchInjectionResult(ok) }
         }
     }
 
