@@ -14,18 +14,45 @@ import app.glass.sender.shizuku.IGlassShellService
 import app.glass.sender.video.VisualPane
 
 private class PaneTouchState {
-    val activePointers = LinkedHashMap<Int, Pair<Float, Float>>()
+    val activePointers = LinkedHashMap<Int, Pair<Float, Float>>() // remotePointerId -> (localX, localY)
+    val nativeIdByRemoteId = HashMap<Int, Int>()                  // remotePointerId -> safe 0..15 Android slot
     var gestureDownTimeMs: Long = 0L
     var lastEventTimeMs: Long = 0L
+
+    fun assignNativeId(remoteId: Int): Int {
+        nativeIdByRemoteId[remoteId]?.let { return it }
+        val used = nativeIdByRemoteId.values.toSet()
+        for (slot in 0 until 16) {
+            if (slot !in used) {
+                nativeIdByRemoteId[remoteId] = slot
+                return slot
+            }
+        }
+        val fallback = remoteId and 0x0F
+        nativeIdByRemoteId[remoteId] = fallback
+        return fallback
+    }
+
+    fun releasePointer(remoteId: Int) {
+        activePointers.remove(remoteId)
+        nativeIdByRemoteId.remove(remoteId)
+    }
+
+    fun clearAll() {
+        activePointers.clear()
+        nativeIdByRemoteId.clear()
+    }
 }
 
 /**
  * Multi-touch & navigation injector for Full, Side-by-Side (Left/Right), and Stacked (Top/Bottom)
  * rounded Car Display VirtualDisplays.
  *
- * Uses [SplitLayoutSpec]'s exact [app.glass.protocol.PaneRect] bounds so touches map pixel-for-pixel
- * inside each rounded card across both horizontal and vertical splits while preserving Receiver's
- * relative timestamps (`eventOffsetMs`) for butter-smooth fling physics.
+ * Guarantees:
+ * - Maps all remote pointer IDs into recycled Android hardware slots (`0..15`), strictly within
+ *   Android `InputDispatcher`'s `MAX_POINTER_ID = 31` limit.
+ * - Self-heals stale/orphaned pointers ONLY on `TouchAction.DOWN` (never cancelling active `MOVE`s).
+ * - Preserves Receiver's relative event timing (`eventOffsetMs`) for smooth fling velocity.
  */
 class CarDisplayInputInjector(
     private val appPackageName: String,
@@ -68,19 +95,19 @@ class CarDisplayInputInjector(
                     val state = stateFor(pane)
                     val (localX, localY) = toLocalPaneCoords(canvasX, canvasY, spec, pane)
 
-                    // Self-healing guard: if a prior pointer missed UP (duplicate pointerId or idle >2s),
-                    // cancel and reset this pane cleanly before injecting a fresh ACTION_DOWN so touch
-                    // can NEVER permanently lock into an invalid ACTION_POINTER_DOWN state.
+                    // Self-healing guard (DOWN only!): if a previous pointer missed UP, cancel and
+                    // reset before injecting a clean ACTION_DOWN so touch can never lock up.
                     val hasDuplicatePointer = state.activePointers.containsKey(event.pointerId)
                     val hasStalePointers = state.activePointers.isNotEmpty() &&
                         (now - state.lastEventTimeMs) > STALE_POINTER_TIMEOUT_MS
                     if (hasDuplicatePointer || hasStalePointers) {
                         Log.w(TAG, "Recovering stale pointers on $pane (dup=$hasDuplicatePointer, stale=$hasStalePointers)")
                         dispatchMotionLocked(service, targetDisplayId, state, MotionEvent.ACTION_CANCEL, now)
-                        state.activePointers.clear()
+                        state.clearAll()
                         pointerPaneMap.entries.removeAll { it.value == pane && it.key != event.pointerId }
                     }
 
+                    state.assignNativeId(event.pointerId)
                     if (state.activePointers.isEmpty()) {
                         state.gestureDownTimeMs = now
                         state.lastEventTimeMs = now
@@ -105,19 +132,7 @@ class CarDisplayInputInjector(
                     val state = stateFor(pane)
                     val (localX, localY) = toLocalPaneCoords(canvasX, canvasY, spec, pane)
 
-                    // Self-healing guard: if a prior pointer missed UP (duplicate pointerId or idle >2s),
-                    // cancel and reset this pane cleanly before injecting a fresh ACTION_DOWN so touch
-                    // can NEVER permanently lock into an invalid ACTION_POINTER_DOWN state.
-                    val hasDuplicatePointer = state.activePointers.containsKey(event.pointerId)
-                    val hasStalePointers = state.activePointers.isNotEmpty() &&
-                        (now - state.lastEventTimeMs) > STALE_POINTER_TIMEOUT_MS
-                    if (hasDuplicatePointer || hasStalePointers) {
-                        Log.w(TAG, "Recovering stale pointers on $pane (dup=$hasDuplicatePointer, stale=$hasStalePointers)")
-                        dispatchMotionLocked(service, targetDisplayId, state, MotionEvent.ACTION_CANCEL, now)
-                        state.activePointers.clear()
-                        pointerPaneMap.entries.removeAll { it.value == pane && it.key != event.pointerId }
-                    }
-
+                    state.assignNativeId(event.pointerId)
                     if (state.activePointers.isEmpty()) {
                         state.gestureDownTimeMs = now
                         state.lastEventTimeMs = now
@@ -143,16 +158,16 @@ class CarDisplayInputInjector(
                     if (targetDisplayId > 0) {
                         if (state.activePointers.size == 1) {
                             dispatchMotionLocked(service, targetDisplayId, state, MotionEvent.ACTION_UP, eventTime)
-                            state.activePointers.clear()
+                            state.clearAll()
                         } else {
                             val ptrIndex = state.activePointers.keys.indexOf(event.pointerId)
                             val action = MotionEvent.ACTION_POINTER_UP or
                                 (ptrIndex shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
                             dispatchMotionLocked(service, targetDisplayId, state, action, eventTime)
-                            state.activePointers.remove(event.pointerId)
+                            state.releasePointer(event.pointerId)
                         }
                     } else {
-                        state.activePointers.remove(event.pointerId)
+                        state.releasePointer(event.pointerId)
                     }
                 }
 
@@ -261,14 +276,14 @@ class CarDisplayInputInjector(
             if (id > 0) {
                 dispatchMotionLocked(service, id, primaryState, MotionEvent.ACTION_CANCEL, now)
             }
-            primaryState.activePointers.clear()
+            primaryState.clearAll()
         }
         if (secondaryState.activePointers.isNotEmpty()) {
             val id = displayIdForPaneProvider(VisualPane.SECONDARY)
             if (id > 0) {
                 dispatchMotionLocked(service, id, secondaryState, MotionEvent.ACTION_CANCEL, now)
             }
-            secondaryState.activePointers.clear()
+            secondaryState.clearAll()
         }
     }
 
@@ -287,7 +302,8 @@ class CarDisplayInputInjector(
 
         var idx = 0
         for ((ptrId, pos) in state.activePointers) {
-            props[idx].id = ptrId
+            // Strictly guaranteed 0..15 native pointer ID (Android InputDispatcher drops any id > 31!)
+            props[idx].id = state.assignNativeId(ptrId)
             props[idx].toolType = MotionEvent.TOOL_TYPE_FINGER
 
             coords[idx].x = pos.first
