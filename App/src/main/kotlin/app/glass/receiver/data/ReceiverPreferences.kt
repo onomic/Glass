@@ -41,7 +41,11 @@ data class ReceiverSettings(
     // Smart Automotive Notifications
     val showNotifications: Boolean = true,
     val notificationPrivacyMode: Boolean = false,
+    val notificationDurationSec: Int = DEFAULT_NOTIFICATION_DURATION_SEC,
 )
+
+const val DEFAULT_NOTIFICATION_DURATION_SEC: Int = 18
+const val NOTIFICATION_DURATION_STAY: Int = 0
 
 fun swcKeyDisplayName(keyCode: Int): String = when (keyCode) {
     SWC_KEY_DISABLED -> "Disabled"
@@ -137,6 +141,12 @@ class ReceiverPreferences(context: Context) {
         _settings.value = _settings.value.copy(notificationPrivacyMode = enabled)
     }
 
+    fun setNotificationDurationSec(seconds: Int) {
+        val sanitized = if (seconds in ALLOWED_NOTIFICATION_DURATIONS) seconds else DEFAULT_NOTIFICATION_DURATION_SEC
+        prefs.edit().putInt(KEY_NOTIFICATION_DURATION_SEC, sanitized).apply()
+        _settings.value = _settings.value.copy(notificationDurationSec = sanitized)
+    }
+
     private fun load(): ReceiverSettings {
         val presetName = prefs.getString(KEY_QUALITY_PRESET, QualityPreset.BALANCED.name)
         val preset = QualityPreset.entries.firstOrNull { it.name == presetName }
@@ -163,10 +173,14 @@ class ReceiverPreferences(context: Context) {
             swcForwardSkipKeys = prefs.getBoolean(KEY_SWC_FORWARD_SKIPS, false),
             showNotifications = prefs.getBoolean(KEY_SHOW_NOTIFICATIONS, true),
             notificationPrivacyMode = prefs.getBoolean(KEY_NOTIFICATION_PRIVACY, false),
+            notificationDurationSec = prefs.getInt(KEY_NOTIFICATION_DURATION_SEC, DEFAULT_NOTIFICATION_DURATION_SEC)
+                .takeIf { it in ALLOWED_NOTIFICATION_DURATIONS }
+                ?: DEFAULT_NOTIFICATION_DURATION_SEC,
         )
     }
 
     companion object {
+        private val ALLOWED_NOTIFICATION_DURATIONS = setOf(12, 18, 25, NOTIFICATION_DURATION_STAY)
         private const val PREFS_NAME = "glass_receiver_prefs"
         private const val KEY_AUTO_CONNECT = "auto_connect"
         private const val KEY_SHOW_STATS_HUD = "show_stats_hud"
@@ -180,5 +194,6 @@ class ReceiverPreferences(context: Context) {
         private const val KEY_SWC_FORWARD_SKIPS = "swc_forward_skip_keys"
         private const val KEY_SHOW_NOTIFICATIONS = "show_notifications"
         private const val KEY_NOTIFICATION_PRIVACY = "notification_privacy_mode"
+        private const val KEY_NOTIFICATION_DURATION_SEC = "notification_duration_sec"
     }
 }

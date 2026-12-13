@@ -86,9 +86,17 @@ fun ReceiverVideoScreen(
     mediaState: ControlPacket.MediaState,
     dockApps: List<DockAppEntry>,
     activeNotification: ControlPacket.CarNotification?,
+    recentNotifications: List<ControlPacket.CarNotification>,
+    unreadNotificationCount: Int,
     notificationPrivacyMode: Boolean,
+    notificationDurationSec: Int,
+    notificationDrawerVisible: Boolean,
+    onOpenNotificationDrawer: () -> Unit,
+    onDismissNotificationDrawer: () -> Unit,
+    onClearAllNotifications: () -> Unit,
     onDismissNotificationLocal: () -> Unit,
     onDismissNotificationOnPhone: () -> Unit,
+    onDismissNotificationByKey: (String) -> Unit,
     onReplyToNotification: (String, String) -> Unit,
     onOpenNotificationInSplit: (ControlPacket.CarNotification) -> Unit,
     commandOverlayVisible: Boolean,
@@ -118,9 +126,15 @@ fun ReceiverVideoScreen(
             showStatsHud = showStatsHud,
             carLayoutMode = carLayoutMode,
             activeNotification = activeNotification,
+            recentNotifications = recentNotifications,
             notificationPrivacyMode = notificationPrivacyMode,
+            notificationDurationSec = notificationDurationSec,
+            notificationDrawerVisible = notificationDrawerVisible,
+            onDismissNotificationDrawer = onDismissNotificationDrawer,
+            onClearAllNotifications = onClearAllNotifications,
             onDismissNotificationLocal = onDismissNotificationLocal,
             onDismissNotificationOnPhone = onDismissNotificationOnPhone,
+            onDismissNotificationByKey = onDismissNotificationByKey,
             onReplyToNotification = onReplyToNotification,
             onOpenNotificationInSplit = onOpenNotificationInSplit,
             commandOverlayVisible = commandOverlayVisible,
@@ -149,6 +163,9 @@ fun ReceiverVideoScreen(
             carLayoutMode = carLayoutMode,
             mediaState = mediaState,
             dockApps = dockApps,
+            unreadNotificationCount = unreadNotificationCount,
+            hasRecentNotifications = recentNotifications.isNotEmpty(),
+            onOpenNotifications = onOpenNotificationDrawer,
             onNavAction = onNavAction,
             onMediaAction = onMediaAction,
             onTriggerAssistant = onTriggerAssistant,
@@ -197,9 +214,15 @@ private fun VideoCanvasContainer(
     showStatsHud: Boolean,
     carLayoutMode: CarLayoutMode,
     activeNotification: ControlPacket.CarNotification?,
+    recentNotifications: List<ControlPacket.CarNotification>,
     notificationPrivacyMode: Boolean,
+    notificationDurationSec: Int,
+    notificationDrawerVisible: Boolean,
+    onDismissNotificationDrawer: () -> Unit,
+    onClearAllNotifications: () -> Unit,
     onDismissNotificationLocal: () -> Unit,
     onDismissNotificationOnPhone: () -> Unit,
+    onDismissNotificationByKey: (String) -> Unit,
     onReplyToNotification: (String, String) -> Unit,
     onOpenNotificationInSplit: (ControlPacket.CarNotification) -> Unit,
     commandOverlayVisible: Boolean,
@@ -360,15 +383,28 @@ private fun VideoCanvasContainer(
             )
         }
 
-        // Smart Incoming Notification Glass Pill (top-center, clear of right-edge dead zone)
+        // Flagship Automotive Notification Alert Card (top-center, clear of right-edge dead zone)
         CarNotificationBanner(
             notification = activeNotification,
             privacyMode = notificationPrivacyMode,
+            durationSec = notificationDurationSec,
             onDismissLocal = onDismissNotificationLocal,
             onDismissOnPhone = onDismissNotificationOnPhone,
             onReply = onReplyToNotification,
             onOpenInSplit = onOpenNotificationInSplit,
             modifier = Modifier.align(Alignment.TopCenter),
+        )
+
+        // Driver-friendly Recent Alerts Tray (opened from Taskbar Notification Bell)
+        CarNotificationDrawerOverlay(
+            visible = notificationDrawerVisible,
+            notifications = recentNotifications,
+            privacyMode = notificationPrivacyMode,
+            onDismiss = onDismissNotificationDrawer,
+            onClearAll = onClearAllNotifications,
+            onDismissSingleOnPhone = onDismissNotificationByKey,
+            onReply = onReplyToNotification,
+            onOpenInSplit = onOpenNotificationInSplit,
         )
 
         // Quick Command Overlay (opened via 3× native FYT Back)

@@ -52,7 +52,37 @@ class GlassShellDisplayService : IGlassShellService.Stub {
         runCatching {
             InputEvent::class.java.getMethod("setDisplayId", Int::class.javaPrimitiveType)
         }.onFailure {
-            Log.w(TAG, "InputEvent.setDisplayId unavailable: ${it.message}")
+            Log.e(TAG, "InputEvent.setDisplayId unavailable: ${it.message}")
+        }.getOrNull()
+    }
+
+    private val inputInjectorTarget: Pair<Any, Method>? by lazy {
+        resolveInputInjectorTarget()
+    }
+
+    @SuppressLint("PrivateApi")
+    private fun resolveInputInjectorTarget(): Pair<Any, Method>? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val globalTarget = runCatching {
+                val cls = Class.forName("android.hardware.input.InputManagerGlobal")
+                val instance = cls.getMethod("getInstance").invoke(null)
+                val inject = cls.getMethod("injectInputEvent", InputEvent::class.java, Int::class.javaPrimitiveType)
+                if (instance != null) instance to inject else null
+            }.getOrNull()
+            if (globalTarget != null) return globalTarget
+        }
+
+        return runCatching {
+            val im = shellContext?.getSystemService(InputManager::class.java)
+                ?: InputManager::class.java.getMethod("getInstance").invoke(null)
+            val inject = InputManager::class.java.getMethod(
+                "injectInputEvent",
+                InputEvent::class.java,
+                Int::class.javaPrimitiveType,
+            )
+            if (im != null) im to inject else null
+        }.onFailure {
+            Log.e(TAG, "Unable to resolve InputManager.injectInputEvent: ${it.message}")
         }.getOrNull()
     }
 
@@ -76,11 +106,14 @@ class GlassShellDisplayService : IGlassShellService.Stub {
                 return -1
             }
 
-            // IMPORTANT: NEVER set VIRTUAL_DISPLAY_FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS (1 << 9)!
-            // On OnePlus OxygenOS / ColorOS foldables, system decorations cause Android to spawn
-            // the phone's stock System Launcher onto our low-DPI VirtualDisplay, which corrupts
-            // launcher DPI scaling (tiny 2-col Discover) and can wipe home screen widgets/pages!
-            // Glass uses its own GlassCarHomeActivity + Receiver Taskbar, plus local IME policy.
+            // IMPORTANT:
+            // 1. NEVER set VIRTUAL_DISPLAY_FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS (1 << 9): on OnePlus
+            //    OxygenOS / ColorOS foldables, system decorations spawn the stock System Launcher
+            //    onto our low-DPI VirtualDisplay, corrupting launcher DPI and wiping widgets/pages.
+            // 2. NEVER set VIRTUAL_DISPLAY_FLAG_STEAL_TOP_FOCUS_DISABLED (1 << 16) or
+            //    VIRTUAL_DISPLAY_FLAG_OWN_FOCUS (1 << 14): on Android 16 / OxygenOS 16 they prevent
+            //    VirtualDisplay apps from gaining touch focus when Display 0 is active, causing
+            //    InputDispatcher to silently drop every injected touch event.
             val baseFull = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
                 FLAG_SUPPORTS_TOUCH or
@@ -91,39 +124,26 @@ class GlassShellDisplayService : IGlassShellService.Stub {
                 FLAG_ALWAYS_UNLOCKED or
                 FLAG_TOUCH_FEEDBACK_DISABLED
 
-            val flagTiers = buildList {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    // Tier 1 (API 34+): Independent per-display focus + never steal Display 0 top focus
-                    // Prevents Android 14-16 InputDispatcher from dropping virtual display touches
-                    // when Display 0 updates, dims/blackouts, or receives a notification.
-                    add(baseFull or FLAG_OWN_FOCUS or FLAG_STEAL_TOP_FOCUS_DISABLED)
-                    // Tier 2 (API 34+): Independent per-display focus without STEAL_TOP_FOCUS_DISABLED
-                    add(baseFull or FLAG_OWN_FOCUS)
-                }
+            val flagTiers = listOf(
+                // Tier 1: Proven full independent always-unlocked trusted automotive display (no sys decor)
+                baseFull,
 
-                // Tier 3: Full independent always-unlocked trusted automotive display (no system launcher!)
-                add(baseFull)
+                // Tier 2: Without ALWAYS_UNLOCKED (no system launcher)
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
+                    DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
+                    FLAG_SUPPORTS_TOUCH or
+                    FLAG_ROTATES_WITH_CONTENT or
+                    FLAG_DESTROY_CONTENT_ON_REMOVAL or
+                    FLAG_TRUSTED or
+                    FLAG_OWN_DISPLAY_GROUP,
 
-                // Tier 4: Without ALWAYS_UNLOCKED (no system launcher!)
-                add(
-                    DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
-                        DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
-                        FLAG_SUPPORTS_TOUCH or
-                        FLAG_ROTATES_WITH_CONTENT or
-                        FLAG_DESTROY_CONTENT_ON_REMOVAL or
-                        FLAG_TRUSTED or
-                        FLAG_OWN_DISPLAY_GROUP,
-                )
-
-                // Tier 5: Core trusted touch-capable virtual display
-                add(
-                    DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
-                        DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
-                        FLAG_SUPPORTS_TOUCH or
-                        FLAG_DESTROY_CONTENT_ON_REMOVAL or
-                        FLAG_TRUSTED,
-                )
-            }
+                // Tier 3: Core trusted touch-capable virtual display
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
+                    DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
+                    FLAG_SUPPORTS_TOUCH or
+                    FLAG_DESTROY_CONTENT_ON_REMOVAL or
+                    FLAG_TRUSTED,
+            )
 
             for ((index, flags) in flagTiers.withIndex()) {
                 try {
@@ -134,7 +154,7 @@ class GlassShellDisplayService : IGlassShellService.Stub {
                         applyLocalImePolicy(displayId)
                         Log.i(
                             TAG,
-                            "Created slot=$slot VirtualDisplay id=$displayId (${width}x$height @ ${dpi}dpi, tier=${index + 1}, ownFocus=${(flags and FLAG_OWN_FOCUS) != 0}, noSysDecor)",
+                            "Created slot=$slot VirtualDisplay id=$displayId (${width}x$height @ ${dpi}dpi, tier=${index + 1}, noSysDecor)",
                         )
                         return displayId
                     }
@@ -189,10 +209,16 @@ class GlassShellDisplayService : IGlassShellService.Stub {
 
     override fun injectMotionEventToDisplay(event: MotionEvent?, displayId: Int): Boolean {
         if (event == null || displayId <= 0) return false
+        val setDisplay = setDisplayIdMethod ?: return false
         return try {
             event.source = InputDevice.SOURCE_TOUCHSCREEN
-            setDisplayIdMethod?.invoke(event, displayId)
-            injectInputEventInternal(event)
+            setDisplay.invoke(event, displayId)
+            val mode = if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                INJECT_INPUT_EVENT_MODE_WAIT_FOR_RESULT
+            } else {
+                INJECT_INPUT_EVENT_MODE_ASYNC
+            }
+            injectInputEventInternal(event, mode)
         } catch (e: Exception) {
             Log.w(TAG, "injectMotionEventToDisplay($displayId) failed: ${e.message}")
             false
@@ -212,19 +238,14 @@ class GlassShellDisplayService : IGlassShellService.Stub {
         if (displayId <= 0 || pointerCount <= 0 || pointerIds == null || xs == null || ys == null) {
             return false
         }
+        val setDisplay = setDisplayIdMethod ?: return false
         val count = minOf(pointerCount, pointerIds.size, xs.size, ys.size, 16)
         if (count <= 0) return false
 
-        val now = SystemClock.uptimeMillis()
+        val now = maxOf(1L, SystemClock.uptimeMillis())
         val safeEventTime = eventTimeMs.coerceIn(1L, now)
         val safeDownTime = downTimeMs.coerceIn(1L, safeEventTime)
         val maskedAction = action and MotionEvent.ACTION_MASK
-        val isFullUpOrCancel = maskedAction == MotionEvent.ACTION_UP || maskedAction == MotionEvent.ACTION_CANCEL
-        val liftedIndex = if (maskedAction == MotionEvent.ACTION_POINTER_UP) {
-            (action and MotionEvent.ACTION_POINTER_INDEX_MASK) shr MotionEvent.ACTION_POINTER_INDEX_SHIFT
-        } else {
-            -1
-        }
 
         val props = Array(count) { i ->
             MotionEvent.PointerProperties().apply {
@@ -236,7 +257,7 @@ class GlassShellDisplayService : IGlassShellService.Stub {
             MotionEvent.PointerCoords().apply {
                 x = xs[i]
                 y = ys[i]
-                pressure = if (isFullUpOrCancel || i == liftedIndex) 0f else 1.0f
+                pressure = 1.0f
                 size = 1.0f
             }
         }
@@ -259,11 +280,19 @@ class GlassShellDisplayService : IGlassShellService.Stub {
         )
         return try {
             event.source = InputDevice.SOURCE_TOUCHSCREEN
-            setDisplayIdMethod?.invoke(event, displayId)
-            val ok = injectInputEventInternal(event)
+            setDisplay.invoke(event, displayId)
+            // Use WAIT_FOR_RESULT on ACTION_DOWN (<1ms routing check, never waits for app UI)
+            // so Touch:OK / Touch:BLOCKED reflects real InputDispatcher acceptance, and keep
+            // MOVE/UP/CANCEL ASYNC for zero-blocking 120 Hz drags.
+            val mode = if (maskedAction == MotionEvent.ACTION_DOWN) {
+                INJECT_INPUT_EVENT_MODE_WAIT_FOR_RESULT
+            } else {
+                INJECT_INPUT_EVENT_MODE_ASYNC
+            }
+            val ok = injectInputEventInternal(event, mode)
             if (!ok && (now - lastTouchWarnMs) >= TOUCH_WARN_THROTTLE_MS) {
                 lastTouchWarnMs = now
-                Log.w(TAG, "injectTouchPointers(display=$displayId, action=$maskedAction, count=$count) returned false")
+                Log.w(TAG, "injectTouchPointers(display=$displayId, action=$maskedAction, count=$count) rejected by InputDispatcher")
             }
             ok
         } catch (e: Exception) {
@@ -450,28 +479,15 @@ class GlassShellDisplayService : IGlassShellService.Stub {
     }
 
     @SuppressLint("PrivateApi")
-    private fun injectInputEventInternal(event: InputEvent): Boolean {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            val globalResult = runCatching {
-                val cls = Class.forName("android.hardware.input.InputManagerGlobal")
-                val instance = cls.getMethod("getInstance").invoke(null)
-                val inject = cls.getMethod("injectInputEvent", InputEvent::class.java, Int::class.javaPrimitiveType)
-                inject.invoke(instance, event, INJECT_INPUT_EVENT_MODE_ASYNC) as Boolean
-            }.getOrNull()
-            if (globalResult != null) return globalResult
-        }
-
+    private fun injectInputEventInternal(
+        event: InputEvent,
+        mode: Int = INJECT_INPUT_EVENT_MODE_ASYNC,
+    ): Boolean {
+        val target = inputInjectorTarget ?: return false
         return runCatching {
-            val im = shellContext?.getSystemService(InputManager::class.java)
-                ?: InputManager::class.java.getMethod("getInstance").invoke(null)
-            val inject = InputManager::class.java.getMethod(
-                "injectInputEvent",
-                InputEvent::class.java,
-                Int::class.javaPrimitiveType,
-            )
-            inject.invoke(im, event, INJECT_INPUT_EVENT_MODE_ASYNC) as Boolean
+            target.second.invoke(target.first, event, mode) as Boolean
         }.onFailure {
-            Log.e(TAG, "injectInputEventInternal failed: ${it.message}")
+            Log.e(TAG, "injectInputEventInternal(mode=$mode) failed: ${it.message}")
         }.getOrDefault(false)
     }
 
@@ -514,6 +530,7 @@ class GlassShellDisplayService : IGlassShellService.Stub {
         private const val TAG = "GlassShellDisplaySvc"
         private const val SHELL_PACKAGE = "com.android.shell"
         private const val INJECT_INPUT_EVENT_MODE_ASYNC = 0
+        private const val INJECT_INPUT_EVENT_MODE_WAIT_FOR_RESULT = 1
 
         private const val FLAG_SUPPORTS_TOUCH = 1 shl 6
         private const val FLAG_ROTATES_WITH_CONTENT = 1 shl 7
@@ -522,8 +539,6 @@ class GlassShellDisplayService : IGlassShellService.Stub {
         private const val FLAG_OWN_DISPLAY_GROUP = 1 shl 11
         private const val FLAG_ALWAYS_UNLOCKED = 1 shl 12
         private const val FLAG_TOUCH_FEEDBACK_DISABLED = 1 shl 13
-        private const val FLAG_OWN_FOCUS = 1 shl 14
-        private const val FLAG_STEAL_TOP_FOCUS_DISABLED = 1 shl 16
         private const val DISPLAY_IME_POLICY_LOCAL = 0
         private const val TOUCH_WARN_THROTTLE_MS = 1_000L
     }

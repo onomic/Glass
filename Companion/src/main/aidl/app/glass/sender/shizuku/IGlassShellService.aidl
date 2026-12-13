@@ -10,10 +10,10 @@ interface IGlassShellService {
     void releaseAllDisplays();
     int getSlotDisplayId(int slot);
     boolean injectMotionEventToDisplay(in MotionEvent event, int displayId);
-    boolean injectTouchPointers(int action, long downTimeMs, long eventTimeMs, int pointerCount, in int[] pointerIds, in float[] xs, in float[] ys, int displayId);
     boolean injectKeyAction(int keyCode, int displayId);
     boolean injectGlobalKeyEvent(int keyCode);
     boolean triggerVoiceAssistant();
     boolean launchActivityOnDisplay(String packageName, String className, int displayId, boolean multipleTask);
     void destroy();
+    boolean injectTouchPointers(int action, long downTimeMs, long eventTimeMs, int pointerCount, in int[] pointerIds, in float[] xs, in float[] ys, int displayId);
 }

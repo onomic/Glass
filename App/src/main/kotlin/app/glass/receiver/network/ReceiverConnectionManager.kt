@@ -55,6 +55,8 @@ data class ReceiverUiState(
     val mediaState: ControlPacket.MediaState = ControlPacket.MediaState(),
     val dockApps: List<DockAppEntry> = emptyList(),
     val activeNotification: ControlPacket.CarNotification? = null,
+    val recentNotifications: List<ControlPacket.CarNotification> = emptyList(),
+    val unreadNotificationCount: Int = 0,
     val lastFeedbackMessage: String? = null,
 ) {
     val isVideoStreaming: Boolean
@@ -85,6 +87,8 @@ class ReceiverConnectionManager(context: Context) {
     private val _mediaState = MutableStateFlow(ControlPacket.MediaState())
     private val _dockApps = MutableStateFlow<List<DockAppEntry>>(emptyList())
     private val _activeNotification = MutableStateFlow<ControlPacket.CarNotification?>(null)
+    private val _recentNotifications = MutableStateFlow<List<ControlPacket.CarNotification>>(emptyList())
+    private val _unreadNotificationKeys = MutableStateFlow<Set<String>>(emptySet())
     private val _feedbackMessage = MutableStateFlow<String?>(null)
     private val _uiVisible = MutableStateFlow(true)
 
@@ -154,19 +158,30 @@ class ReceiverConnectionManager(context: Context) {
                 _mediaState,
                 _dockApps,
                 _activeNotification,
+                _recentNotifications,
+                _unreadNotificationKeys,
                 _feedbackMessage,
             ) { values ->
                 @Suppress("UNCHECKED_CAST")
+                val discovered = values[3] as List<DiscoveredSender>
+                @Suppress("UNCHECKED_CAST")
+                val dockApps = values[6] as List<DockAppEntry>
+                @Suppress("UNCHECKED_CAST")
+                val recent = values[8] as List<ControlPacket.CarNotification>
+                @Suppress("UNCHECKED_CAST")
+                val unreadKeys = values[9] as Set<String>
                 ReceiverUiState(
                     linkState = values[0] as ReceiverLinkState,
                     settings = values[1] as ReceiverSettings,
                     gatewaySnapshot = values[2] as NetworkGatewaySnapshot,
-                    discoveredSenders = values[3] as List<DiscoveredSender>,
+                    discoveredSenders = discovered,
                     videoTelemetry = values[4] as VideoTelemetry,
                     mediaState = values[5] as ControlPacket.MediaState,
-                    dockApps = values[6] as List<DockAppEntry>,
+                    dockApps = dockApps,
                     activeNotification = values[7] as ControlPacket.CarNotification?,
-                    lastFeedbackMessage = values[8] as String?,
+                    recentNotifications = recent,
+                    unreadNotificationCount = recent.count { it.key in unreadKeys },
+                    lastFeedbackMessage = values[10] as String?,
                 )
             }.collect { combined ->
                 _uiState.value = combined
@@ -305,6 +320,8 @@ class ReceiverConnectionManager(context: Context) {
         _linkState.value = ReceiverLinkState.Idle
         _mediaState.value = ControlPacket.MediaState()
         _activeNotification.value = null
+        _recentNotifications.value = emptyList()
+        _unreadNotificationKeys.value = emptySet()
         _feedbackMessage.value = null
     }
 
@@ -346,6 +363,8 @@ class ReceiverConnectionManager(context: Context) {
         preferences.setShowNotifications(enabled)
         if (!enabled) {
             _activeNotification.value = null
+            _recentNotifications.value = emptyList()
+            _unreadNotificationKeys.value = emptySet()
         }
     }
 
@@ -353,14 +372,59 @@ class ReceiverConnectionManager(context: Context) {
         preferences.setNotificationPrivacyMode(enabled)
     }
 
+    fun setNotificationDurationSec(seconds: Int) {
+        preferences.setNotificationDurationSec(seconds)
+    }
+
+    fun markRecentNotificationsRead() {
+        _unreadNotificationKeys.value = emptySet()
+    }
+
+    fun clearAllRecentNotifications(cancelOnPhone: Boolean) {
+        val snapshot = _recentNotifications.value
+        _activeNotification.value = null
+        _recentNotifications.value = emptyList()
+        _unreadNotificationKeys.value = emptySet()
+        if (cancelOnPhone && snapshot.isNotEmpty()) {
+            scope.launch {
+                snapshot.forEach { notif ->
+                    controlClient.send(
+                        ControlPacket.NotificationAction(
+                            notificationKey = notif.key,
+                            action = NotificationActionType.DISMISS,
+                        )
+                    )
+                }
+            }
+        }
+    }
+
     fun dismissNotification(cancelOnPhone: Boolean) {
         val current = _activeNotification.value
         _activeNotification.value = null
         if (cancelOnPhone && current != null) {
+            removeNotificationFromHistory(current.key)
             scope.launch {
                 controlClient.send(
                     ControlPacket.NotificationAction(
                         notificationKey = current.key,
+                        action = NotificationActionType.DISMISS,
+                    )
+                )
+            }
+        }
+    }
+
+    fun dismissNotificationByKey(notificationKey: String, cancelOnPhone: Boolean) {
+        if (_activeNotification.value?.key == notificationKey) {
+            _activeNotification.value = null
+        }
+        removeNotificationFromHistory(notificationKey)
+        if (cancelOnPhone) {
+            scope.launch {
+                controlClient.send(
+                    ControlPacket.NotificationAction(
+                        notificationKey = notificationKey,
                         action = NotificationActionType.DISMISS,
                     )
                 )
@@ -374,6 +438,7 @@ class ReceiverConnectionManager(context: Context) {
         if (_activeNotification.value?.key == notificationKey) {
             _activeNotification.value = null
         }
+        removeNotificationFromHistory(notificationKey)
         scope.launch {
             controlClient.send(
                 ControlPacket.NotificationAction(
@@ -389,6 +454,7 @@ class ReceiverConnectionManager(context: Context) {
         if (_activeNotification.value?.key == notification.key) {
             _activeNotification.value = null
         }
+        removeNotificationFromHistory(notification.key)
         scope.launch {
             val currentMode = preferences.settings.value.carLayoutMode
             if (!currentMode.isSplit) {
@@ -409,6 +475,20 @@ class ReceiverConnectionManager(context: Context) {
                 )
             )
         }
+    }
+
+    private fun recordIncomingNotification(notif: ControlPacket.CarNotification) {
+        _activeNotification.value = notif
+        val filtered = _recentNotifications.value.filterNot { it.key == notif.key }
+        val updated = (listOf(notif) + filtered).take(MAX_RECENT_NOTIFICATIONS)
+        _recentNotifications.value = updated
+        val validKeys = updated.map { it.key }.toSet()
+        _unreadNotificationKeys.value = (_unreadNotificationKeys.value + notif.key).intersect(validKeys)
+    }
+
+    private fun removeNotificationFromHistory(key: String) {
+        _recentNotifications.value = _recentNotifications.value.filterNot { it.key == key }
+        _unreadNotificationKeys.value = _unreadNotificationKeys.value - key
     }
 
     fun setCarLayoutMode(mode: CarLayoutMode) {
@@ -616,13 +696,14 @@ class ReceiverConnectionManager(context: Context) {
                             },
                             onCarNotification = { notif ->
                                 if (preferences.settings.value.showNotifications) {
-                                    _activeNotification.value = notif
+                                    recordIncomingNotification(notif)
                                 }
                             },
                             onCarNotificationDismiss = { dismiss ->
                                 if (_activeNotification.value?.key == dismiss.key) {
                                     _activeNotification.value = null
                                 }
+                                removeNotificationFromHistory(dismiss.key)
                             },
                         )
                     } catch (e: CancellationException) {
@@ -744,5 +825,6 @@ class ReceiverConnectionManager(context: Context) {
         private const val BACKOFF_STEP_MS = 1_000L
         private const val MAX_BACKOFF_MS = 3_000L
         private const val MAX_TOUCH_QUEUE_SIZE = 256
+        private const val MAX_RECENT_NOTIFICATIONS = 10
     }
 }

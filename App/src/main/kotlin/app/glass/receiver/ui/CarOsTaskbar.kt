@@ -16,6 +16,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -86,6 +87,9 @@ fun CarOsTaskbar(
     carLayoutMode: CarLayoutMode,
     mediaState: ControlPacket.MediaState,
     dockApps: List<DockAppEntry>,
+    unreadNotificationCount: Int,
+    hasRecentNotifications: Boolean,
+    onOpenNotifications: () -> Unit,
     onNavAction: (NavAction) -> Unit,
     onMediaAction: (MediaAction) -> Unit,
     onTriggerAssistant: () -> Unit,
@@ -126,6 +130,9 @@ fun CarOsTaskbar(
             mediaState = mediaState,
             artworkBitmap = artworkBitmap,
             dockApps = decodedDockApps,
+            unreadNotificationCount = unreadNotificationCount,
+            hasRecentNotifications = hasRecentNotifications,
+            onOpenNotifications = onOpenNotifications,
             onAppsClick = { onNavAction(NavAction.HOME) },
             onDockAppTap = { pkg -> onLaunchApp(TargetPane.ACTIVE, pkg) },
             onDockAppLongPress = { pkg -> onLaunchApp(TargetPane.SECONDARY, pkg) },
@@ -143,6 +150,9 @@ fun CarOsTaskbar(
             mediaState = mediaState,
             artworkBitmap = artworkBitmap,
             dockApps = decodedDockApps,
+            unreadNotificationCount = unreadNotificationCount,
+            hasRecentNotifications = hasRecentNotifications,
+            onOpenNotifications = onOpenNotifications,
             onAppsClick = { onNavAction(NavAction.HOME) },
             onDockAppTap = { pkg -> onLaunchApp(TargetPane.ACTIVE, pkg) },
             onDockAppLongPress = { pkg -> onLaunchApp(TargetPane.SECONDARY, pkg) },
@@ -162,6 +172,9 @@ private fun BottomCarTaskbar(
     mediaState: ControlPacket.MediaState,
     artworkBitmap: ImageBitmap?,
     dockApps: List<Pair<DockAppEntry, ImageBitmap?>>,
+    unreadNotificationCount: Int,
+    hasRecentNotifications: Boolean,
+    onOpenNotifications: () -> Unit,
     onAppsClick: () -> Unit,
     onDockAppTap: (String) -> Unit,
     onDockAppLongPress: (String) -> Unit,
@@ -197,72 +210,83 @@ private fun BottomCarTaskbar(
                 ),
         )
 
-        Row(
-            modifier = Modifier
-                .fillMaxSize()
-                // Keep a 36dp dead-zone safety margin on the right edge for Subaru touch reliability
-                .padding(start = 12.dp, end = 36.dp, top = 8.dp, bottom = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            // 1. Settings & Clock compact cluster on the far LEFT (easy driver reach, zero dead zone!)
-            TaskbarClockSettingsPill(
-                clockText = clockText,
-                onClick = onOpenSettings,
-            )
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val maxDockShortcuts = if (maxWidth >= 600.dp) 2 else 1
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    // Keep a 36dp dead-zone safety margin on the right edge for Subaru touch reliability
+                    .padding(start = 12.dp, end = 36.dp, top = 8.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                // 1. Settings & Clock compact cluster on the far LEFT (easy driver reach, zero dead zone!)
+                TaskbarClockSettingsPill(
+                    clockText = clockText,
+                    onClick = onOpenSettings,
+                )
 
-            // 2. Apps Grid launcher button (3×3 Coolwalk / CarPlay icon)
-            TaskbarIconButton(
-                icon = GlassIcons.AppsGrid,
-                contentDescription = "Apps",
-                tint = GlassColors.TextPrimary,
-                accent = false,
-                size = 52.dp,
-                onClick = onAppsClick,
-            )
+                // 2. Apps Grid launcher button (3×3 Coolwalk / CarPlay icon)
+                TaskbarIconButton(
+                    icon = GlassIcons.AppsGrid,
+                    contentDescription = "Apps",
+                    tint = GlassColors.TextPrimary,
+                    accent = false,
+                    size = 52.dp,
+                    onClick = onAppsClick,
+                )
 
-            // 3. Up to 2 live pinned app shortcuts in bottom mode (tap = open, long-press = open in split!)
-            dockApps.take(2).forEach { (entry, bmp) ->
-                DockAppShortcutButton(
-                    entry = entry,
-                    iconBitmap = bmp,
-                    size = 50.dp,
-                    onTap = { onDockAppTap(entry.packageName) },
-                    onLongPress = { onDockAppLongPress(entry.packageName) },
+                // 3. Live pinned app shortcuts (tap = open, long-press = open in split!)
+                dockApps.take(maxDockShortcuts).forEach { (entry, bmp) ->
+                    DockAppShortcutButton(
+                        entry = entry,
+                        iconBitmap = bmp,
+                        size = 50.dp,
+                        onTap = { onDockAppTap(entry.packageName) },
+                        onLongPress = { onDockAppLongPress(entry.packageName) },
+                    )
+                }
+
+                // 4. Hero Live Now Playing Music Widget (expands cleanly across center)
+                BottomNowPlayingWidget(
+                    mediaState = mediaState,
+                    artworkBitmap = artworkBitmap,
+                    onWidgetTap = onMusicWidgetTap,
+                    onPlayPause = { onMediaAction(MediaAction.PLAY_PAUSE) },
+                    onNext = { onMediaAction(MediaAction.NEXT) },
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight(),
+                )
+
+                // 5. Recent Alerts Bell with live unread cyan badge
+                TaskbarNotificationBellButton(
+                    unreadCount = unreadNotificationCount,
+                    hasRecent = hasRecentNotifications,
+                    size = 48.dp,
+                    onClick = onOpenNotifications,
+                )
+
+                // 6. Split Layout quick button
+                TaskbarIconButton(
+                    icon = if (carLayoutMode.isVerticalSplit) GlassIcons.SplitStacked else GlassIcons.SplitScreen,
+                    contentDescription = "Split layout",
+                    tint = if (carLayoutMode.isSplit) GlassColors.Accent else GlassColors.TextPrimary,
+                    accent = carLayoutMode.isSplit,
+                    size = 48.dp,
+                    onClick = onCycleLayoutMode,
+                )
+
+                // 7. Voice Assistant quick button
+                TaskbarIconButton(
+                    icon = GlassIcons.Mic,
+                    contentDescription = "Voice Assistant",
+                    tint = GlassColors.Accent,
+                    accent = false,
+                    size = 48.dp,
+                    onClick = onTriggerAssistant,
                 )
             }
-
-            // 4. Hero Live Now Playing Music Widget (expands cleanly across center)
-            BottomNowPlayingWidget(
-                mediaState = mediaState,
-                artworkBitmap = artworkBitmap,
-                onWidgetTap = onMusicWidgetTap,
-                onPlayPause = { onMediaAction(MediaAction.PLAY_PAUSE) },
-                onNext = { onMediaAction(MediaAction.NEXT) },
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxHeight(),
-            )
-
-            // 5. Split Layout quick button
-            TaskbarIconButton(
-                icon = if (carLayoutMode.isVerticalSplit) GlassIcons.SplitStacked else GlassIcons.SplitScreen,
-                contentDescription = "Split layout",
-                tint = if (carLayoutMode.isSplit) GlassColors.Accent else GlassColors.TextPrimary,
-                accent = carLayoutMode.isSplit,
-                size = 48.dp,
-                onClick = onCycleLayoutMode,
-            )
-
-            // 6. Voice Assistant quick button
-            TaskbarIconButton(
-                icon = GlassIcons.Mic,
-                contentDescription = "Voice Assistant",
-                tint = GlassColors.Accent,
-                accent = false,
-                size = 48.dp,
-                onClick = onTriggerAssistant,
-            )
         }
     }
 }
@@ -275,6 +299,9 @@ private fun SideCarTaskbar(
     mediaState: ControlPacket.MediaState,
     artworkBitmap: ImageBitmap?,
     dockApps: List<Pair<DockAppEntry, ImageBitmap?>>,
+    unreadNotificationCount: Int,
+    hasRecentNotifications: Boolean,
+    onOpenNotifications: () -> Unit,
     onAppsClick: () -> Unit,
     onDockAppTap: (String) -> Unit,
     onDockAppLongPress: (String) -> Unit,
@@ -366,7 +393,7 @@ private fun SideCarTaskbar(
                 )
             }
 
-            // Middle: Compact Now Playing Art Card + 3 Dock Apps
+            // Middle: Compact Now Playing Art Card + 2 Dock Apps
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -378,28 +405,35 @@ private fun SideCarTaskbar(
                     onPlayPause = { onMediaAction(MediaAction.PLAY_PAUSE) },
                 )
 
-                dockApps.take(3).forEach { (entry, bmp) ->
+                dockApps.take(2).forEach { (entry, bmp) ->
                     DockAppShortcutButton(
                         entry = entry,
                         iconBitmap = bmp,
-                        size = 52.dp,
+                        size = 50.dp,
                         onTap = { onDockAppTap(entry.packageName) },
                         onLongPress = { onDockAppLongPress(entry.packageName) },
                     )
                 }
             }
 
-            // Bottom: Split Toggle + Voice Assistant
+            // Bottom: Alerts Bell + Split Toggle + Voice Assistant
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(9.dp),
             ) {
+                TaskbarNotificationBellButton(
+                    unreadCount = unreadNotificationCount,
+                    hasRecent = hasRecentNotifications,
+                    size = 50.dp,
+                    onClick = onOpenNotifications,
+                )
+
                 TaskbarIconButton(
                     icon = if (carLayoutMode.isVerticalSplit) GlassIcons.SplitStacked else GlassIcons.SplitScreen,
                     contentDescription = "Split Layout",
                     tint = if (carLayoutMode.isSplit) GlassColors.Accent else GlassColors.TextPrimary,
                     accent = carLayoutMode.isSplit,
-                    size = 52.dp,
+                    size = 50.dp,
                     onClick = onCycleLayoutMode,
                 )
 
@@ -408,7 +442,7 @@ private fun SideCarTaskbar(
                     contentDescription = "Voice Assistant",
                     tint = GlassColors.Accent,
                     accent = false,
-                    size = 52.dp,
+                    size = 50.dp,
                     onClick = onTriggerAssistant,
                 )
             }
@@ -720,6 +754,73 @@ private fun TaskbarClockSettingsPill(
                 ),
                 color = GlassColors.TextPrimary,
                 maxLines = 1,
+            )
+        }
+    }
+}
+
+@Composable
+private fun TaskbarNotificationBellButton(
+    unreadCount: Int,
+    hasRecent: Boolean,
+    size: Dp,
+    onClick: () -> Unit,
+) {
+    val highlight = unreadCount > 0
+    Box(modifier = Modifier.size(size)) {
+        Surface(
+            modifier = Modifier.fillMaxSize(),
+            shape = RoundedCornerShape(16.dp),
+            color = if (highlight) GlassColors.AccentSoft else TaskbarCardBg,
+            border = BorderStroke(
+                width = 1.dp,
+                color = if (highlight) GlassColors.Accent.copy(alpha = 0.72f) else TaskbarBorder,
+            ),
+            onClick = onClick,
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = GlassIcons.Notifications,
+                    contentDescription = "Recent alerts",
+                    tint = when {
+                        highlight -> GlassColors.Accent
+                        hasRecent -> GlassColors.TextPrimary
+                        else -> GlassColors.TextSecondary
+                    },
+                    modifier = Modifier.size(21.dp),
+                )
+            }
+        }
+
+        if (unreadCount > 0) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(2.dp)
+                    .size(19.dp)
+                    .clip(CircleShape)
+                    .background(GlassColors.Accent)
+                    .border(1.5.dp, TaskbarSurfaceBg, CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = if (unreadCount > 9) "9+" else unreadCount.toString(),
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                    ),
+                    color = Color(0xFF031420),
+                    maxLines = 1,
+                )
+            }
+        } else if (hasRecent) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(6.dp)
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(GlassColors.Accent.copy(alpha = 0.7f)),
             )
         }
     }

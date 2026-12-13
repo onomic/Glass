@@ -64,6 +64,7 @@ import app.glass.protocol.ControlPacket
 import app.glass.protocol.NavAction
 import app.glass.protocol.QualityPreset
 import app.glass.protocol.StreamState
+import app.glass.receiver.data.NOTIFICATION_DURATION_STAY
 import app.glass.receiver.data.SWC_KEY_DISABLED
 import app.glass.receiver.data.TaskbarPosition
 import app.glass.receiver.data.swcKeyDisplayName
@@ -89,6 +90,7 @@ fun ReceiverDashboardScreen(
     onToggleStatsHud: (Boolean) -> Unit,
     onToggleShowNotifications: (Boolean) -> Unit,
     onToggleNotificationPrivacyMode: (Boolean) -> Unit,
+    onSetNotificationDurationSec: (Int) -> Unit,
     onDismissNotificationLocal: () -> Unit,
     onDismissNotificationOnPhone: () -> Unit,
     onReplyToNotification: (String, String) -> Unit,
@@ -272,10 +274,11 @@ fun ReceiverDashboardScreen(
             }
         }
 
-        // Smart Incoming Notification Glass Pill (visible even before stream starts)
+        // Flagship Automotive Notification Alert Card (visible even before stream starts)
         CarNotificationBanner(
             notification = uiState.activeNotification,
             privacyMode = uiState.settings.notificationPrivacyMode,
+            durationSec = uiState.settings.notificationDurationSec,
             onDismissLocal = onDismissNotificationLocal,
             onDismissOnPhone = onDismissNotificationOnPhone,
             onReply = onReplyToNotification,
@@ -306,6 +309,8 @@ fun ReceiverDashboardScreen(
             onToggleShowNotifications = onToggleShowNotifications,
             notificationPrivacyMode = uiState.settings.notificationPrivacyMode,
             onToggleNotificationPrivacyMode = onToggleNotificationPrivacyMode,
+            notificationDurationSec = uiState.settings.notificationDurationSec,
+            onSetNotificationDurationSec = onSetNotificationDurationSec,
             autoConnect = uiState.settings.autoConnect,
             onToggleAutoConnect = onToggleAutoConnect,
             showStatsHud = uiState.settings.showStatsHud,
@@ -785,6 +790,8 @@ internal fun ReceiverSettingsSheet(
     onToggleShowNotifications: (Boolean) -> Unit,
     notificationPrivacyMode: Boolean,
     onToggleNotificationPrivacyMode: (Boolean) -> Unit,
+    notificationDurationSec: Int,
+    onSetNotificationDurationSec: (Int) -> Unit,
     autoConnect: Boolean,
     onToggleAutoConnect: (Boolean) -> Unit,
     showStatsHud: Boolean,
@@ -1013,17 +1020,55 @@ internal fun ReceiverSettingsSheet(
                     Column(modifier = Modifier.fillMaxWidth()) {
                         SettingsToggleRow(
                             title = "Incoming Notifications",
-                            subtitle = "Show floating Glass Pill banners for messages with quick replies & read-aloud",
+                            subtitle = "Large automotive alert cards with Listen, Quick Replies, and Unread Tray",
                             checked = showNotifications,
                             onCheckedChange = onToggleShowNotifications,
                         )
                         HorizontalDivider(color = GlassColors.Hairline)
                         SettingsToggleRow(
                             title = "Passenger Privacy Mode",
-                            subtitle = "Hide message body until you tap the notification pill",
+                            subtitle = "Hide message body until you tap the alert card",
                             checked = notificationPrivacyMode,
                             onCheckedChange = onToggleNotificationPrivacyMode,
                         )
+                        HorizontalDivider(color = GlassColors.Hairline)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 18.dp, vertical = 14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Column {
+                                Text(
+                                    text = "Alert Display Time",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = GlassColors.TextPrimary,
+                                )
+                                Text(
+                                    text = "Auto-pauses when tapped or reading aloud · Missed alerts stay in taskbar tray",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = GlassColors.TextSecondary,
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                listOf(
+                                    12 to "12s",
+                                    18 to "18s",
+                                    25 to "25s",
+                                    NOTIFICATION_DURATION_STAY to "Stay",
+                                ).forEach { (sec, label) ->
+                                    LayoutOptionButton(
+                                        label = label,
+                                        selected = notificationDurationSec == sec,
+                                        onClick = { onSetNotificationDurationSec(sec) },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }

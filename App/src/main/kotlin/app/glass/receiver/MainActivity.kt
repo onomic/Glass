@@ -58,6 +58,7 @@ class MainActivity : ComponentActivity() {
 
             var showStreamSettingsSheet by rememberSaveable { mutableStateOf(false) }
             var showCommandOverlay by rememberSaveable { mutableStateOf(false) }
+            var showNotificationDrawer by rememberSaveable { mutableStateOf(false) }
             val recentBackPressTimes = remember { ArrayDeque<Long>(4) }
 
             val connected = uiState.linkState as? ReceiverLinkState.Connected
@@ -70,6 +71,7 @@ class MainActivity : ComponentActivity() {
                     window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     showStreamSettingsSheet = false
                     showCommandOverlay = false
+                    showNotificationDrawer = false
                     recentBackPressTimes.clear()
                 }
             }
@@ -83,6 +85,7 @@ class MainActivity : ComponentActivity() {
                         steeringWheelController.cancelLearning()
                         showStreamSettingsSheet = false
                     }
+                    showNotificationDrawer -> showNotificationDrawer = false
                     showCommandOverlay -> showCommandOverlay = false
                     else -> {
                         val now = SystemClock.elapsedRealtime()
@@ -114,9 +117,29 @@ class MainActivity : ComponentActivity() {
                         mediaState = uiState.mediaState,
                         dockApps = uiState.dockApps,
                         activeNotification = uiState.activeNotification,
+                        recentNotifications = uiState.recentNotifications,
+                        unreadNotificationCount = uiState.unreadNotificationCount,
                         notificationPrivacyMode = uiState.settings.notificationPrivacyMode,
+                        notificationDurationSec = uiState.settings.notificationDurationSec,
+                        notificationDrawerVisible = showNotificationDrawer,
+                        onOpenNotificationDrawer = {
+                            val nextOpen = !showNotificationDrawer
+                            if (nextOpen) {
+                                connectionManager.dismissNotification(cancelOnPhone = false)
+                                connectionManager.markRecentNotificationsRead()
+                            }
+                            showNotificationDrawer = nextOpen
+                        },
+                        onDismissNotificationDrawer = { showNotificationDrawer = false },
+                        onClearAllNotifications = {
+                            connectionManager.clearAllRecentNotifications(cancelOnPhone = true)
+                            showNotificationDrawer = false
+                        },
                         onDismissNotificationLocal = { connectionManager.dismissNotification(cancelOnPhone = false) },
                         onDismissNotificationOnPhone = { connectionManager.dismissNotification(cancelOnPhone = true) },
+                        onDismissNotificationByKey = { key ->
+                            connectionManager.dismissNotificationByKey(key, cancelOnPhone = true)
+                        },
                         onReplyToNotification = { key, text -> connectionManager.replyToNotification(key, text) },
                         onOpenNotificationInSplit = { notif -> connectionManager.openNotificationInSplit(notif) },
                         commandOverlayVisible = showCommandOverlay,
@@ -196,6 +219,8 @@ class MainActivity : ComponentActivity() {
                             onToggleShowNotifications = { connectionManager.setShowNotifications(it) },
                             notificationPrivacyMode = uiState.settings.notificationPrivacyMode,
                             onToggleNotificationPrivacyMode = { connectionManager.setNotificationPrivacyMode(it) },
+                            notificationDurationSec = uiState.settings.notificationDurationSec,
+                            onSetNotificationDurationSec = { connectionManager.setNotificationDurationSec(it) },
                             autoConnect = uiState.settings.autoConnect,
                             onToggleAutoConnect = { connectionManager.setAutoConnect(it) },
                             showStatsHud = uiState.settings.showStatsHud,
@@ -225,6 +250,7 @@ class MainActivity : ComponentActivity() {
                         onToggleStatsHud = { connectionManager.setShowStatsHud(it) },
                         onToggleShowNotifications = { connectionManager.setShowNotifications(it) },
                         onToggleNotificationPrivacyMode = { connectionManager.setNotificationPrivacyMode(it) },
+                        onSetNotificationDurationSec = { connectionManager.setNotificationDurationSec(it) },
                         onDismissNotificationLocal = { connectionManager.dismissNotification(cancelOnPhone = false) },
                         onDismissNotificationOnPhone = { connectionManager.dismissNotification(cancelOnPhone = true) },
                         onReplyToNotification = { key, text -> connectionManager.replyToNotification(key, text) },
