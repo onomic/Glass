@@ -16,6 +16,9 @@ enum class ControlPacketType(val wireId: Byte) {
     TRIGGER_ASSISTANT(0x13),
     LAUNCH_APP(0x14),
     NOTIFICATION_ACTION(0x15),
+    CANCEL_ASSISTANT(0x16),
+    VOICE_SESSION_CONTROL(0x17),
+    PIP_COMMAND(0x18),
     REQUEST_KEYFRAME(0x20),
     SESSION_CONFIG(0x21),
     LAYOUT_CONFIG(0x22),
@@ -26,7 +29,10 @@ enum class ControlPacketType(val wireId: Byte) {
     MEDIA_STATE(0x41),
     DOCK_APPS(0x42),
     CAR_NOTIFICATION(0x43),
-    CAR_NOTIFICATION_DISMISS(0x44);
+    CAR_NOTIFICATION_DISMISS(0x44),
+    ASSISTANT_STATE(0x45),
+    VOICE_TRANSCRIPT(0x46),
+    PIP_STATE(0x47);
 
     companion object {
         fun fromWireId(id: Byte): ControlPacketType =
@@ -108,6 +114,76 @@ enum class NotificationActionType(val wireId: Byte) {
         fun fromWireId(id: Byte): NotificationActionType =
             entries.firstOrNull { it.wireId == id }
                 ?: throw ProtocolException("Unknown notification action type: $id")
+    }
+}
+
+enum class AssistantPhase(val wireId: Byte) {
+    IDLE(0x00),
+    LISTENING(0x01),
+    THINKING(0x02),
+    SPEAKING(0x03);
+
+    val isActive: Boolean get() = this != IDLE
+
+    companion object {
+        fun fromWireId(id: Byte): AssistantPhase =
+            entries.firstOrNull { it.wireId == id }
+                ?: throw ProtocolException("Unknown assistant phase: $id")
+    }
+}
+
+enum class VoiceSessionMode(val wireId: Byte) {
+    ASSISTANT(0x01),
+    NOTIFICATION_REPLY(0x02);
+
+    companion object {
+        fun fromWireId(id: Byte): VoiceSessionMode =
+            entries.firstOrNull { it.wireId == id }
+                ?: throw ProtocolException("Unknown voice session mode: $id")
+    }
+}
+
+enum class VoiceTranscriptError(val wireId: Byte) {
+    NONE(0x00),
+    NO_MATCH(0x01),
+    UNAVAILABLE(0x02);
+
+    companion object {
+        fun fromWireId(id: Byte): VoiceTranscriptError =
+            entries.firstOrNull { it.wireId == id } ?: UNAVAILABLE
+    }
+}
+
+enum class PipCorner(val wireId: Byte, val label: String) {
+    TOP_LEFT(0x00, "Top Left"),
+    TOP_RIGHT(0x01, "Top Right"),
+    BOTTOM_LEFT(0x02, "Bottom Left"),
+    BOTTOM_RIGHT(0x03, "Bottom Right");
+
+    val isTop: Boolean get() = this == TOP_LEFT || this == TOP_RIGHT
+    val isRight: Boolean get() = this == TOP_RIGHT || this == BOTTOM_RIGHT
+
+    companion object {
+        fun fromWireId(id: Byte): PipCorner =
+            entries.firstOrNull { it.wireId == id }
+                ?: throw ProtocolException("Unknown PiP corner: $id")
+    }
+}
+
+enum class PipAction(val wireId: Byte) {
+    FLOAT_ACTIVE_PANE(0x00),
+    FLOAT_PRIMARY(0x01),
+    FLOAT_SECONDARY(0x02),
+    SET_CORNER(0x03),
+    DOCK_FULL(0x04),
+    DOCK_PRIMARY(0x05),
+    DOCK_SECONDARY(0x06),
+    CLOSE(0x07);
+
+    companion object {
+        fun fromWireId(id: Byte): PipAction =
+            entries.firstOrNull { it.wireId == id }
+                ?: throw ProtocolException("Unknown PiP action: $id")
     }
 }
 
@@ -258,6 +334,25 @@ sealed class ControlPacket {
         val replyText: String = "",
     ) : ControlPacket() {
         override val packetType: ControlPacketType = ControlPacketType.NOTIFICATION_ACTION
+    }
+
+    data object CancelAssistant : ControlPacket() {
+        override val packetType: ControlPacketType = ControlPacketType.CANCEL_ASSISTANT
+    }
+
+    data class VoiceSessionControl(
+        val mode: VoiceSessionMode,
+        val active: Boolean,
+        val targetKey: String = "",
+    ) : ControlPacket() {
+        override val packetType: ControlPacketType = ControlPacketType.VOICE_SESSION_CONTROL
+    }
+
+    data class PipCommand(
+        val action: PipAction,
+        val corner: PipCorner = PipCorner.BOTTOM_LEFT,
+    ) : ControlPacket() {
+        override val packetType: ControlPacketType = ControlPacketType.PIP_COMMAND
     }
 
     data object RequestKeyframe : ControlPacket() {
@@ -413,6 +508,32 @@ sealed class ControlPacket {
     ) : ControlPacket() {
         override val packetType: ControlPacketType = ControlPacketType.CAR_NOTIFICATION_DISMISS
     }
+
+    data class AssistantState(
+        val phase: AssistantPhase = AssistantPhase.IDLE,
+        val subtitle: String = "",
+        val carMicInjected: Boolean = false,
+    ) : ControlPacket() {
+        override val packetType: ControlPacketType = ControlPacketType.ASSISTANT_STATE
+    }
+
+    data class VoiceTranscript(
+        val targetKey: String,
+        val text: String,
+        val isFinal: Boolean,
+        val error: VoiceTranscriptError = VoiceTranscriptError.NONE,
+    ) : ControlPacket() {
+        override val packetType: ControlPacketType = ControlPacketType.VOICE_TRANSCRIPT
+    }
+
+    data class PipState(
+        val active: Boolean = false,
+        val corner: PipCorner = PipCorner.BOTTOM_LEFT,
+        val packageName: String = "",
+        val appLabel: String = "",
+    ) : ControlPacket() {
+        override val packetType: ControlPacketType = ControlPacketType.PIP_STATE
+    }
 }
 
 /**
@@ -433,6 +554,11 @@ object ControlFraming {
     private const val FLAG_MEDIA_PLAYING = 0x01
     private const val FLAG_NOTIF_CAN_REPLY = 0x01
     private const val FLAG_NOTIF_IS_MESSAGING = 0x02
+    private const val FLAG_VOICE_SESSION_ACTIVE = 0x01
+    private const val FLAG_ASSISTANT_CAR_MIC = 0x01
+    private const val FLAG_TRANSCRIPT_FINAL = 0x01
+    private const val FLAG_PIP_ACTIVE = 0x01
+    private const val PIP_COMMAND_PAYLOAD_SIZE = 2
 
     fun write(output: DataOutputStream, packet: ControlPacket, flush: Boolean = true) {
         val payload = encodePayload(packet)
@@ -541,6 +667,23 @@ object ControlFraming {
                 put(replyBytes)
             }.array()
         }
+
+        ControlPacket.CancelAssistant -> ByteArray(0)
+
+        is ControlPacket.VoiceSessionControl -> {
+            val keyBytes = truncateUtf8(packet.targetKey, GlassConstants.MAX_MEDIA_TEXT_BYTES)
+            ByteBuffer.allocate(4 + keyBytes.size).apply {
+                put(packet.mode.wireId)
+                put(if (packet.active) FLAG_VOICE_SESSION_ACTIVE.toByte() else 0)
+                putShort(keyBytes.size.toShort())
+                put(keyBytes)
+            }.array()
+        }
+
+        is ControlPacket.PipCommand -> byteArrayOf(
+            packet.action.wireId,
+            packet.corner.wireId,
+        )
 
         ControlPacket.RequestKeyframe -> ByteArray(0)
 
@@ -677,6 +820,42 @@ object ControlFraming {
                 put(keyBytes)
             }.array()
         }
+
+        is ControlPacket.AssistantState -> {
+            val subBytes = truncateUtf8(packet.subtitle, GlassConstants.MAX_MEDIA_TEXT_BYTES)
+            ByteBuffer.allocate(4 + subBytes.size).apply {
+                put(packet.phase.wireId)
+                put(if (packet.carMicInjected) FLAG_ASSISTANT_CAR_MIC.toByte() else 0)
+                putShort(subBytes.size.toShort())
+                put(subBytes)
+            }.array()
+        }
+
+        is ControlPacket.VoiceTranscript -> {
+            val keyBytes = truncateUtf8(packet.targetKey, GlassConstants.MAX_MEDIA_TEXT_BYTES)
+            val textBytes = truncateUtf8(packet.text, GlassConstants.MAX_VOICE_TRANSCRIPT_BYTES)
+            ByteBuffer.allocate(2 + 2 + keyBytes.size + 2 + textBytes.size).apply {
+                put(if (packet.isFinal) FLAG_TRANSCRIPT_FINAL.toByte() else 0)
+                put(packet.error.wireId)
+                putShort(keyBytes.size.toShort())
+                put(keyBytes)
+                putShort(textBytes.size.toShort())
+                put(textBytes)
+            }.array()
+        }
+
+        is ControlPacket.PipState -> {
+            val pkgBytes = truncateUtf8(packet.packageName, GlassConstants.MAX_MEDIA_TEXT_BYTES)
+            val labelBytes = truncateUtf8(packet.appLabel, GlassConstants.MAX_DEVICE_NAME_BYTES)
+            ByteBuffer.allocate(2 + 2 + pkgBytes.size + 2 + labelBytes.size).apply {
+                put(if (packet.active) FLAG_PIP_ACTIVE.toByte() else 0)
+                put(packet.corner.wireId)
+                putShort(pkgBytes.size.toShort())
+                put(pkgBytes)
+                putShort(labelBytes.size.toShort())
+                put(labelBytes)
+            }.array()
+        }
     }
 
     private fun decodePayload(type: ControlPacketType, payload: ByteArray): ControlPacket = when (type) {
@@ -760,6 +939,37 @@ object ControlFraming {
                 notificationKey = key,
                 action = action,
                 replyText = replyText,
+            )
+        }
+
+        ControlPacketType.CANCEL_ASSISTANT -> {
+            requireExactSize(type, payload, 0)
+            ControlPacket.CancelAssistant
+        }
+
+        ControlPacketType.VOICE_SESSION_CONTROL -> {
+            val buf = ByteBuffer.wrap(payload)
+            if (buf.remaining() < 4) {
+                throw ProtocolException("VOICE_SESSION_CONTROL payload too short: ${payload.size}")
+            }
+            val mode = VoiceSessionMode.fromWireId(buf.get())
+            val flags = buf.get().toInt() and 0xFF
+            val targetKey = readUtf8Short(buf, GlassConstants.MAX_MEDIA_TEXT_BYTES, "voice.targetKey")
+            if (buf.remaining() != 0) {
+                throw ProtocolException("Trailing bytes in VOICE_SESSION_CONTROL payload: ${buf.remaining()}")
+            }
+            ControlPacket.VoiceSessionControl(
+                mode = mode,
+                active = (flags and FLAG_VOICE_SESSION_ACTIVE) != 0,
+                targetKey = targetKey,
+            )
+        }
+
+        ControlPacketType.PIP_COMMAND -> {
+            requireExactSize(type, payload, PIP_COMMAND_PAYLOAD_SIZE)
+            ControlPacket.PipCommand(
+                action = PipAction.fromWireId(payload[0]),
+                corner = PipCorner.fromWireId(payload[1]),
             )
         }
 
@@ -928,6 +1138,64 @@ object ControlFraming {
                 throw ProtocolException("Trailing bytes in CAR_NOTIFICATION_DISMISS payload: ${buf.remaining()}")
             }
             ControlPacket.CarNotificationDismiss(key = key)
+        }
+
+        ControlPacketType.ASSISTANT_STATE -> {
+            val buf = ByteBuffer.wrap(payload)
+            if (buf.remaining() < 4) {
+                throw ProtocolException("ASSISTANT_STATE payload too short: ${payload.size}")
+            }
+            val phase = AssistantPhase.fromWireId(buf.get())
+            val flags = buf.get().toInt() and 0xFF
+            val subtitle = readUtf8Short(buf, GlassConstants.MAX_MEDIA_TEXT_BYTES, "assistant.subtitle")
+            if (buf.remaining() != 0) {
+                throw ProtocolException("Trailing bytes in ASSISTANT_STATE payload: ${buf.remaining()}")
+            }
+            ControlPacket.AssistantState(
+                phase = phase,
+                subtitle = subtitle,
+                carMicInjected = (flags and FLAG_ASSISTANT_CAR_MIC) != 0,
+            )
+        }
+
+        ControlPacketType.VOICE_TRANSCRIPT -> {
+            val buf = ByteBuffer.wrap(payload)
+            if (buf.remaining() < 6) {
+                throw ProtocolException("VOICE_TRANSCRIPT payload too short: ${payload.size}")
+            }
+            val flags = buf.get().toInt() and 0xFF
+            val error = VoiceTranscriptError.fromWireId(buf.get())
+            val targetKey = readUtf8Short(buf, GlassConstants.MAX_MEDIA_TEXT_BYTES, "transcript.targetKey")
+            val text = readUtf8Short(buf, GlassConstants.MAX_VOICE_TRANSCRIPT_BYTES, "transcript.text")
+            if (buf.remaining() != 0) {
+                throw ProtocolException("Trailing bytes in VOICE_TRANSCRIPT payload: ${buf.remaining()}")
+            }
+            ControlPacket.VoiceTranscript(
+                targetKey = targetKey,
+                text = text,
+                isFinal = (flags and FLAG_TRANSCRIPT_FINAL) != 0,
+                error = error,
+            )
+        }
+
+        ControlPacketType.PIP_STATE -> {
+            val buf = ByteBuffer.wrap(payload)
+            if (buf.remaining() < 6) {
+                throw ProtocolException("PIP_STATE payload too short: ${payload.size}")
+            }
+            val flags = buf.get().toInt() and 0xFF
+            val corner = PipCorner.fromWireId(buf.get())
+            val pkg = readUtf8Short(buf, GlassConstants.MAX_MEDIA_TEXT_BYTES, "pip.packageName")
+            val label = readUtf8Short(buf, GlassConstants.MAX_DEVICE_NAME_BYTES, "pip.appLabel")
+            if (buf.remaining() != 0) {
+                throw ProtocolException("Trailing bytes in PIP_STATE payload: ${buf.remaining()}")
+            }
+            ControlPacket.PipState(
+                active = (flags and FLAG_PIP_ACTIVE) != 0,
+                corner = corner,
+                packageName = pkg,
+                appLabel = label,
+            )
         }
     }
 

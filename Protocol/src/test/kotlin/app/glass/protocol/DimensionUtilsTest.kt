@@ -100,4 +100,42 @@ class DimensionUtilsTest {
         assertEquals(724, stack60.primaryRect.height + stack60.gutterPx + stSec.height)
         assertEquals(stack60.primaryRect.bottom + stack60.gutterPx, stSec.y)
     }
+
+    @Test
+    fun computesSafePipRectsAndOrientationAwareSnapDefaults() {
+        val bl = DimensionUtils.computePipRect(768, 738, PipCorner.BOTTOM_LEFT)
+        val br = DimensionUtils.computePipRect(768, 738, PipCorner.BOTTOM_RIGHT)
+        val tl = DimensionUtils.computePipRect(768, 738, PipCorner.TOP_LEFT)
+        val tr = DimensionUtils.computePipRect(768, 738, PipCorner.TOP_RIGHT)
+
+        // Even 16:9 bounds
+        assertEquals(0, bl.width % 2)
+        assertEquals(0, bl.height % 2)
+        assertTrue(bl.width > bl.height)
+
+        // Right-edge corners stay safely inset clear of FYT dead zone (~62px on 768px)
+        assertTrue(768 - br.right >= 56)
+        assertTrue(768 - tr.right >= 56)
+
+        // Top corners clear the top Google Maps turn banner on portrait viewport
+        assertTrue(tl.y >= 90)
+        assertTrue(tr.y >= 90)
+        assertTrue(bl.y > tl.y)
+
+        // Orientation-aware edge-snap defaults (including 768×738 Subaru canvas above taskbar!)
+        assertEquals(CarLayoutMode.STACK_50_50, DimensionUtils.defaultSplitForViewport(768, 820))
+        assertEquals(CarLayoutMode.STACK_50_50, DimensionUtils.defaultSplitForViewport(768, 738))
+        assertEquals(CarLayoutMode.SPLIT_50_50, DimensionUtils.defaultSplitForViewport(1280, 720))
+
+        // SplitLayoutSpec integrates PiP rect cleanly
+        val withPip = DimensionUtils.computeSplitLayoutSpec(
+            canvasWidth = 768,
+            canvasHeight = 738,
+            layoutMode = CarLayoutMode.STACK_50_50,
+            pipActive = true,
+            pipCorner = PipCorner.BOTTOM_LEFT,
+        )
+        assertTrue(withPip.hasPip)
+        assertEquals(bl, withPip.pipRect)
+    }
 }

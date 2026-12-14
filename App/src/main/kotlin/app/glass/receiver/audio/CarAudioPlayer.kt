@@ -67,6 +67,9 @@ class CarAudioPlayer(context: Context) {
     private var ttsDucked = false
 
     @Volatile
+    private var voiceMuted = false
+
+    @Volatile
     private var pausedByFocusLoss = false
 
     @Volatile
@@ -117,6 +120,19 @@ class CarAudioPlayer(context: Context) {
     fun setTtsDucking(ducking: Boolean) {
         if (ttsDucked == ducking) return
         ttsDucked = ducking
+        applyEffectiveVolume()
+    }
+
+    /**
+     * Mutes car speaker downlink cleanly to 0% during active Car Mic listening (strict half-duplex
+     * so cabin speakers never bleed into the head-unit mic), with a pop-free ramp on unmute.
+     */
+    fun setVoiceMuted(muted: Boolean) {
+        if (voiceMuted == muted) return
+        voiceMuted = muted
+        if (!muted) {
+            needsFadeIn = true
+        }
         applyEffectiveVolume()
     }
 
@@ -399,6 +415,7 @@ class CarAudioPlayer(context: Context) {
     private fun applyEffectiveVolume() {
         val track = activeTrack ?: return
         val gain = when {
+            voiceMuted -> 0.0f
             ttsDucked -> TTS_DUCK_VOLUME
             externalDucked -> EXTERNAL_DUCK_VOLUME
             else -> 1.0f

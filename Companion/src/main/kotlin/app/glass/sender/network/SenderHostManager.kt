@@ -17,6 +17,8 @@ import app.glass.protocol.TargetPane
 import app.glass.protocol.VideoPacket
 import app.glass.sender.audio.AudioServer
 import app.glass.sender.audio.AudioServerStats
+import app.glass.sender.audio.CarMicServer
+import app.glass.sender.audio.VoiceAssistantCoordinator
 import app.glass.sender.carhome.GlassCarDisplayService
 import app.glass.sender.data.DisplayMode
 import app.glass.sender.data.SenderPreferences
@@ -117,6 +119,19 @@ class SenderHostManager(context: Context) {
         },
     )
 
+    private val carMicServer = CarMicServer(scope = scope)
+
+    private val voiceCoordinator: VoiceAssistantCoordinator by lazy {
+        VoiceAssistantCoordinator(
+            context = appContext,
+            scope = scope,
+            shizukuController = shizukuController,
+            mediaDockBridge = mediaDockBridge,
+            carMicServer = carMicServer,
+            sendControlPacket = { packet -> controlServer.sendPacket(packet) },
+        )
+    }
+
     private val controlServer: ControlServer = ControlServer(
         scope = scope,
         deviceNameProvider = { deviceName },
@@ -132,6 +147,7 @@ class SenderHostManager(context: Context) {
 
             override fun onClientDisconnected() {
                 mirrorSession?.onClientDisconnected()
+                voiceCoordinator.onClientDisconnected()
             }
 
             override fun onSessionConfig(config: ControlPacket.SessionConfig) {
@@ -169,20 +185,19 @@ class SenderHostManager(context: Context) {
             }
 
             override fun onTriggerAssistant() {
-                scope.launch {
-                    val svc = shizukuController.currentService() ?: shizukuController.ensureBound()
-                    val triggeredViaShell = runCatching { svc?.triggerVoiceAssistant() == true }.getOrDefault(false)
-                    if (!triggeredViaShell) {
-                        runCatching {
-                            val intent = Intent(Intent.ACTION_ASSIST).apply {
-                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            }
-                            appContext.startActivity(intent)
-                        }.onFailure {
-                            Log.w(TAG, "Assistant fallback failed: ${it.message}")
-                        }
-                    }
-                }
+                voiceCoordinator.triggerAssistant()
+            }
+
+            override fun onCancelAssistant() {
+                voiceCoordinator.cancelAssistant()
+            }
+
+            override fun onVoiceSessionControl(control: ControlPacket.VoiceSessionControl) {
+                voiceCoordinator.handleVoiceSessionControl(control)
+            }
+
+            override fun onPipCommand(command: ControlPacket.PipCommand) {
+                mirrorSession?.handlePipCommand(command)
             }
 
             override fun onLaunchApp(targetPane: TargetPane, packageName: String) {
@@ -360,6 +375,9 @@ class SenderHostManager(context: Context) {
                 hasCustomizedPins = settings.hasCustomizedPins,
             )
             controlServer.sendPacket(dockApps)
+            mirrorSession?.currentPipState()?.let { pip ->
+                controlServer.sendPacket(pip)
+            }
         }
     }
 
@@ -394,6 +412,7 @@ class SenderHostManager(context: Context) {
         controlServer.start()
         videoServer.start()
         audioServer.startServer()
+        carMicServer.start()
         discoveryResponder.start()
     }
 
@@ -499,6 +518,35 @@ class SenderHostManager(context: Context) {
         videoServer.publish(packet)
     }
 
+    fun publishPipState(pipState: ControlPacket.PipState) {
+        scope.launch(Dispatchers.IO) {
+            controlServer.sendPacket(pipState)
+        }
+    }
+
+    fun updateActiveLayoutConfigFromSession(config: ControlPacket.LayoutConfig) {
+        activeLayoutConfig = config
+    }
+
+    fun pauseMediaIfPlayingForPackage(packageName: String) {
+        val current = mediaDockBridge.mediaState.value
+        if (current.isPlaying && (packageName.isBlank() || current.packageName == packageName)) {
+            mediaDockBridge.dispatchMediaAction(MediaAction.PAUSE) { keyCode ->
+                runCatching {
+                    shizukuController.currentService()?.injectGlobalKeyEvent(keyCode) == true
+                }.getOrDefault(false)
+            }
+        }
+    }
+
+    fun resolveAppDisplayLabel(packageName: String): String {
+        if (packageName.isBlank()) return ""
+        return runCatching {
+            val info = appContext.packageManager.getApplicationInfo(packageName, 0)
+            appContext.packageManager.getApplicationLabel(info).toString().trim().ifBlank { packageName }
+        }.getOrDefault(packageName)
+    }
+
     fun launchAppOnCarDisplay(packageName: String, className: String, targetDisplayId: Int = -1): Boolean =
         mirrorSession?.launchAppOnCarDisplay(packageName, className, targetDisplayId) == true
 
@@ -525,6 +573,8 @@ class SenderHostManager(context: Context) {
         networkMonitor.unregisterChangeCallback(networkCallback)
         networkCallback = null
         discoveryResponder.stop()
+        voiceCoordinator.shutdown()
+        carMicServer.stop()
         audioServer.stopServer()
         videoServer.stop()
         controlServer.stop()

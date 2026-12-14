@@ -63,6 +63,9 @@ class ControlClient(
         onDockApps: (ControlPacket.DockApps) -> Unit = {},
         onCarNotification: (ControlPacket.CarNotification) -> Unit = {},
         onCarNotificationDismiss: (ControlPacket.CarNotificationDismiss) -> Unit = {},
+        onAssistantState: (ControlPacket.AssistantState) -> Unit = {},
+        onVoiceTranscript: (ControlPacket.VoiceTranscript) -> Unit = {},
+        onPipState: (ControlPacket.PipState) -> Unit = {},
     ) = withContext(Dispatchers.IO) {
         val socket = Socket()
         try {
@@ -169,6 +172,18 @@ class ControlClient(
 
                             is ControlPacket.CarNotificationDismiss -> {
                                 onCarNotificationDismiss(packet)
+                            }
+
+                            is ControlPacket.AssistantState -> {
+                                onAssistantState(packet)
+                            }
+
+                            is ControlPacket.VoiceTranscript -> {
+                                onVoiceTranscript(packet)
+                            }
+
+                            is ControlPacket.PipState -> {
+                                onPipState(packet)
                             }
 
                             else -> Unit

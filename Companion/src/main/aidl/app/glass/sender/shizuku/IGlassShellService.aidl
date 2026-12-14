@@ -20,4 +20,10 @@ interface IGlassShellService {
     void registerClientToken(IBinder token);
     boolean startAudioCapture(in ParcelFileDescriptor writePipe, int sampleRate, int channels);
     void stopAudioCapture();
+    boolean startMicInjection(in ParcelFileDescriptor readPipe, int sampleRate, int channels);
+    void stopMicInjection();
+    int getAssistantAudioState();
+    void ensureAssistantAudioAudible();
+    boolean setPipSuppressedForPackages(in String[] packages, boolean suppress);
+    String getTopPackageOnDisplay(int displayId);
 }

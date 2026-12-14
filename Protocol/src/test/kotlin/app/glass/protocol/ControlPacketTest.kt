@@ -91,6 +91,57 @@ class ControlPacketTest {
                 notificationKey = "0|com.google.android.apps.messaging|42|null|10234",
                 action = NotificationActionType.DISMISS,
             ),
+            ControlPacket.CancelAssistant,
+            ControlPacket.VoiceSessionControl(
+                mode = VoiceSessionMode.ASSISTANT,
+                active = true,
+            ),
+            ControlPacket.VoiceSessionControl(
+                mode = VoiceSessionMode.NOTIFICATION_REPLY,
+                active = true,
+                targetKey = "0|com.google.android.apps.messaging|42|null|10234",
+            ),
+            ControlPacket.VoiceSessionControl(
+                mode = VoiceSessionMode.NOTIFICATION_REPLY,
+                active = false,
+                targetKey = "0|com.google.android.apps.messaging|42|null|10234",
+            ),
+            ControlPacket.PipCommand(PipAction.FLOAT_ACTIVE_PANE, PipCorner.BOTTOM_LEFT),
+            ControlPacket.PipCommand(PipAction.SET_CORNER, PipCorner.TOP_RIGHT),
+            ControlPacket.PipCommand(PipAction.DOCK_PRIMARY, PipCorner.TOP_LEFT),
+            ControlPacket.PipCommand(PipAction.DOCK_SECONDARY, PipCorner.BOTTOM_LEFT),
+            ControlPacket.PipCommand(PipAction.DOCK_FULL, PipCorner.TOP_LEFT),
+            ControlPacket.PipCommand(PipAction.CLOSE, PipCorner.BOTTOM_RIGHT),
+            ControlPacket.AssistantState(
+                phase = AssistantPhase.LISTENING,
+                subtitle = "Listening…",
+                carMicInjected = true,
+            ),
+            ControlPacket.AssistantState(
+                phase = AssistantPhase.SPEAKING,
+                subtitle = "Gemini",
+                carMicInjected = false,
+            ),
+            ControlPacket.AssistantState(phase = AssistantPhase.IDLE),
+            ControlPacket.VoiceTranscript(
+                targetKey = "0|com.google.android.apps.messaging|42|null|10234",
+                text = "Yeah I'll grab pad thai on the way home",
+                isFinal = false,
+                error = VoiceTranscriptError.NONE,
+            ),
+            ControlPacket.VoiceTranscript(
+                targetKey = "0|com.google.android.apps.messaging|42|null|10234",
+                text = "",
+                isFinal = true,
+                error = VoiceTranscriptError.NO_MATCH,
+            ),
+            ControlPacket.PipState(
+                active = true,
+                corner = PipCorner.BOTTOM_LEFT,
+                packageName = "com.google.android.youtube",
+                appLabel = "YouTube",
+            ),
+            ControlPacket.PipState(active = false, corner = PipCorner.BOTTOM_LEFT),
         )
 
         val baos = ByteArrayOutputStream()

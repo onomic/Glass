@@ -77,6 +77,8 @@ fun SplitOverlayControls(
     onFlipOrientation: () -> Unit,
     onExpandPaneFull: (isSecondaryPane: Boolean) -> Unit,
     onLaunchHomeInPane: (TargetPane) -> Unit,
+    onFloatPrimaryInPip: () -> Unit = {},
+    onFloatSecondaryInPip: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     if (!carLayoutMode.isSplit || canvasWidthPx <= 0 || canvasHeightPx <= 0) return
@@ -236,7 +238,7 @@ fun SplitOverlayControls(
             exit = fadeOut(tween(110)) + scaleOut(targetScale = 0.94f, animationSpec = tween(110)),
         ) {
             val menuWidthDp = 276.dp
-            val menuApproxHeightDp = 228.dp
+            val menuApproxHeightDp = 278.dp
             val menuWidthPx = with(density) { menuWidthDp.toPx() }
             val menuHeightPx = with(density) { menuApproxHeightDp.toPx() }
             val edgeMarginPx = with(density) { 12.dp.toPx() }
@@ -313,6 +315,14 @@ fun SplitOverlayControls(
                             popoverOpen = false
                             onExpandPaneFull(true)
                         },
+                        onFloatPrimary = {
+                            popoverOpen = false
+                            onFloatPrimaryInPip()
+                        },
+                        onFloatSecondary = {
+                            popoverOpen = false
+                            onFloatSecondaryInPip()
+                        },
                     )
                 }
             }
@@ -331,6 +341,8 @@ private fun AnchoredSplitMenuCard(
     onSwitchSecondary: () -> Unit,
     onExpandPrimary: () -> Unit,
     onExpandSecondary: () -> Unit,
+    onFloatPrimary: () -> Unit,
+    onFloatSecondary: () -> Unit,
 ) {
     val firstLabel = if (currentMode.isVerticalSplit) "Top" else "Left"
     val secondLabel = if (currentMode.isVerticalSplit) "Bottom" else "Right"
@@ -438,6 +450,27 @@ private fun AnchoredSplitMenuCard(
                     label = "Full $secondLabel",
                     accent = false,
                     onClick = onExpandSecondary,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+
+            // Row 5: Float Primary / Secondary into Picture-in-Picture
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                CompactPopoverChip(
+                    icon = GlassIcons.PipFloat,
+                    label = "PiP $firstLabel",
+                    accent = false,
+                    onClick = onFloatPrimary,
+                    modifier = Modifier.weight(1f),
+                )
+                CompactPopoverChip(
+                    icon = GlassIcons.PipFloat,
+                    label = "PiP $secondLabel",
+                    accent = false,
+                    onClick = onFloatSecondary,
                     modifier = Modifier.weight(1f),
                 )
             }

@@ -460,6 +460,8 @@ interface MirrorSessionController {
     fun applySessionConfig(config: ControlPacket.SessionConfig)
     fun applyLayoutConfig(config: ControlPacket.LayoutConfig) {}
     fun swapPanes() {}
+    fun handlePipCommand(command: ControlPacket.PipCommand) {}
+    fun currentPipState(): ControlPacket.PipState = ControlPacket.PipState()
     fun applyCarDisplayDpi(dpi: Int) {}
     fun onTouchEvent(event: ControlPacket.TouchEvent)
     fun onNavCommand(action: NavAction)

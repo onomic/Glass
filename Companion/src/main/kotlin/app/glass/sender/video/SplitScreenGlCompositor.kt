@@ -13,6 +13,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.util.Log
 import android.view.Surface
+import app.glass.protocol.GlassConstants
 import app.glass.protocol.PaneRect
 import app.glass.protocol.SplitLayoutSpec
 import java.nio.ByteBuffer
@@ -25,13 +26,14 @@ import java.util.concurrent.atomic.AtomicBoolean
 enum class VisualPane {
     PRIMARY,   // Left (Side-by-Side) or Top (Stacked) or Full
     SECONDARY, // Right (Side-by-Side) or Bottom (Stacked)
+    PIP,       // Floating 16:9 rounded PiP overlay card above Primary/Secondary
 }
 
 /**
- * Zero-copy OpenGL ES 2.0 GPU compositor that stitches Slot 0 and Slot 1 VirtualDisplays
- * into floating Car OS rounded window cards (anti-aliased SDF shader, obsidian canvas,
- * clean gutter spacing, and luminous active-pane glass rim) for Full, Side-by-Side, and
- * Stacked Top/Bottom layouts directly into [H264ScreenEncoder]'s hardware Surface.
+ * Zero-copy OpenGL ES 2.0 GPU compositor that stitches up to three independent VirtualDisplays
+ * (`Slot 0`, `Slot 1`, `Slot 2`) into floating Car OS rounded window cards (anti-aliased SDF shader,
+ * obsidian canvas, clean gutter spacing, active-pane glass rim, and true alpha-blended floating 16:9
+ * Picture-in-Picture overlay card) directly into [H264ScreenEncoder]'s hardware Surface.
  */
 class SplitScreenGlCompositor(
     private val encoderSurface: Surface,
@@ -54,33 +56,26 @@ class SplitScreenGlCompositor(
     private var oesBorderColorLoc = 0
     private var oesBorderWidthLoc = 0
     private var oesBgColorLoc = 0
+    private var oesTransparentBgLoc = 0
 
-    private var slot0TexId = 0
-    private var slot1TexId = 0
-    private var slot0Texture: SurfaceTexture? = null
-    private var slot1Texture: SurfaceTexture? = null
-
-    @Volatile
-    var slot0Surface: Surface? = null
-        private set
-
-    @Volatile
-    var slot1Surface: Surface? = null
-        private set
-
-    private var slot0Dirty = false
-    private var slot1Dirty = false
-    private var slot0HasFrame = false
-    private var slot1HasFrame = false
-
-    private val slot0Matrix = FloatArray(16)
-    private val slot1Matrix = FloatArray(16)
+    private val slotTexIds = IntArray(SLOT_COUNT)
+    private val slotTextures = arrayOfNulls<SurfaceTexture>(SLOT_COUNT)
+    private val slotSurfaces = arrayOfNulls<Surface>(SLOT_COUNT)
+    private val slotDirty = BooleanArray(SLOT_COUNT)
+    private val slotHasFrame = BooleanArray(SLOT_COUNT)
+    private val slotMatrices = Array(SLOT_COUNT) { FloatArray(16) }
 
     @Volatile
     private var currentSpec: SplitLayoutSpec = initialSpec
 
     @Volatile
-    private var swapped: Boolean = false
+    private var primarySlotIndex: Int = 0
+
+    @Volatile
+    private var secondarySlotIndex: Int = 1
+
+    @Volatile
+    private var pipSlotIndex: Int = -1
 
     @Volatile
     private var activeVisualPane: VisualPane = VisualPane.PRIMARY
@@ -89,7 +84,6 @@ class SplitScreenGlCompositor(
         .order(ByteOrder.nativeOrder())
         .asFloatBuffer()
         .apply {
-            // (x, y, u, v) triangle strip covering NDC [-1, 1]
             put(
                 floatArrayOf(
                     -1f, -1f, 0f, 0f,
@@ -101,7 +95,10 @@ class SplitScreenGlCompositor(
             position(0)
         }
 
-    fun start(): Pair<Surface, Surface> {
+    fun surfaceForSlot(slot: Int): Surface? =
+        if (slot in 0 until SLOT_COUNT) slotSurfaces[slot] else null
+
+    fun start(): Array<Surface> {
         val latch = CountDownLatch(1)
         var initError: Throwable? = null
 
@@ -111,28 +108,24 @@ class SplitScreenGlCompositor(
                 val spec = currentSpec
                 val pRect = spec.primaryRect
                 val sRect = spec.secondaryRect
-                val s0Tex = SurfaceTexture(slot0TexId).apply {
-                    setDefaultBufferSize(pRect.width, pRect.height)
-                    setOnFrameAvailableListener({
-                        slot0Dirty = true
-                        slot0HasFrame = true
-                        renderFrameLocked()
-                    }, glHandler)
+                val defaultSizes = arrayOf(
+                    pRect.width to pRect.height,
+                    (sRect?.width ?: maxOf(2, (spec.canvasWidth / 2) and 1.inv())) to (sRect?.height ?: pRect.height),
+                    GlassConstants.PIP_DISPLAY_WIDTH to GlassConstants.PIP_DISPLAY_HEIGHT,
+                )
+                for (slot in 0 until SLOT_COUNT) {
+                    val (w, h) = defaultSizes[slot]
+                    val st = SurfaceTexture(slotTexIds[slot]).apply {
+                        setDefaultBufferSize(w, h)
+                        setOnFrameAvailableListener({
+                            slotDirty[slot] = true
+                            slotHasFrame[slot] = true
+                            renderFrameLocked()
+                        }, glHandler)
+                    }
+                    slotTextures[slot] = st
+                    slotSurfaces[slot] = Surface(st)
                 }
-                val s1Tex = SurfaceTexture(slot1TexId).apply {
-                    val initW = sRect?.width ?: maxOf(2, (spec.canvasWidth / 2) and 1.inv())
-                    val initH = sRect?.height ?: pRect.height
-                    setDefaultBufferSize(initW, initH)
-                    setOnFrameAvailableListener({
-                        slot1Dirty = true
-                        slot1HasFrame = true
-                        renderFrameLocked()
-                    }, glHandler)
-                }
-                slot0Texture = s0Tex
-                slot1Texture = s1Tex
-                slot0Surface = Surface(s0Tex)
-                slot1Surface = Surface(s1Tex)
                 renderFrameLocked()
             } catch (t: Throwable) {
                 initError = t
@@ -144,39 +137,60 @@ class SplitScreenGlCompositor(
         latch.await(5, TimeUnit.SECONDS)
         initError?.let { throw IllegalStateException("Failed to initialize GL compositor: ${it.message}", it) }
 
-        val s0 = slot0Surface ?: throw IllegalStateException("slot0Surface null after GL init")
-        val s1 = slot1Surface ?: throw IllegalStateException("slot1Surface null after GL init")
-        return s0 to s1
+        return Array(SLOT_COUNT) { idx ->
+            slotSurfaces[idx] ?: throw IllegalStateException("slot${idx}Surface null after GL init")
+        }
     }
 
-    fun updateLayout(spec: SplitLayoutSpec, isSwapped: Boolean, activePane: VisualPane) {
+    fun updateLayout(
+        spec: SplitLayoutSpec,
+        primarySlot: Int,
+        secondarySlot: Int,
+        pipSlot: Int,
+        activePane: VisualPane,
+    ) {
         if (released.get()) return
         glHandler.post {
             if (released.get()) return@post
             currentSpec = spec
-            swapped = isSwapped
+            primarySlotIndex = primarySlot.coerceIn(0, SLOT_COUNT - 1)
+            secondarySlotIndex = secondarySlot.coerceIn(0, SLOT_COUNT - 1)
+            pipSlotIndex = if (pipSlot in 0 until SLOT_COUNT) pipSlot else -1
             activeVisualPane = activePane
 
             val primary = spec.primaryRect
-            val secondary = spec.secondaryRect
-
-            val slot0Rect = if (!isSwapped) primary else secondary
-            val slot1Rect = if (!isSwapped) secondary else primary
-
-            if (slot0Rect != null && slot0Rect.width >= 2 && slot0Rect.height >= 2) {
-                slot0Texture?.setDefaultBufferSize(slot0Rect.width, slot0Rect.height)
+            if (primary.width >= 2 && primary.height >= 2) {
+                slotTextures[primarySlotIndex]?.setDefaultBufferSize(primary.width, primary.height)
             }
-            if (slot1Rect != null && slot1Rect.width >= 2 && slot1Rect.height >= 2) {
-                slot1Texture?.setDefaultBufferSize(slot1Rect.width, slot1Rect.height)
+            val secondary = spec.secondaryRect
+            if (secondary != null && secondary.width >= 2 && secondary.height >= 2) {
+                slotTextures[secondarySlotIndex]?.setDefaultBufferSize(secondary.width, secondary.height)
+            }
+            if (pipSlotIndex in 0 until SLOT_COUNT) {
+                slotTextures[pipSlotIndex]?.setDefaultBufferSize(
+                    GlassConstants.PIP_DISPLAY_WIDTH,
+                    GlassConstants.PIP_DISPLAY_HEIGHT,
+                )
             }
             renderFrameLocked()
+        }
+    }
+
+    fun clearSlotFrameState(slot: Int) {
+        if (released.get() || slot !in 0 until SLOT_COUNT) return
+        glHandler.post {
+            if (!released.get()) {
+                slotHasFrame[slot] = false
+                slotDirty[slot] = false
+                renderFrameLocked()
+            }
         }
     }
 
     fun setActiveVisualPane(pane: VisualPane) {
         if (released.get() || activeVisualPane == pane) return
         activeVisualPane = pane
-        if (currentSpec.isSplit) {
+        if (currentSpec.isSplit || currentSpec.hasPip) {
             glHandler.post {
                 if (!released.get()) renderFrameLocked()
             }
@@ -195,20 +209,17 @@ class SplitScreenGlCompositor(
         val latch = CountDownLatch(1)
         glHandler.post {
             try {
-                slot0Texture?.setOnFrameAvailableListener(null)
-                slot1Texture?.setOnFrameAvailableListener(null)
-                runCatching { slot0Surface?.release() }
-                runCatching { slot1Surface?.release() }
-                runCatching { slot0Texture?.release() }
-                runCatching { slot1Texture?.release() }
-                slot0Surface = null
-                slot1Surface = null
-                slot0Texture = null
-                slot1Texture = null
+                for (slot in 0 until SLOT_COUNT) {
+                    slotTextures[slot]?.setOnFrameAvailableListener(null)
+                    runCatching { slotSurfaces[slot]?.release() }
+                    runCatching { slotTextures[slot]?.release() }
+                    slotSurfaces[slot] = null
+                    slotTextures[slot] = null
+                }
 
                 if (oesProgram != 0) GLES20.glDeleteProgram(oesProgram)
-                if (slot0TexId != 0 || slot1TexId != 0) {
-                    GLES20.glDeleteTextures(2, intArrayOf(slot0TexId, slot1TexId), 0)
+                if (slotTexIds.any { it != 0 }) {
+                    GLES20.glDeleteTextures(SLOT_COUNT, slotTexIds, 0)
                 }
 
                 if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
@@ -281,89 +292,97 @@ class SplitScreenGlCompositor(
         oesBorderColorLoc = GLES20.glGetUniformLocation(oesProgram, "uBorderColor")
         oesBorderWidthLoc = GLES20.glGetUniformLocation(oesProgram, "uBorderWidth")
         oesBgColorLoc = GLES20.glGetUniformLocation(oesProgram, "uBgColor")
+        oesTransparentBgLoc = GLES20.glGetUniformLocation(oesProgram, "uTransparentBg")
 
-        val texIds = IntArray(2)
-        GLES20.glGenTextures(2, texIds, 0)
-        slot0TexId = texIds[0]
-        slot1TexId = texIds[1]
-        for (id in texIds) {
-            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, id)
+        GLES20.glGenTextures(SLOT_COUNT, slotTexIds, 0)
+        for (slot in 0 until SLOT_COUNT) {
+            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, slotTexIds[slot])
             GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
             GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
             GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
             GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+            android.opengl.Matrix.setIdentityM(slotMatrices[slot], 0)
         }
-        android.opengl.Matrix.setIdentityM(slot0Matrix, 0)
-        android.opengl.Matrix.setIdentityM(slot1Matrix, 0)
     }
 
     private fun renderFrameLocked() {
         if (released.get() || eglDisplay == EGL14.EGL_NO_DISPLAY) return
 
-        if (slot0Dirty) {
-            slot0Dirty = false
-            runCatching {
-                slot0Texture?.updateTexImage()
-                slot0Texture?.getTransformMatrix(slot0Matrix)
-            }
-        }
-        if (slot1Dirty) {
-            slot1Dirty = false
-            runCatching {
-                slot1Texture?.updateTexImage()
-                slot1Texture?.getTransformMatrix(slot1Matrix)
+        for (slot in 0 until SLOT_COUNT) {
+            if (slotDirty[slot]) {
+                slotDirty[slot] = false
+                runCatching {
+                    slotTextures[slot]?.updateTexImage()
+                    slotTextures[slot]?.getTransformMatrix(slotMatrices[slot])
+                }
             }
         }
 
         val spec = currentSpec
         GLES20.glViewport(0, 0, spec.canvasWidth, spec.canvasHeight)
+        GLES20.glDisable(GLES20.GL_BLEND)
         // Deep matte obsidian Car OS backdrop (#06080D) framing every rounded app card & gutter
         GLES20.glClearColor(BG_R, BG_G, BG_B, 1.0f)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
 
-        val primaryTex = if (!swapped) slot0TexId else slot1TexId
-        val primaryMtx = if (!swapped) slot0Matrix else slot1Matrix
-        val primaryReady = if (!swapped) slot0HasFrame else slot1HasFrame
-
         val radius = spec.cornerRadiusPx.toFloat()
+        val pSlot = primarySlotIndex
+        val sSlot = secondarySlotIndex
+        val pipSlot = pipSlotIndex
 
         if (!spec.isSplit) {
-            if (primaryReady) {
+            if (slotHasFrame[pSlot]) {
                 drawRoundedOesCard(
-                    texId = primaryTex,
-                    texMatrix = primaryMtx,
+                    texId = slotTexIds[pSlot],
+                    texMatrix = slotMatrices[pSlot],
                     rect = spec.primaryRect,
                     canvasHeight = spec.canvasHeight,
                     radiusPx = radius,
                     activeHighlight = false,
+                    isFloatingPip = false,
                 )
             }
         } else {
             val secRect = spec.secondaryRect
-            val secTex = if (!swapped) slot1TexId else slot0TexId
-            val secMtx = if (!swapped) slot1Matrix else slot0Matrix
-            val secReady = if (!swapped) slot1HasFrame else slot0HasFrame
-
-            if (primaryReady) {
+            if (slotHasFrame[pSlot]) {
                 drawRoundedOesCard(
-                    texId = primaryTex,
-                    texMatrix = primaryMtx,
+                    texId = slotTexIds[pSlot],
+                    texMatrix = slotMatrices[pSlot],
                     rect = spec.primaryRect,
                     canvasHeight = spec.canvasHeight,
                     radiusPx = radius,
                     activeHighlight = activeVisualPane == VisualPane.PRIMARY,
+                    isFloatingPip = false,
                 )
             }
-            if (secRect != null && secReady) {
+            if (secRect != null && slotHasFrame[sSlot]) {
                 drawRoundedOesCard(
-                    texId = secTex,
-                    texMatrix = secMtx,
+                    texId = slotTexIds[sSlot],
+                    texMatrix = slotMatrices[sSlot],
                     rect = secRect,
                     canvasHeight = spec.canvasHeight,
                     radiusPx = radius,
                     activeHighlight = activeVisualPane == VisualPane.SECONDARY,
+                    isFloatingPip = false,
                 )
             }
+        }
+
+        // Floating Glass-Native PiP Card drawn ON TOP of Primary/Secondary with transparent rounded corners
+        val pipRect = spec.pipRect
+        if (pipRect != null && pipSlot in 0 until SLOT_COUNT && slotHasFrame[pipSlot]) {
+            GLES20.glEnable(GLES20.GL_BLEND)
+            GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+            drawRoundedOesCard(
+                texId = slotTexIds[pipSlot],
+                texMatrix = slotMatrices[pipSlot],
+                rect = pipRect,
+                canvasHeight = spec.canvasHeight,
+                radiusPx = spec.pipCornerRadiusPx.toFloat(),
+                activeHighlight = true,
+                isFloatingPip = true,
+            )
+            GLES20.glDisable(GLES20.GL_BLEND)
         }
 
         EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, System.nanoTime())
@@ -379,8 +398,8 @@ class SplitScreenGlCompositor(
         canvasHeight: Int,
         radiusPx: Float,
         activeHighlight: Boolean,
+        isFloatingPip: Boolean,
     ) {
-        // Convert top-down PaneRect Y to OpenGL bottom-up viewport Y
         val glY = (canvasHeight - rect.y - rect.height).coerceAtLeast(0)
         GLES20.glViewport(rect.x, glY, rect.width, rect.height)
         GLES20.glUseProgram(oesProgram)
@@ -391,15 +410,22 @@ class SplitScreenGlCompositor(
         GLES20.glUniform2f(oesSizeLoc, rect.width.toFloat(), rect.height.toFloat())
         GLES20.glUniform1f(oesRadiusLoc, radiusPx)
         GLES20.glUniform4f(oesBgColorLoc, BG_R, BG_G, BG_B, 1.0f)
+        GLES20.glUniform1f(oesTransparentBgLoc, if (isFloatingPip) 1.0f else 0.0f)
 
-        if (activeHighlight) {
-            // Subtle arctic-cyan glass rim around the focused split card
-            GLES20.glUniform4f(oesBorderColorLoc, 0.22f, 0.74f, 0.97f, 0.52f)
-            GLES20.glUniform1f(oesBorderWidthLoc, 2.0f)
-        } else {
-            // Whisper-subtle specular hairline rim like Apple CarPlay / Coolwalk cards
-            GLES20.glUniform4f(oesBorderColorLoc, 1.0f, 1.0f, 1.0f, 0.13f)
-            GLES20.glUniform1f(oesBorderWidthLoc, 1.25f)
+        when {
+            isFloatingPip -> {
+                // Crisp luminous arctic-cyan specular glass rim distinguishing floating PiP above maps
+                GLES20.glUniform4f(oesBorderColorLoc, 0.22f, 0.74f, 0.97f, 0.80f)
+                GLES20.glUniform1f(oesBorderWidthLoc, 2.5f)
+            }
+            activeHighlight -> {
+                GLES20.glUniform4f(oesBorderColorLoc, 0.22f, 0.74f, 0.97f, 0.52f)
+                GLES20.glUniform1f(oesBorderWidthLoc, 2.0f)
+            }
+            else -> {
+                GLES20.glUniform4f(oesBorderColorLoc, 1.0f, 1.0f, 1.0f, 0.13f)
+                GLES20.glUniform1f(oesBorderWidthLoc, 1.25f)
+            }
         }
 
         quadVertices.position(0)
@@ -447,6 +473,7 @@ class SplitScreenGlCompositor(
 
     companion object {
         private const val TAG = "GlassSplitGlComp"
+        private const val SLOT_COUNT = 3
         private const val EGL_RECORDABLE_ANDROID = 0x3142
 
         // #06080D matte obsidian automotive backdrop
@@ -477,6 +504,7 @@ class SplitScreenGlCompositor(
             uniform vec4 uBorderColor;
             uniform float uBorderWidth;
             uniform vec4 uBgColor;
+            uniform float uTransparentBg;
             varying vec2 vTexCoord;
             varying vec2 vLocalPos;
             void main() {
@@ -491,8 +519,12 @@ class SplitScreenGlCompositor(
                 float rimMask = smoothstep(-uBorderWidth - 0.55, -uBorderWidth + 0.45, dist);
                 vec3 cardRgb = mix(texRgb, uBorderColor.rgb, rimMask * uBorderColor.a);
 
-                vec3 outRgb = mix(uBgColor.rgb, cardRgb, cardAlpha);
-                gl_FragColor = vec4(outRgb, 1.0);
+                if (uTransparentBg > 0.5) {
+                    gl_FragColor = vec4(cardRgb, cardAlpha);
+                } else {
+                    vec3 outRgb = mix(uBgColor.rgb, cardRgb, cardAlpha);
+                    gl_FragColor = vec4(outRgb, 1.0);
+                }
             }
         """
     }

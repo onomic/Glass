@@ -57,6 +57,11 @@ class MainActivity : ComponentActivity() {
             onPermissionUpdated?.invoke()
         }
 
+    private val recordAudioPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+            onPermissionUpdated?.invoke()
+        }
+
     private val mediaProjectionLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
             val data = result.data
@@ -75,6 +80,14 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
         )
         hostManager.ensureStarted()
+
+        // Request RECORD_AUDIO once gracefully on first launch so phone-side SpeechRecognizer
+        // can transcribe Car Mic Voice Replies cleanly across Android 11–16 devices.
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
 
         setContent {
             val serviceConnected by GlassAccessibilityService.isConnected.collectAsState()

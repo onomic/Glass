@@ -5,21 +5,31 @@ import android.net.ConnectivityManager
 import android.os.Build
 import android.util.Log
 import android.view.Surface
+import app.glass.protocol.AssistantPhase
 import app.glass.protocol.CarLayoutMode
 import app.glass.protocol.ControlPacket
+import app.glass.protocol.DimensionUtils
 import app.glass.protocol.DockAppEntry
 import app.glass.protocol.GlassConstants
 import app.glass.protocol.MediaAction
 import app.glass.protocol.NavAction
 import app.glass.protocol.NotificationActionType
+import app.glass.protocol.PipAction
+import app.glass.protocol.PipCorner
 import app.glass.protocol.QualityPreset
 import app.glass.protocol.StreamState
 import app.glass.protocol.TargetPane
 import app.glass.protocol.TouchAction
 import app.glass.protocol.VideoRect
+import app.glass.protocol.VoiceSessionMode
+import app.glass.protocol.VoiceTranscriptError
 import app.glass.receiver.audio.AudioClient
 import app.glass.receiver.audio.AudioTelemetry
 import app.glass.receiver.audio.CarAudioPlayer
+import app.glass.receiver.audio.CarMicCaptureOptions
+import app.glass.receiver.audio.CarMicStreamer
+import app.glass.receiver.audio.CarMicTelemetry
+import app.glass.receiver.audio.GlassChimePlayer
 import app.glass.receiver.data.ReceiverPreferences
 import app.glass.receiver.data.ReceiverSettings
 import app.glass.receiver.data.TaskbarPosition
@@ -34,6 +44,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -49,6 +60,24 @@ sealed interface ReceiverLinkState {
     data class Connected(val session: ConnectedSessionInfo) : ReceiverLinkState
 }
 
+enum class VoiceReplyStage {
+    IDLE,
+    LISTENING,
+    PROCESSING,
+    VERIFY,
+    ERROR,
+    SENT,
+}
+
+data class VoiceReplyUiState(
+    val activeKey: String? = null,
+    val stage: VoiceReplyStage = VoiceReplyStage.IDLE,
+    val transcript: String = "",
+    val errorMessage: String? = null,
+) {
+    val isActive: Boolean get() = stage != VoiceReplyStage.IDLE && activeKey != null
+}
+
 data class ReceiverUiState(
     val linkState: ReceiverLinkState = ReceiverLinkState.Idle,
     val settings: ReceiverSettings = ReceiverSettings(),
@@ -56,7 +85,11 @@ data class ReceiverUiState(
     val discoveredSenders: List<DiscoveredSender> = emptyList(),
     val videoTelemetry: VideoTelemetry = VideoTelemetry(),
     val audioTelemetry: AudioTelemetry = AudioTelemetry(),
+    val carMicTelemetry: CarMicTelemetry = CarMicTelemetry(),
     val mediaState: ControlPacket.MediaState = ControlPacket.MediaState(),
+    val assistantState: ControlPacket.AssistantState = ControlPacket.AssistantState(),
+    val voiceReplyState: VoiceReplyUiState = VoiceReplyUiState(),
+    val pipState: ControlPacket.PipState = ControlPacket.PipState(),
     val dockApps: List<DockAppEntry> = emptyList(),
     val activeNotification: ControlPacket.CarNotification? = null,
     val recentNotifications: List<ControlPacket.CarNotification> = emptyList(),
@@ -89,6 +122,9 @@ class ReceiverConnectionManager(context: Context) {
     private val _gatewaySnapshot = MutableStateFlow(gatewayDetector.detect())
     private val _linkState = MutableStateFlow<ReceiverLinkState>(ReceiverLinkState.Idle)
     private val _mediaState = MutableStateFlow(ControlPacket.MediaState())
+    private val _assistantState = MutableStateFlow(ControlPacket.AssistantState())
+    private val _voiceReplyState = MutableStateFlow(VoiceReplyUiState())
+    private val _pipState = MutableStateFlow(ControlPacket.PipState())
     private val _dockApps = MutableStateFlow<List<DockAppEntry>>(emptyList())
     private val _activeNotification = MutableStateFlow<ControlPacket.CarNotification?>(null)
     private val _recentNotifications = MutableStateFlow<List<ControlPacket.CarNotification>>(emptyList())
@@ -132,6 +168,11 @@ class ReceiverConnectionManager(context: Context) {
         player = audioPlayer,
     )
 
+    private val chimePlayer = GlassChimePlayer()
+    private val carMicStreamer = CarMicStreamer(appContext, scope)
+    private var micStartDelayJob: Job? = null
+    private var voiceSentResetJob: Job? = null
+
     private val _uiState = MutableStateFlow(
         ReceiverUiState(
             settings = preferences.settings.value,
@@ -160,6 +201,14 @@ class ReceiverConnectionManager(context: Context) {
 
     init {
         scope.launch {
+            val voiceAndPipFlow = combine(
+                carMicStreamer.telemetry,
+                _assistantState,
+                _voiceReplyState,
+                _pipState,
+            ) { mic, assist, reply, pip ->
+                listOf(mic, assist, reply, pip)
+            }
             combine(
                 _linkState,
                 preferences.settings,
@@ -173,6 +222,7 @@ class ReceiverConnectionManager(context: Context) {
                 _unreadNotificationKeys,
                 _feedbackMessage,
                 audioPlayer.telemetry,
+                voiceAndPipFlow,
             ) { values ->
                 @Suppress("UNCHECKED_CAST")
                 val discovered = values[3] as List<DiscoveredSender>
@@ -182,6 +232,8 @@ class ReceiverConnectionManager(context: Context) {
                 val recent = values[8] as List<ControlPacket.CarNotification>
                 @Suppress("UNCHECKED_CAST")
                 val unreadKeys = values[9] as Set<String>
+                @Suppress("UNCHECKED_CAST")
+                val extra = values[12] as List<Any>
                 ReceiverUiState(
                     linkState = values[0] as ReceiverLinkState,
                     settings = values[1] as ReceiverSettings,
@@ -189,7 +241,11 @@ class ReceiverConnectionManager(context: Context) {
                     discoveredSenders = discovered,
                     videoTelemetry = values[4] as VideoTelemetry,
                     audioTelemetry = values[11] as AudioTelemetry,
+                    carMicTelemetry = extra[0] as CarMicTelemetry,
                     mediaState = values[5] as ControlPacket.MediaState,
+                    assistantState = extra[1] as ControlPacket.AssistantState,
+                    voiceReplyState = extra[2] as VoiceReplyUiState,
+                    pipState = extra[3] as ControlPacket.PipState,
                     dockApps = dockApps,
                     activeNotification = values[7] as ControlPacket.CarNotification?,
                     recentNotifications = recent,
@@ -291,6 +347,7 @@ class ReceiverConnectionManager(context: Context) {
      */
     fun onActivityStopped() {
         _uiVisible.value = false
+        stopCarMicAndResetVoiceUi()
         audioClient.stop()
         videoClient.stop()
         videoDecoder.detachSurface()
@@ -347,12 +404,16 @@ class ReceiverConnectionManager(context: Context) {
         pinnedTarget = null
         connectionLoopJob?.cancel()
         connectionLoopJob = null
+        stopCarMicAndResetVoiceUi()
         audioClient.stop()
         videoClient.stop()
         videoDecoder.resetStream()
         controlClient.closeCurrent()
         _linkState.value = ReceiverLinkState.Idle
         _mediaState.value = ControlPacket.MediaState()
+        _assistantState.value = ControlPacket.AssistantState()
+        _voiceReplyState.value = VoiceReplyUiState()
+        _pipState.value = ControlPacket.PipState()
         _activeNotification.value = null
         _recentNotifications.value = emptyList()
         _unreadNotificationKeys.value = emptySet()
@@ -416,6 +477,60 @@ class ReceiverConnectionManager(context: Context) {
 
     fun setNotificationDurationSec(seconds: Int) {
         preferences.setNotificationDurationSec(seconds)
+    }
+
+    fun setVoiceReplyAutoSendSec(seconds: Int) {
+        preferences.setVoiceReplyAutoSendSec(seconds)
+    }
+
+    fun setVoiceReplyTtsReadback(enabled: Boolean) {
+        preferences.setVoiceReplyTtsReadback(enabled)
+    }
+
+    fun setCarMicEnabled(enabled: Boolean) {
+        preferences.setCarMicEnabled(enabled)
+        if (!enabled) {
+            carMicStreamer.stop()
+        }
+    }
+
+    fun setCarMicGain(gain: Float) {
+        preferences.setCarMicGain(gain)
+    }
+
+    fun setCarMicUseVoiceRecSource(enabled: Boolean) {
+        preferences.setCarMicUseVoiceRecSource(enabled)
+    }
+
+    fun setCarMicNoiseFilter(enabled: Boolean) {
+        preferences.setCarMicNoiseFilter(enabled)
+    }
+
+    fun hasMicPermission(): Boolean = carMicStreamer.hasRecordPermission()
+
+    fun toggleCabinMicTest(playBackSample: Boolean = false): Boolean {
+        val cur = carMicStreamer.telemetry.value
+        if (cur.testing) {
+            carMicStreamer.stop()
+            audioPlayer.setVoiceMuted(false)
+            return true
+        }
+        audioPlayer.setVoiceMuted(true)
+        val started = carMicStreamer.startLocalCalibrationTest(
+            optionsProvider = { currentMicOptions() },
+            playBackSampleAfter = playBackSample,
+        )
+        if (!started) {
+            audioPlayer.setVoiceMuted(false)
+        }
+        return started
+    }
+
+    fun stopCabinMicTest() {
+        if (carMicStreamer.telemetry.value.testing) {
+            carMicStreamer.stop()
+            audioPlayer.setVoiceMuted(false)
+        }
     }
 
     fun markRecentNotificationsRead() {
@@ -577,9 +692,296 @@ class ReceiverConnectionManager(context: Context) {
     }
 
     fun triggerVoiceAssistant() {
+        if (_assistantState.value.phase.isActive) {
+            cancelVoiceAssistant()
+            return
+        }
+        cancelVoiceReply(silent = true)
+        micStartDelayJob?.cancel()
+
+        val settings = preferences.settings.value
+        val hostIp = (_linkState.value as? ReceiverLinkState.Connected)?.session?.hostIp
+        val canUseCarMic = settings.carMicEnabled && carMicStreamer.hasRecordPermission() && !hostIp.isNullOrBlank()
+
+        audioPlayer.setVoiceMuted(true)
+        chimePlayer.playWakeChime()
+        _assistantState.value = ControlPacket.AssistantState(
+            phase = AssistantPhase.LISTENING,
+            subtitle = if (canUseCarMic) "Car Mic · Listening…" else "Listening…",
+            carMicInjected = canUseCarMic,
+        )
+
         scope.launch {
             controlClient.send(ControlPacket.TriggerAssistant)
         }
+
+        if (canUseCarMic) {
+            val targetHost = requireNotNull(hostIp)
+            micStartDelayJob = scope.launch(Dispatchers.IO) {
+                delay(WAKE_CHIME_MIC_DELAY_MS)
+                if (_assistantState.value.phase == AssistantPhase.LISTENING) {
+                    carMicStreamer.startStreamingToPhone(targetHost, currentMicOptions())
+                }
+            }
+        }
+    }
+
+    fun cancelVoiceAssistant() {
+        micStartDelayJob?.cancel()
+        carMicStreamer.stop()
+        val wasActive = _assistantState.value.phase.isActive
+        _assistantState.value = ControlPacket.AssistantState(AssistantPhase.IDLE)
+        audioPlayer.setVoiceMuted(false)
+        if (wasActive) {
+            chimePlayer.playCloseChime()
+        }
+        scope.launch {
+            controlClient.send(ControlPacket.CancelAssistant)
+        }
+    }
+
+    fun startVoiceReply(notificationKey: String): Boolean {
+        if (notificationKey.isBlank()) return false
+        val settings = preferences.settings.value
+        val hostIp = (_linkState.value as? ReceiverLinkState.Connected)?.session?.hostIp
+        if (hostIp.isNullOrBlank()) return false
+        if (settings.carMicEnabled && !carMicStreamer.hasRecordPermission()) {
+            return false
+        }
+
+        voiceSentResetJob?.cancel()
+        micStartDelayJob?.cancel()
+        if (_assistantState.value.phase.isActive) {
+            cancelVoiceAssistant()
+        }
+
+        audioPlayer.setVoiceMuted(true)
+        chimePlayer.playWakeChime()
+        _voiceReplyState.value = VoiceReplyUiState(
+            activeKey = notificationKey,
+            stage = VoiceReplyStage.LISTENING,
+            transcript = "",
+            errorMessage = null,
+        )
+
+        scope.launch {
+            controlClient.send(
+                ControlPacket.VoiceSessionControl(
+                    mode = VoiceSessionMode.NOTIFICATION_REPLY,
+                    active = true,
+                    targetKey = notificationKey,
+                )
+            )
+        }
+
+        if (settings.carMicEnabled) {
+            micStartDelayJob = scope.launch(Dispatchers.IO) {
+                delay(WAKE_CHIME_MIC_DELAY_MS)
+                val st = _voiceReplyState.value
+                if (st.activeKey == notificationKey && st.stage == VoiceReplyStage.LISTENING) {
+                    carMicStreamer.startStreamingToPhone(hostIp, currentMicOptions())
+                }
+            }
+        }
+        return true
+    }
+
+    fun finishVoiceReplySpeaking(notificationKey: String) {
+        val cur = _voiceReplyState.value
+        if (cur.activeKey != notificationKey || cur.stage != VoiceReplyStage.LISTENING) return
+        micStartDelayJob?.cancel()
+        carMicStreamer.stop()
+        _voiceReplyState.value = cur.copy(stage = VoiceReplyStage.PROCESSING)
+        scope.launch {
+            controlClient.send(
+                ControlPacket.VoiceSessionControl(
+                    mode = VoiceSessionMode.NOTIFICATION_REPLY,
+                    active = false,
+                    targetKey = notificationKey,
+                )
+            )
+        }
+    }
+
+    fun confirmVoiceReplySend(notificationKey: String, replyText: String) {
+        val trimmed = replyText.trim()
+        if (trimmed.isEmpty()) return
+        micStartDelayJob?.cancel()
+        carMicStreamer.stop()
+        audioPlayer.setVoiceMuted(false)
+        chimePlayer.playConfirmChime()
+
+        _voiceReplyState.value = VoiceReplyUiState(
+            activeKey = notificationKey,
+            stage = VoiceReplyStage.SENT,
+            transcript = trimmed,
+        )
+        scope.launch {
+            controlClient.send(
+                ControlPacket.NotificationAction(
+                    notificationKey = notificationKey,
+                    action = NotificationActionType.REPLY,
+                    replyText = trimmed,
+                )
+            )
+            controlClient.send(
+                ControlPacket.VoiceSessionControl(
+                    mode = VoiceSessionMode.NOTIFICATION_REPLY,
+                    active = false,
+                    targetKey = "",
+                )
+            )
+        }
+
+        voiceSentResetJob?.cancel()
+        voiceSentResetJob = scope.launch(Dispatchers.IO) {
+            delay(1_250L)
+            if (_activeNotification.value?.key == notificationKey) {
+                _activeNotification.value = null
+            }
+            removeNotificationFromHistory(notificationKey)
+            if (_voiceReplyState.value.activeKey == notificationKey) {
+                _voiceReplyState.value = VoiceReplyUiState()
+            }
+        }
+    }
+
+    fun cancelVoiceReply(silent: Boolean = false) {
+        val wasActive = _voiceReplyState.value.isActive
+        micStartDelayJob?.cancel()
+        voiceSentResetJob?.cancel()
+        carMicStreamer.stop()
+        audioPlayer.setVoiceMuted(false)
+        _voiceReplyState.value = VoiceReplyUiState()
+        if (wasActive && !silent) {
+            chimePlayer.playCloseChime()
+        }
+        if (wasActive) {
+            scope.launch {
+                controlClient.send(
+                    ControlPacket.VoiceSessionControl(
+                        mode = VoiceSessionMode.NOTIFICATION_REPLY,
+                        active = false,
+                        targetKey = "",
+                    )
+                )
+            }
+        }
+    }
+
+    fun sendPipCommand(action: PipAction, corner: PipCorner = _pipState.value.corner) {
+        when (action) {
+            PipAction.SET_CORNER -> {
+                _pipState.value = _pipState.value.copy(corner = corner)
+            }
+            PipAction.DOCK_FULL -> {
+                preferences.setCarLayoutMode(CarLayoutMode.FULL)
+                _pipState.value = _pipState.value.copy(active = false)
+            }
+            PipAction.DOCK_PRIMARY, PipAction.DOCK_SECONDARY -> {
+                if (!preferences.settings.value.carLayoutMode.isSplit) {
+                    val splitMode = DimensionUtils.defaultSplitForViewport(
+                        viewportWidth = reportedViewportWidth,
+                        viewportHeight = reportedViewportHeight,
+                    )
+                    preferences.setCarLayoutMode(splitMode)
+                }
+                _pipState.value = _pipState.value.copy(active = false)
+            }
+            PipAction.FLOAT_ACTIVE_PANE, PipAction.FLOAT_PRIMARY, PipAction.FLOAT_SECONDARY -> {
+                if (preferences.settings.value.carLayoutMode.isSplit) {
+                    preferences.setCarLayoutMode(CarLayoutMode.FULL)
+                }
+            }
+            PipAction.CLOSE -> {
+                _pipState.value = _pipState.value.copy(active = false)
+            }
+        }
+        scope.launch {
+            controlClient.send(ControlPacket.PipCommand(action = action, corner = corner))
+        }
+    }
+
+    private fun handleAssistantStateFromPhone(state: ControlPacket.AssistantState) {
+        val prevPhase = _assistantState.value.phase
+        _assistantState.value = state
+        when (state.phase) {
+            AssistantPhase.LISTENING -> {
+                audioPlayer.setVoiceMuted(true)
+            }
+            AssistantPhase.THINKING, AssistantPhase.SPEAKING -> {
+                // Strict half-duplex: stop car mic uplink immediately & unmute car speakers for Gemini TTS!
+                micStartDelayJob?.cancel()
+                carMicStreamer.stop()
+                audioPlayer.setVoiceMuted(false)
+            }
+            AssistantPhase.IDLE -> {
+                micStartDelayJob?.cancel()
+                carMicStreamer.stop()
+                audioPlayer.setVoiceMuted(false)
+                if (prevPhase.isActive) {
+                    chimePlayer.playCloseChime()
+                }
+            }
+        }
+    }
+
+    private fun handleVoiceTranscriptFromPhone(packet: ControlPacket.VoiceTranscript) {
+        val cur = _voiceReplyState.value
+        if (cur.activeKey == null || cur.activeKey != packet.targetKey) return
+
+        if (!packet.isFinal) {
+            if (packet.text.isNotBlank()) {
+                _voiceReplyState.value = cur.copy(
+                    stage = VoiceReplyStage.LISTENING,
+                    transcript = packet.text,
+                    errorMessage = null,
+                )
+            }
+            return
+        }
+
+        // Final transcript arrived: close car mic immediately & unmute speakers for TTS readback!
+        micStartDelayJob?.cancel()
+        carMicStreamer.stop()
+        audioPlayer.setVoiceMuted(false)
+
+        val cleaned = packet.text.trim()
+        if (packet.error == VoiceTranscriptError.NONE && cleaned.isNotEmpty()) {
+            _voiceReplyState.value = cur.copy(
+                stage = VoiceReplyStage.VERIFY,
+                transcript = cleaned,
+                errorMessage = null,
+            )
+        } else {
+            chimePlayer.playCloseChime()
+            val msg = when (packet.error) {
+                VoiceTranscriptError.NO_MATCH -> "Didn't catch that — cabin noise or silence"
+                else -> "Speech recognition unavailable on phone"
+            }
+            _voiceReplyState.value = cur.copy(
+                stage = VoiceReplyStage.ERROR,
+                errorMessage = msg,
+            )
+        }
+    }
+
+    private fun currentMicOptions(): CarMicCaptureOptions {
+        val s = preferences.settings.value
+        return CarMicCaptureOptions(
+            gainMultiplier = s.carMicGain,
+            useVoiceRecognitionSource = s.carMicUseVoiceRecSource,
+            noiseFilterEnabled = s.carMicNoiseFilter,
+        )
+    }
+
+    private fun stopCarMicAndResetVoiceUi() {
+        micStartDelayJob?.cancel()
+        voiceSentResetJob?.cancel()
+        carMicStreamer.stop()
+        audioPlayer.setVoiceMuted(false)
+        _assistantState.value = ControlPacket.AssistantState()
+        _voiceReplyState.value = VoiceReplyUiState()
     }
 
     fun launchAppInPane(targetPane: TargetPane, packageName: String) {
@@ -678,6 +1080,7 @@ class ReceiverConnectionManager(context: Context) {
 
     fun shutdown() {
         disconnect()
+        chimePlayer.release()
         discoveryClient.stop()
         gatewayDetector.unregisterNetworkCallback(networkCallback)
         networkCallback = null
@@ -745,7 +1148,19 @@ class ReceiverConnectionManager(context: Context) {
                                 if (_activeNotification.value?.key == dismiss.key) {
                                     _activeNotification.value = null
                                 }
+                                if (_voiceReplyState.value.activeKey == dismiss.key) {
+                                    cancelVoiceReply(silent = true)
+                                }
                                 removeNotificationFromHistory(dismiss.key)
+                            },
+                            onAssistantState = { state ->
+                                handleAssistantStateFromPhone(state)
+                            },
+                            onVoiceTranscript = { transcript ->
+                                handleVoiceTranscriptFromPhone(transcript)
+                            },
+                            onPipState = { pip ->
+                                _pipState.value = pip
                             },
                         )
                     } catch (e: CancellationException) {
@@ -868,5 +1283,6 @@ class ReceiverConnectionManager(context: Context) {
         private const val MAX_BACKOFF_MS = 3_000L
         private const val MAX_TOUCH_QUEUE_SIZE = 256
         private const val MAX_RECENT_NOTIFICATIONS = 10
+        private const val WAKE_CHIME_MIC_DELAY_MS = 175L
     }
 }

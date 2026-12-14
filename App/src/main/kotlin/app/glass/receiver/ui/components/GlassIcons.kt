@@ -563,6 +563,33 @@ object GlassIcons {
         }
     }
 
+    val PipFloat: ImageVector by lazy {
+        strokeIcon("PipFloat") {
+            // Outer screen frame
+            moveTo(5f, 4.5f)
+            lineTo(19f, 4.5f)
+            arcTo(2f, 2f, 0f, false, true, 21f, 6.5f)
+            lineTo(21f, 17.5f)
+            arcTo(2f, 2f, 0f, false, true, 19f, 19.5f)
+            lineTo(5f, 19.5f)
+            arcTo(2f, 2f, 0f, false, true, 3f, 17.5f)
+            lineTo(3f, 6.5f)
+            arcTo(2f, 2f, 0f, false, true, 5f, 4.5f)
+            close()
+            // Floating rounded PiP card inside bottom-right
+            moveTo(12.5f, 11.5f)
+            lineTo(18f, 11.5f)
+            arcTo(1f, 1f, 0f, false, true, 19f, 12.5f)
+            lineTo(19f, 16.5f)
+            arcTo(1f, 1f, 0f, false, true, 18f, 17.5f)
+            lineTo(12.5f, 17.5f)
+            arcTo(1f, 1f, 0f, false, true, 11.5f, 16.5f)
+            lineTo(11.5f, 12.5f)
+            arcTo(1f, 1f, 0f, false, true, 12.5f, 11.5f)
+            close()
+        }
+    }
+
     private fun strokeIcon(
         name: String,
         block: PathBuilder.() -> Unit,

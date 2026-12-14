@@ -1,6 +1,10 @@
 package app.glass.receiver.ui
 
 import android.graphics.BitmapFactory
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -53,6 +57,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.glass.protocol.AssistantPhase
 import app.glass.protocol.CarLayoutMode
 import app.glass.protocol.ControlPacket
 import app.glass.protocol.DockAppEntry
@@ -86,6 +91,8 @@ fun CarOsTaskbar(
     position: TaskbarPosition,
     carLayoutMode: CarLayoutMode,
     mediaState: ControlPacket.MediaState,
+    assistantState: ControlPacket.AssistantState = ControlPacket.AssistantState(),
+    micRmsLevel: Float = 0f,
     dockApps: List<DockAppEntry>,
     unreadNotificationCount: Int,
     hasRecentNotifications: Boolean,
@@ -93,6 +100,7 @@ fun CarOsTaskbar(
     onNavAction: (NavAction) -> Unit,
     onMediaAction: (MediaAction) -> Unit,
     onTriggerAssistant: () -> Unit,
+    onCancelAssistant: () -> Unit = {},
     onLaunchApp: (TargetPane, String) -> Unit,
     onCycleLayoutMode: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -128,6 +136,8 @@ fun CarOsTaskbar(
             clockText = clockText,
             carLayoutMode = carLayoutMode,
             mediaState = mediaState,
+            assistantState = assistantState,
+            micRmsLevel = micRmsLevel,
             artworkBitmap = artworkBitmap,
             dockApps = decodedDockApps,
             unreadNotificationCount = unreadNotificationCount,
@@ -139,6 +149,7 @@ fun CarOsTaskbar(
             onMusicWidgetTap = onMusicWidgetTap,
             onMediaAction = onMediaAction,
             onTriggerAssistant = onTriggerAssistant,
+            onCancelAssistant = onCancelAssistant,
             onCycleLayoutMode = onCycleLayoutMode,
             onOpenSettings = onOpenSettings,
         )
@@ -148,6 +159,7 @@ fun CarOsTaskbar(
             clockText = clockText,
             carLayoutMode = carLayoutMode,
             mediaState = mediaState,
+            assistantActive = assistantState.phase.isActive,
             artworkBitmap = artworkBitmap,
             dockApps = decodedDockApps,
             unreadNotificationCount = unreadNotificationCount,
@@ -170,6 +182,8 @@ private fun BottomCarTaskbar(
     clockText: String,
     carLayoutMode: CarLayoutMode,
     mediaState: ControlPacket.MediaState,
+    assistantState: ControlPacket.AssistantState,
+    micRmsLevel: Float,
     artworkBitmap: ImageBitmap?,
     dockApps: List<Pair<DockAppEntry, ImageBitmap?>>,
     unreadNotificationCount: Int,
@@ -181,6 +195,7 @@ private fun BottomCarTaskbar(
     onMusicWidgetTap: () -> Unit,
     onMediaAction: (MediaAction) -> Unit,
     onTriggerAssistant: () -> Unit,
+    onCancelAssistant: () -> Unit,
     onCycleLayoutMode: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
@@ -247,17 +262,33 @@ private fun BottomCarTaskbar(
                     )
                 }
 
-                // 4. Hero Live Now Playing Music Widget (expands cleanly across center)
-                BottomNowPlayingWidget(
-                    mediaState = mediaState,
-                    artworkBitmap = artworkBitmap,
-                    onWidgetTap = onMusicWidgetTap,
-                    onPlayPause = { onMediaAction(MediaAction.PLAY_PAUSE) },
-                    onNext = { onMediaAction(MediaAction.NEXT) },
+                // 4. Hero Center Slot: Live Now Playing Music Widget <-> Option 2B Gemini Assistant Morph!
+                AnimatedContent(
+                    targetState = assistantState.phase.isActive,
+                    transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(140)) },
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight(),
-                )
+                    label = "taskbar_voice_morph",
+                ) { isAssistantActive ->
+                    if (isAssistantActive) {
+                        BottomAssistantMorphWidget(
+                            assistantState = assistantState,
+                            micRmsLevel = micRmsLevel,
+                            onCancel = onCancelAssistant,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    } else {
+                        BottomNowPlayingWidget(
+                            mediaState = mediaState,
+                            artworkBitmap = artworkBitmap,
+                            onWidgetTap = onMusicWidgetTap,
+                            onPlayPause = { onMediaAction(MediaAction.PLAY_PAUSE) },
+                            onNext = { onMediaAction(MediaAction.NEXT) },
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+                }
 
                 // 5. Recent Alerts Bell with live unread cyan badge
                 TaskbarNotificationBellButton(
@@ -277,12 +308,13 @@ private fun BottomCarTaskbar(
                     onClick = onCycleLayoutMode,
                 )
 
-                // 7. Voice Assistant quick button
+                // 7. Voice Assistant quick button (glows active cyan while Gemini session is live)
                 TaskbarIconButton(
                     icon = GlassIcons.Mic,
-                    contentDescription = "Voice Assistant",
-                    tint = GlassColors.Accent,
-                    accent = false,
+                    contentDescription = if (assistantState.phase.isActive) "Cancel Assistant" else "Voice Assistant",
+                    tint = if (assistantState.phase.isActive) Color(0xFF041420) else GlassColors.Accent,
+                    accent = assistantState.phase.isActive,
+                    filledAccent = assistantState.phase.isActive,
                     size = 48.dp,
                     onClick = onTriggerAssistant,
                 )
@@ -297,6 +329,7 @@ private fun SideCarTaskbar(
     clockText: String,
     carLayoutMode: CarLayoutMode,
     mediaState: ControlPacket.MediaState,
+    assistantActive: Boolean,
     artworkBitmap: ImageBitmap?,
     dockApps: List<Pair<DockAppEntry, ImageBitmap?>>,
     unreadNotificationCount: Int,
@@ -439,9 +472,10 @@ private fun SideCarTaskbar(
 
                 TaskbarIconButton(
                     icon = GlassIcons.Mic,
-                    contentDescription = "Voice Assistant",
-                    tint = GlassColors.Accent,
-                    accent = false,
+                    contentDescription = if (assistantActive) "Cancel Assistant" else "Voice Assistant",
+                    tint = if (assistantActive) Color(0xFF041420) else GlassColors.Accent,
+                    accent = assistantActive,
+                    filledAccent = assistantActive,
                     size = 50.dp,
                     onClick = onTriggerAssistant,
                 )
@@ -454,6 +488,182 @@ private fun SideCarTaskbar(
                     .width(1.dp)
                     .fillMaxHeight()
                     .background(GlassColors.Accent.copy(alpha = 0.22f)),
+            )
+        }
+    }
+}
+
+@Composable
+private fun BottomAssistantMorphWidget(
+    assistantState: ControlPacket.AssistantState,
+    micRmsLevel: Float,
+    onCancel: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val phaseColor = when (assistantState.phase) {
+        AssistantPhase.LISTENING -> GlassColors.Accent
+        AssistantPhase.THINKING -> Color(0xFFA78BFA)
+        AssistantPhase.SPEAKING -> GlassColors.Ready
+        AssistantPhase.IDLE -> GlassColors.Accent
+    }
+    val titleText = when (assistantState.phase) {
+        AssistantPhase.LISTENING -> "Listening…"
+        AssistantPhase.THINKING -> "Thinking…"
+        AssistantPhase.SPEAKING -> "Gemini"
+        AssistantPhase.IDLE -> "Assistant"
+    }
+    val subText = assistantState.subtitle.ifBlank {
+        when (assistantState.phase) {
+            AssistantPhase.LISTENING -> if (assistantState.carMicInjected) "Car Mic active" else "Speak now"
+            AssistantPhase.THINKING -> "Processing request"
+            AssistantPhase.SPEAKING -> "Speaking via Car Audio"
+            AssistantPhase.IDLE -> ""
+        }
+    }
+
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(20.dp))
+            .background(
+                Brush.horizontalGradient(
+                    colors = listOf(Color(0xFF13223A), Color(0xFF1B1F3C), Color(0xFF102036)),
+                )
+            )
+            .border(1.5.dp, phaseColor.copy(alpha = 0.80f), RoundedCornerShape(20.dp))
+            .padding(start = 12.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        VoiceWaveVisualizer(
+            phase = assistantState.phase,
+            micRmsLevel = micRmsLevel,
+        )
+
+        Spacer(Modifier.width(12.dp))
+
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.Center,
+        ) {
+            Text(
+                text = titleText,
+                style = MaterialTheme.typography.titleMedium.copy(
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                ),
+                color = GlassColors.TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (subText.isNotBlank()) {
+                Text(
+                    text = subText,
+                    style = MaterialTheme.typography.bodyMedium.copy(fontSize = 12.sp),
+                    color = phaseColor.copy(alpha = 0.92f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+
+        Spacer(Modifier.width(6.dp))
+
+        Surface(
+            modifier = Modifier.size(40.dp),
+            shape = CircleShape,
+            color = Color.White.copy(alpha = 0.12f),
+            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.16f)),
+            onClick = onCancel,
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = GlassIcons.Close,
+                    contentDescription = "Cancel assistant",
+                    tint = GlassColors.TextPrimary,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun VoiceWaveVisualizer(
+    phase: AssistantPhase,
+    micRmsLevel: Float,
+    modifier: Modifier = Modifier,
+) {
+    val transition = rememberInfiniteTransition(label = "voice_wave")
+    val p1 by transition.animateFloat(
+        initialValue = 0.25f,
+        targetValue = 1.0f,
+        animationSpec = infiniteRepeatable(tween(560, easing = FastOutSlowInEasing), RepeatMode.Reverse),
+        label = "b1",
+    )
+    val p2 by transition.animateFloat(
+        initialValue = 0.95f,
+        targetValue = 0.30f,
+        animationSpec = infiniteRepeatable(tween(490, easing = FastOutSlowInEasing), RepeatMode.Reverse),
+        label = "b2",
+    )
+    val p3 by transition.animateFloat(
+        initialValue = 0.35f,
+        targetValue = 1.0f,
+        animationSpec = infiniteRepeatable(tween(630, easing = FastOutSlowInEasing), RepeatMode.Reverse),
+        label = "b3",
+    )
+    val p4 by transition.animateFloat(
+        initialValue = 0.85f,
+        targetValue = 0.25f,
+        animationSpec = infiniteRepeatable(tween(520, easing = FastOutSlowInEasing), RepeatMode.Reverse),
+        label = "b4",
+    )
+
+    val liveBoost = if (phase == AssistantPhase.LISTENING && micRmsLevel > 0.04f) {
+        (0.45f + micRmsLevel * 0.75f).coerceIn(0.45f, 1.15f)
+    } else if (phase == AssistantPhase.THINKING) {
+        0.55f
+    } else {
+        0.92f
+    }
+
+    val barColors = when (phase) {
+        AssistantPhase.LISTENING -> listOf(
+            GlassColors.Accent,
+            Color(0xFF60A5FA),
+            Color(0xFF818CF8),
+            Color(0xFFA78BFA),
+        )
+        AssistantPhase.THINKING -> listOf(
+            Color(0xFF818CF8),
+            Color(0xFFA78BFA),
+            Color(0xFF60A5FA),
+            GlassColors.Accent,
+        )
+        AssistantPhase.SPEAKING -> listOf(
+            GlassColors.Ready,
+            GlassColors.Accent,
+            GlassColors.Ready,
+            GlassColors.Accent,
+        )
+        AssistantPhase.IDLE -> List(4) { GlassColors.Accent }
+    }
+
+    val heights = listOf(p1, p2, p3, p4).map { frac ->
+        (8f + (22f * frac * liveBoost)).coerceIn(7f, 30f).dp
+    }
+
+    Row(
+        modifier = modifier.height(32.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        heights.forEachIndexed { idx, h ->
+            Box(
+                modifier = Modifier
+                    .width(4.5.dp)
+                    .height(h)
+                    .clip(CircleShape)
+                    .background(barColors[idx]),
             )
         }
     }
@@ -834,14 +1044,19 @@ private fun TaskbarIconButton(
     accent: Boolean,
     size: Dp,
     onClick: () -> Unit,
+    filledAccent: Boolean = false,
 ) {
     Surface(
         modifier = Modifier.size(size),
         shape = RoundedCornerShape(16.dp),
-        color = if (accent) GlassColors.AccentSoft else TaskbarCardBg,
+        color = when {
+            filledAccent -> GlassColors.Accent
+            accent -> GlassColors.AccentSoft
+            else -> TaskbarCardBg
+        },
         border = BorderStroke(
             width = 1.dp,
-            color = if (accent) GlassColors.Accent.copy(alpha = 0.6f) else TaskbarBorder,
+            color = if (accent || filledAccent) GlassColors.Accent.copy(alpha = 0.80f) else TaskbarBorder,
         ),
         onClick = onClick,
     ) {

@@ -39,14 +39,24 @@ data class ReceiverSettings(
     val swcVoiceKeyCode: Int = KeyEvent.KEYCODE_MEDIA_FAST_FORWARD,
     val swcPlayPauseKeyCode: Int = KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
     val swcForwardSkipKeys: Boolean = false,
-    // Smart Automotive Notifications
+    // Smart Automotive Notifications & Voice Reply
     val showNotifications: Boolean = true,
     val notificationPrivacyMode: Boolean = false,
     val notificationDurationSec: Int = DEFAULT_NOTIFICATION_DURATION_SEC,
+    val voiceReplyAutoSendSec: Int = DEFAULT_VOICE_REPLY_AUTO_SEND_SEC,
+    val voiceReplyTtsReadback: Boolean = true,
+    // Car Microphone over Wi-Fi (FYT UIS7862 calibrated)
+    val carMicEnabled: Boolean = true,
+    val carMicGain: Float = DEFAULT_CAR_MIC_GAIN,
+    val carMicUseVoiceRecSource: Boolean = false,
+    val carMicNoiseFilter: Boolean = true,
 )
 
 const val DEFAULT_NOTIFICATION_DURATION_SEC: Int = 18
 const val NOTIFICATION_DURATION_STAY: Int = 0
+const val DEFAULT_VOICE_REPLY_AUTO_SEND_SEC: Int = 8
+const val VOICE_REPLY_AUTO_SEND_OFF: Int = 0
+const val DEFAULT_CAR_MIC_GAIN: Float = 1.5f
 
 fun swcKeyDisplayName(keyCode: Int): String = when (keyCode) {
     SWC_KEY_DISABLED -> "Disabled"
@@ -153,6 +163,38 @@ class ReceiverPreferences(context: Context) {
         _settings.value = _settings.value.copy(notificationDurationSec = sanitized)
     }
 
+    fun setVoiceReplyAutoSendSec(seconds: Int) {
+        val sanitized = if (seconds in ALLOWED_VOICE_REPLY_AUTO_SEND) seconds else DEFAULT_VOICE_REPLY_AUTO_SEND_SEC
+        prefs.edit().putInt(KEY_VOICE_REPLY_AUTO_SEND_SEC, sanitized).apply()
+        _settings.value = _settings.value.copy(voiceReplyAutoSendSec = sanitized)
+    }
+
+    fun setVoiceReplyTtsReadback(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_VOICE_REPLY_TTS_READBACK, enabled).apply()
+        _settings.value = _settings.value.copy(voiceReplyTtsReadback = enabled)
+    }
+
+    fun setCarMicEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_CAR_MIC_ENABLED, enabled).apply()
+        _settings.value = _settings.value.copy(carMicEnabled = enabled)
+    }
+
+    fun setCarMicGain(gain: Float) {
+        val clamped = gain.coerceIn(1.0f, 2.5f)
+        prefs.edit().putFloat(KEY_CAR_MIC_GAIN, clamped).apply()
+        _settings.value = _settings.value.copy(carMicGain = clamped)
+    }
+
+    fun setCarMicUseVoiceRecSource(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_CAR_MIC_VOICE_REC, enabled).apply()
+        _settings.value = _settings.value.copy(carMicUseVoiceRecSource = enabled)
+    }
+
+    fun setCarMicNoiseFilter(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_CAR_MIC_NOISE_FILTER, enabled).apply()
+        _settings.value = _settings.value.copy(carMicNoiseFilter = enabled)
+    }
+
     private fun load(): ReceiverSettings {
         val presetName = prefs.getString(KEY_QUALITY_PRESET, QualityPreset.BALANCED.name)
         val preset = QualityPreset.entries.firstOrNull { it.name == presetName }
@@ -183,11 +225,20 @@ class ReceiverPreferences(context: Context) {
             notificationDurationSec = prefs.getInt(KEY_NOTIFICATION_DURATION_SEC, DEFAULT_NOTIFICATION_DURATION_SEC)
                 .takeIf { it in ALLOWED_NOTIFICATION_DURATIONS }
                 ?: DEFAULT_NOTIFICATION_DURATION_SEC,
+            voiceReplyAutoSendSec = prefs.getInt(KEY_VOICE_REPLY_AUTO_SEND_SEC, DEFAULT_VOICE_REPLY_AUTO_SEND_SEC)
+                .takeIf { it in ALLOWED_VOICE_REPLY_AUTO_SEND }
+                ?: DEFAULT_VOICE_REPLY_AUTO_SEND_SEC,
+            voiceReplyTtsReadback = prefs.getBoolean(KEY_VOICE_REPLY_TTS_READBACK, true),
+            carMicEnabled = prefs.getBoolean(KEY_CAR_MIC_ENABLED, true),
+            carMicGain = prefs.getFloat(KEY_CAR_MIC_GAIN, DEFAULT_CAR_MIC_GAIN).coerceIn(1.0f, 2.5f),
+            carMicUseVoiceRecSource = prefs.getBoolean(KEY_CAR_MIC_VOICE_REC, false),
+            carMicNoiseFilter = prefs.getBoolean(KEY_CAR_MIC_NOISE_FILTER, true),
         )
     }
 
     companion object {
         private val ALLOWED_NOTIFICATION_DURATIONS = setOf(12, 18, 25, NOTIFICATION_DURATION_STAY)
+        private val ALLOWED_VOICE_REPLY_AUTO_SEND = setOf(VOICE_REPLY_AUTO_SEND_OFF, 5, 8, 12)
         private const val PREFS_NAME = "glass_receiver_prefs"
         private const val KEY_AUTO_CONNECT = "auto_connect"
         private const val KEY_SHOW_STATS_HUD = "show_stats_hud"
@@ -203,5 +254,11 @@ class ReceiverPreferences(context: Context) {
         private const val KEY_SHOW_NOTIFICATIONS = "show_notifications"
         private const val KEY_NOTIFICATION_PRIVACY = "notification_privacy_mode"
         private const val KEY_NOTIFICATION_DURATION_SEC = "notification_duration_sec"
+        private const val KEY_VOICE_REPLY_AUTO_SEND_SEC = "voice_reply_auto_send_sec"
+        private const val KEY_VOICE_REPLY_TTS_READBACK = "voice_reply_tts_readback"
+        private const val KEY_CAR_MIC_ENABLED = "car_mic_enabled"
+        private const val KEY_CAR_MIC_GAIN = "car_mic_gain"
+        private const val KEY_CAR_MIC_VOICE_REC = "car_mic_voice_rec"
+        private const val KEY_CAR_MIC_NOISE_FILTER = "car_mic_noise_filter"
     }
 }

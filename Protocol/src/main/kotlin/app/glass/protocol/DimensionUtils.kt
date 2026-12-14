@@ -44,9 +44,13 @@ data class SplitLayoutSpec(
     val cornerRadiusPx: Int,
     val primaryDpi: Int,
     val secondaryDpi: Int,
+    val pipRect: PaneRect? = null,
+    val pipCorner: PipCorner = PipCorner.BOTTOM_LEFT,
+    val pipCornerRadiusPx: Int = GlassConstants.PIP_CORNER_RADIUS_PX,
 ) {
     val isSplit: Boolean get() = layoutMode.isSplit && secondaryRect != null
     val isVerticalSplit: Boolean get() = layoutMode.isVerticalSplit
+    val hasPip: Boolean get() = pipRect != null
 
     /** Normalized center of the gutter along the split axis (for Receiver handle placement). */
     val dividerCenterFraction: Float
@@ -120,6 +124,8 @@ object DimensionUtils {
         insetPx: Int = GlassConstants.DEFAULT_CAR_CARD_INSET_PX,
         gutterPx: Int = GlassConstants.DEFAULT_SPLIT_GUTTER_PX,
         cornerRadiusPx: Int = GlassConstants.DEFAULT_CARD_CORNER_RADIUS_PX,
+        pipActive: Boolean = false,
+        pipCorner: PipCorner = PipCorner.BOTTOM_LEFT,
     ): SplitLayoutSpec {
         val evenW = maxOf(64, canvasWidth and 1.inv())
         val evenH = maxOf(64, canvasHeight and 1.inv())
@@ -130,6 +136,12 @@ object DimensionUtils {
 
         val innerW = maxOf(4, (evenW - safeInset * 2) and 1.inv())
         val innerH = maxOf(4, (evenH - safeInset * 2) and 1.inv())
+        val computedPipRect = if (pipActive) {
+            computePipRect(evenW, evenH, pipCorner)
+        } else {
+            null
+        }
+        val pipRadius = GlassConstants.PIP_CORNER_RADIUS_PX.coerceIn(0, minOf(evenW, evenH) / 16)
 
         if (!layoutMode.isSplit) {
             return SplitLayoutSpec(
@@ -143,6 +155,9 @@ object DimensionUtils {
                 cornerRadiusPx = safeRadius,
                 primaryDpi = clampedFullDpi,
                 secondaryDpi = clampedFullDpi,
+                pipRect = computedPipRect,
+                pipCorner = pipCorner,
+                pipCornerRadiusPx = pipRadius,
             )
         }
 
@@ -167,6 +182,9 @@ object DimensionUtils {
                 cornerRadiusPx = safeRadius,
                 primaryDpi = primaryDpi,
                 secondaryDpi = secondaryDpi,
+                pipRect = computedPipRect,
+                pipCorner = pipCorner,
+                pipCornerRadiusPx = pipRadius,
             )
         } else {
             // Stacked (Top = Primary, Bottom = Secondary)
@@ -189,9 +207,77 @@ object DimensionUtils {
                 cornerRadiusPx = safeRadius,
                 primaryDpi = primaryDpi,
                 secondaryDpi = secondaryDpi,
+                pipRect = computedPipRect,
+                pipCorner = pipCorner,
+                pipCornerRadiusPx = pipRadius,
             )
         }
     }
+
+    /**
+     * Computes exact even-aligned 16:9 floating PiP card bounds in canvas pixel coordinates,
+     * respecting the Subaru FYT right-edge touch dead-zone (~44dp / ~8% right inset) and
+     * leaving room below Google Maps' top turn-by-turn banner in portrait viewports.
+     */
+    fun computePipRect(
+        canvasWidth: Int,
+        canvasHeight: Int,
+        corner: PipCorner,
+    ): PaneRect {
+        val evenW = maxOf(160, canvasWidth and 1.inv())
+        val evenH = maxOf(160, canvasHeight and 1.inv())
+        // Treat portrait and near-square automotive viewports (e.g., 768×820 minus bottom taskbar = 768×738)
+        // as vertical car canvases so PiP clears Maps' top banner and snaps Top/Bottom cleanly.
+        val isVertical = isVerticalCarViewport(evenW, evenH)
+
+        val rawW = (evenW * (if (isVertical) 0.45f else 0.36f)).toInt()
+        val maxWByHeight = ((evenH * 0.34f) * 16f / 9f).toInt()
+        val pipW = minOf(rawW, maxWByHeight).coerceIn(160, evenW - 32) and 1.inv()
+        val pipH = ((pipW * 9f / 16f).toInt().coerceIn(90, evenH - 32)) and 1.inv()
+
+        val leftMargin = (evenW * 0.024f).toInt().coerceIn(10, 24)
+        // Right-edge dead-zone clearance (~62px on 768px Subaru viewport ~= 44dp)
+        val rightMargin = (evenW * 0.082f).toInt().coerceIn(28, 72)
+        // Keep top corners below Google Maps' green turn banner in vertical/square driving viewports
+        val topMargin = if (isVertical) {
+            (evenH * 0.145f).toInt().coerceIn(72, 128)
+        } else {
+            (evenH * 0.04f).toInt().coerceIn(14, 32)
+        }
+        val bottomMargin = (evenH * 0.028f).toInt().coerceIn(12, 28)
+
+        val x = if (corner.isRight) {
+            (evenW - pipW - rightMargin).coerceAtLeast(leftMargin)
+        } else {
+            leftMargin
+        }
+        val y = if (corner.isTop) {
+            topMargin.coerceAtMost((evenH - pipH - bottomMargin).coerceAtLeast(8))
+        } else {
+            (evenH - pipH - bottomMargin).coerceAtLeast(8)
+        }
+
+        return PaneRect(x = x, y = y, width = pipW, height = pipH)
+    }
+
+    /**
+     * Returns true for portrait and near-square car canvases (aspect ratio `w/h <= 1.15`, e.g.
+     * Subaru `768×820` or `768×738` above taskbar), false for genuine horizontal/widescreen displays.
+     */
+    fun isVerticalCarViewport(viewportWidth: Int, viewportHeight: Int): Boolean =
+        viewportHeight * 1.15f >= viewportWidth
+
+    /**
+     * Orientation-aware default split layout when snapping a floating PiP card to an edge from Full Screen:
+     * - Vertical / portrait / near-square screens (e.g., 768x820 or 768x738 Subaru) -> Stacked Top/Bottom
+     * - Horizontal / widescreen displays (e.g., 1280x720 tablet) -> Side-by-Side
+     */
+    fun defaultSplitForViewport(viewportWidth: Int, viewportHeight: Int): CarLayoutMode =
+        if (isVerticalCarViewport(viewportWidth, viewportHeight)) {
+            CarLayoutMode.STACK_50_50
+        } else {
+            CarLayoutMode.SPLIT_50_50
+        }
 
     private fun computeHorizontalPaneDpi(paneWidth: Int, fullDpi: Int): Int {
         // Keep ~360-420dp logical width per side-by-side pane so mobile apps don't clip.

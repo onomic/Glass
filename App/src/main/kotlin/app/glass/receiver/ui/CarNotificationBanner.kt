@@ -72,14 +72,20 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.glass.protocol.AssistantPhase
 import app.glass.protocol.ControlPacket
 import app.glass.receiver.data.DEFAULT_NOTIFICATION_DURATION_SEC
+import app.glass.receiver.data.DEFAULT_VOICE_REPLY_AUTO_SEND_SEC
 import app.glass.receiver.data.NOTIFICATION_DURATION_STAY
+import app.glass.receiver.data.VOICE_REPLY_AUTO_SEND_OFF
+import app.glass.receiver.network.VoiceReplyStage
+import app.glass.receiver.network.VoiceReplyUiState
 import app.glass.receiver.ui.components.GlassIcons
 import app.glass.receiver.ui.theme.GlassColors
 import kotlinx.coroutines.delay
 import java.util.Locale
 import java.util.UUID
+import kotlin.math.ceil
 
 /**
  * Flagship automotive Notification Alert Card designed for effortless 0.6-second glanceability:
@@ -95,9 +101,17 @@ fun CarNotificationBanner(
     notification: ControlPacket.CarNotification?,
     privacyMode: Boolean,
     durationSec: Int = DEFAULT_NOTIFICATION_DURATION_SEC,
+    voiceReplyState: VoiceReplyUiState = VoiceReplyUiState(),
+    micRmsLevel: Float = 0f,
+    voiceReplyAutoSendSec: Int = DEFAULT_VOICE_REPLY_AUTO_SEND_SEC,
+    voiceReplyTtsReadback: Boolean = true,
     onDismissLocal: () -> Unit,
     onDismissOnPhone: () -> Unit,
     onReply: (notificationKey: String, replyText: String) -> Unit,
+    onStartVoiceReply: (notificationKey: String) -> Unit = {},
+    onFinishVoiceReplySpeaking: (notificationKey: String) -> Unit = {},
+    onConfirmVoiceReplySend: (notificationKey: String, replyText: String) -> Unit = { k, t -> onReply(k, t) },
+    onCancelVoiceReply: () -> Unit = {},
     onOpenInSplit: (ControlPacket.CarNotification) -> Unit,
     onTtsSpeakingChanged: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
@@ -130,11 +144,14 @@ fun CarNotificationBanner(
 
     var holdingOpen by remember(notification?.key, notification?.timestampMs) { mutableStateOf(false) }
     var privacyRevealed by remember(notification?.key, notification?.timestampMs) { mutableStateOf(false) }
-    var showReplies by remember(notification?.key, notification?.timestampMs) { mutableStateOf(false) }
     val progress = remember(notification?.key, notification?.timestampMs) { Animatable(1f) }
 
+    val voiceActiveForThisCard = notification != null &&
+        voiceReplyState.isActive &&
+        voiceReplyState.activeKey == notification.key
+
     val stayUntilDismissed = durationSec == NOTIFICATION_DURATION_STAY
-    val isPaused = stayUntilDismissed || holdingOpen || showReplies || isSpeaking
+    val isPaused = stayUntilDismissed || holdingOpen || isSpeaking || voiceActiveForThisCard
 
     LaunchedEffect(notification?.key, notification?.timestampMs, isPaused, durationSec) {
         if (notification == null) {
@@ -174,8 +191,17 @@ fun CarNotificationBanner(
         val iconBitmap = remember(current.key, current.iconBytes) {
             decodeNotifIcon(current.iconBytes)
         }
-        val hasQuickReplies = current.canReply && current.smartReplies.isNotEmpty()
+        val isVoiceActiveHere = voiceReplyState.isActive && voiceReplyState.activeKey == current.key
         val timeLabel = rememberRelativeTimeLabel(current.timestampMs)
+
+        val borderAccentColor = when {
+            isVoiceActiveHere && voiceReplyState.stage == VoiceReplyStage.SENT -> GlassColors.Ready
+            isVoiceActiveHere && voiceReplyState.stage == VoiceReplyStage.VERIFY -> GlassColors.Ready
+            isVoiceActiveHere && voiceReplyState.stage == VoiceReplyStage.ERROR -> GlassColors.Searching
+            isVoiceActiveHere -> GlassColors.Accent
+            isSpeaking || holdingOpen -> GlassColors.Accent.copy(alpha = 0.78f)
+            else -> GlassColors.Accent.copy(alpha = 0.50f)
+        }
 
         Box(
             modifier = Modifier.fillMaxWidth(),
@@ -185,7 +211,7 @@ fun CarNotificationBanner(
                 modifier = Modifier
                     .fillMaxWidth()
                     .widthIn(max = 640.dp)
-                    .pointerInput(current.key) {
+                    .pointerInput(current.key, isVoiceActiveHere) {
                         var totalDragX = 0f
                         var totalDragY = 0f
                         detectDragGestures(
@@ -194,6 +220,7 @@ fun CarNotificationBanner(
                                 totalDragY = 0f
                             },
                             onDrag = { _, dragAmount ->
+                                if (isVoiceActiveHere) return@detectDragGestures
                                 totalDragX += dragAmount.x
                                 totalDragY += dragAmount.y
                                 if (totalDragY < -54f || totalDragX < -95f) {
@@ -208,11 +235,7 @@ fun CarNotificationBanner(
                 color = Color(0xFA101827),
                 border = BorderStroke(
                     width = 1.5.dp,
-                    color = if (isSpeaking || holdingOpen) {
-                        GlassColors.Accent.copy(alpha = 0.78f)
-                    } else {
-                        GlassColors.Accent.copy(alpha = 0.50f)
-                    },
+                    color = borderAccentColor,
                 ),
                 shadowElevation = 24.dp,
             ) {
@@ -225,7 +248,7 @@ fun CarNotificationBanner(
                             )
                         ),
                 ) {
-                    // Tappable Header + Readable Body (tapping holds card open & reveals privacy text)
+                    // Tappable Header + Readable Body (remains visible during Voice Reply so context is never lost)
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -290,21 +313,30 @@ fun CarNotificationBanner(
                                         maxLines = 1,
                                     )
 
-                                    if (holdingOpen || showReplies || isSpeaking) {
+                                    val badgeLabel = when {
+                                        isVoiceActiveHere && voiceReplyState.stage == VoiceReplyStage.LISTENING -> "Listening…"
+                                        isVoiceActiveHere && voiceReplyState.stage == VoiceReplyStage.PROCESSING -> "Transcribing…"
+                                        isVoiceActiveHere && voiceReplyState.stage == VoiceReplyStage.VERIFY -> "Confirm"
+                                        isVoiceActiveHere && voiceReplyState.stage == VoiceReplyStage.SENT -> "Sent ✓"
+                                        isSpeaking -> "Reading…"
+                                        holdingOpen -> "Holding"
+                                        else -> null
+                                    }
+                                    if (badgeLabel != null) {
                                         Box(
                                             modifier = Modifier
                                                 .clip(CircleShape)
                                                 .background(GlassColors.AccentSoft)
-                                                .border(1.dp, GlassColors.Accent.copy(alpha = 0.45f), CircleShape)
+                                                .border(1.dp, borderAccentColor.copy(alpha = 0.65f), CircleShape)
                                                 .padding(horizontal = 8.dp, vertical = 2.dp),
                                         ) {
                                             Text(
-                                                text = if (isSpeaking) "Reading…" else "Holding",
+                                                text = badgeLabel,
                                                 style = MaterialTheme.typography.labelMedium.copy(
                                                     fontSize = 11.sp,
                                                     fontWeight = FontWeight.SemiBold,
                                                 ),
-                                                color = GlassColors.Accent,
+                                                color = borderAccentColor,
                                                 maxLines = 1,
                                             )
                                         }
@@ -314,7 +346,7 @@ fun CarNotificationBanner(
 
                             Spacer(Modifier.width(10.dp))
 
-                            // Generous 44dp Hide button (tucks into Taskbar Unread Tray)
+                            // Generous 44dp Hide / Cancel button
                             Surface(
                                 modifier = Modifier.size(44.dp),
                                 shape = CircleShape,
@@ -322,7 +354,11 @@ fun CarNotificationBanner(
                                 border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
                                 onClick = {
                                     ttsSpeaker.stop()
-                                    onDismissLocal()
+                                    if (isVoiceActiveHere) {
+                                        onCancelVoiceReply()
+                                    } else {
+                                        onDismissLocal()
+                                    }
                                 },
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
@@ -336,7 +372,7 @@ fun CarNotificationBanner(
                             }
                         }
 
-                        if (privacyMode && !privacyRevealed) {
+                        if (privacyMode && !privacyRevealed && !isVoiceActiveHere) {
                             Spacer(Modifier.height(12.dp))
                             Row(
                                 modifier = Modifier
@@ -364,171 +400,573 @@ fun CarNotificationBanner(
                             Text(
                                 text = current.text,
                                 style = MaterialTheme.typography.bodyLarge.copy(
-                                    fontSize = 18.sp,
-                                    lineHeight = 25.sp,
+                                    fontSize = if (isVoiceActiveHere) 16.sp else 18.sp,
+                                    lineHeight = if (isVoiceActiveHere) 22.sp else 25.sp,
                                     fontWeight = FontWeight.Normal,
                                 ),
                                 color = Color(0xFFEDF4FC),
-                                maxLines = if (holdingOpen) 6 else 3,
+                                maxLines = if (isVoiceActiveHere) 2 else if (holdingOpen) 6 else 3,
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
 
-                    // Always-Visible 52dp Primary Driving Actions (zero hunting!)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp)
-                            .padding(bottom = 14.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        CarAlertActionButton(
-                            icon = GlassIcons.VolumeUp,
-                            label = if (isSpeaking) "Stop" else "Listen",
-                            active = isSpeaking,
-                            accent = true,
-                            onClick = {
-                                holdingOpen = true
-                                if (isSpeaking) {
-                                    ttsSpeaker.stop()
-                                } else {
-                                    ttsSpeaker.speak(buildSpokenNotificationText(current))
-                                }
+                    // Bottom Section: Either Active 4-Stage Voice Reply Morph OR 4A Direct Action Row + Quick Chips
+                    if (isVoiceActiveHere) {
+                        NotificationVoiceReplyDock(
+                            notification = current,
+                            voiceReplyState = voiceReplyState,
+                            micRmsLevel = micRmsLevel,
+                            autoSendSec = voiceReplyAutoSendSec,
+                            ttsReadbackEnabled = voiceReplyTtsReadback,
+                            ttsSpeaker = ttsSpeaker,
+                            isTtsSpeaking = isSpeaking,
+                            onDoneSpeaking = { onFinishVoiceReplySpeaking(current.key) },
+                            onSendNow = { text ->
+                                ttsSpeaker.stop()
+                                onConfirmVoiceReplySend(current.key, text)
                             },
-                            modifier = Modifier.weight(1f),
+                            onRedo = {
+                                ttsSpeaker.stop()
+                                onStartVoiceReply(current.key)
+                            },
+                            onCancel = {
+                                ttsSpeaker.stop()
+                                onCancelVoiceReply()
+                            },
+                            onQuickReplyFallback = { reply ->
+                                ttsSpeaker.stop()
+                                onCancelVoiceReply()
+                                onReply(current.key, reply)
+                            },
                         )
-
-                        if (hasQuickReplies) {
+                    } else {
+                        // Always-Visible 52dp Option 4A Driving Actions: Listen | Voice Reply (Hero) | Open
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp)
+                                .padding(bottom = if (current.canReply && current.smartReplies.isNotEmpty()) 10.dp else 14.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
                             CarAlertActionButton(
-                                icon = GlassIcons.Send,
-                                label = "Reply",
-                                active = showReplies,
-                                accent = true,
+                                icon = GlassIcons.VolumeUp,
+                                label = if (isSpeaking) "Stop" else "Listen",
+                                active = isSpeaking,
+                                accent = !current.canReply,
                                 onClick = {
                                     holdingOpen = true
-                                    privacyRevealed = true
-                                    showReplies = !showReplies
+                                    if (isSpeaking) {
+                                        ttsSpeaker.stop()
+                                    } else {
+                                        ttsSpeaker.speak(buildSpokenNotificationText(current))
+                                    }
                                 },
-                                modifier = Modifier.weight(1f),
+                                modifier = Modifier.weight(0.95f),
                             )
-                        }
 
-                        CarAlertActionButton(
-                            icon = GlassIcons.SplitScreen,
-                            label = "Open",
-                            active = false,
-                            accent = !hasQuickReplies,
-                            onClick = {
-                                ttsSpeaker.stop()
-                                onOpenInSplit(current)
-                            },
-                            modifier = Modifier.weight(1f),
-                        )
+                            if (current.canReply) {
+                                CarAlertActionButton(
+                                    icon = GlassIcons.Mic,
+                                    label = "Voice Reply",
+                                    active = true,
+                                    accent = true,
+                                    onClick = {
+                                        holdingOpen = true
+                                        privacyRevealed = true
+                                        ttsSpeaker.stop()
+                                        onStartVoiceReply(current.key)
+                                    },
+                                    modifier = Modifier.weight(1.30f),
+                                )
+                            }
 
-                        if (!hasQuickReplies) {
                             CarAlertActionButton(
-                                icon = GlassIcons.Close,
-                                label = "Clear",
+                                icon = GlassIcons.SplitScreen,
+                                label = "Open",
                                 active = false,
                                 accent = false,
                                 onClick = {
                                     ttsSpeaker.stop()
-                                    onDismissOnPhone()
+                                    onOpenInSplit(current)
                                 },
-                                modifier = Modifier.weight(0.85f),
+                                modifier = Modifier.weight(0.90f),
                             )
-                        }
-                    }
 
-                    // Expandable 48dp 1-Tap Quick Reply Chips + Clear on Phone
-                    AnimatedVisibility(
-                        visible = showReplies && hasQuickReplies,
-                        enter = expandVertically(tween(180)) + fadeIn(tween(160)),
-                        exit = shrinkVertically(tween(150)) + fadeOut(tween(120)),
-                    ) {
-                        Column(modifier = Modifier.fillMaxWidth()) {
-                            HorizontalDivider(color = GlassColors.Hairline)
-                            Column(
+                            if (!current.canReply) {
+                                CarAlertActionButton(
+                                    icon = GlassIcons.Close,
+                                    label = "Clear",
+                                    active = false,
+                                    accent = false,
+                                    onClick = {
+                                        ttsSpeaker.stop()
+                                        onDismissOnPhone()
+                                    },
+                                    modifier = Modifier.weight(0.85f),
+                                )
+                            }
+                        }
+
+                        // Compact 1-Tap Quick Reply Chips directly beneath Option 4A row (zero extra submenu!)
+                        if (current.canReply) {
+                            Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                                    .padding(horizontal = 16.dp)
+                                    .padding(bottom = 14.dp)
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                ) {
-                                    Text(
-                                        text = "QUICK REPLY",
-                                        style = MaterialTheme.typography.labelMedium.copy(
-                                            fontSize = 11.sp,
-                                            letterSpacing = 1.sp,
-                                        ),
-                                        color = GlassColors.TextTertiary,
-                                    )
-                                    Surface(
-                                        shape = CircleShape,
-                                        color = Color.White.copy(alpha = 0.06f),
-                                        border = BorderStroke(1.dp, GlassColors.Hairline),
+                                current.smartReplies.forEach { reply ->
+                                    QuickReplyChip(
+                                        text = reply,
                                         onClick = {
                                             ttsSpeaker.stop()
-                                            onDismissOnPhone()
+                                            onReply(current.key, reply)
                                         },
+                                    )
+                                }
+                                Surface(
+                                    modifier = Modifier.defaultMinSize(minHeight = 44.dp),
+                                    shape = CircleShape,
+                                    color = Color.White.copy(alpha = 0.06f),
+                                    border = BorderStroke(1.dp, GlassColors.Hairline),
+                                    onClick = {
+                                        ttsSpeaker.stop()
+                                        onDismissOnPhone()
+                                    },
+                                ) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
                                     ) {
                                         Text(
                                             text = "Clear on Phone",
                                             style = MaterialTheme.typography.labelMedium,
                                             color = GlassColors.TextSecondary,
-                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                                        )
-                                    }
-                                }
-
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .horizontalScroll(rememberScrollState()),
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                ) {
-                                    current.smartReplies.forEach { reply ->
-                                        QuickReplyChip(
-                                            text = reply,
-                                            onClick = {
-                                                ttsSpeaker.stop()
-                                                onReply(current.key, reply)
-                                            },
                                         )
                                     }
                                 }
                             }
                         }
-                    }
 
-                    // Smooth 4dp glowing countdown bar along the bottom edge
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(4.dp)
-                            .background(Color.White.copy(alpha = 0.06f)),
-                    ) {
-                        val barFraction = if (stayUntilDismissed) 1f else progress.value.coerceIn(0f, 1f)
+                        // Smooth 4dp glowing dwell bar along the bottom edge
                         Box(
                             modifier = Modifier
-                                .fillMaxWidth(barFraction)
+                                .fillMaxWidth()
                                 .height(4.dp)
-                                .background(
-                                    if (isPaused) {
-                                        GlassColors.Accent.copy(alpha = 0.62f)
-                                    } else {
-                                        GlassColors.Accent
-                                    }
-                                ),
+                                .background(Color.White.copy(alpha = 0.06f)),
+                        ) {
+                            val barFraction = if (stayUntilDismissed) 1f else progress.value.coerceIn(0f, 1f)
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth(barFraction)
+                                    .height(4.dp)
+                                    .background(
+                                        if (isPaused) {
+                                            GlassColors.Accent.copy(alpha = 0.62f)
+                                        } else {
+                                            GlassColors.Accent
+                                        }
+                                    ),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Smooth 4-stage driver-safe Voice Reply dock embedded inside Alert Cards & Recent Alerts:
+ * 1. LISTENING / PROCESSING: live Car Mic waveform + streaming partial words + Done / Cancel
+ * 2. VERIFY: quoted transcript + optional TTS readback + post-readback Auto-Send countdown (Off/5s/8s/12s)
+ *    with oversized Send Now / Redo / Cancel buttons
+ * 3. ERROR: calm amber noise-recovery bar with Try Again + 1-tap Quick Reply chips
+ * 4. SENT: crisp emerald confirmation banner
+ */
+@Composable
+private fun NotificationVoiceReplyDock(
+    notification: ControlPacket.CarNotification,
+    voiceReplyState: VoiceReplyUiState,
+    micRmsLevel: Float,
+    autoSendSec: Int,
+    ttsReadbackEnabled: Boolean,
+    ttsSpeaker: CarTtsSpeaker,
+    isTtsSpeaking: Boolean,
+    onDoneSpeaking: () -> Unit,
+    onSendNow: (String) -> Unit,
+    onRedo: () -> Unit,
+    onCancel: () -> Unit,
+    onQuickReplyFallback: (String) -> Unit,
+) {
+    val autoSendProgress = remember(voiceReplyState.stage, voiceReplyState.transcript) { Animatable(1f) }
+    var readbackFinished by remember(voiceReplyState.stage, voiceReplyState.transcript) { mutableStateOf(!ttsReadbackEnabled) }
+    val latestIsTtsSpeaking by rememberUpdatedState(isTtsSpeaking)
+    val latestOnSendNow by rememberUpdatedState(onSendNow)
+
+    // Trigger TTS readback once on entering VERIFY and wait until speech completes before starting countdown
+    LaunchedEffect(voiceReplyState.stage, voiceReplyState.transcript, ttsReadbackEnabled) {
+        if (voiceReplyState.stage != VoiceReplyStage.VERIFY) {
+            readbackFinished = true
+            return@LaunchedEffect
+        }
+        if (ttsReadbackEnabled && voiceReplyState.transcript.isNotBlank()) {
+            readbackFinished = false
+            ttsSpeaker.speak("Sending: ${voiceReplyState.transcript}")
+            // Wait up to 900ms for TTS engine to start speaking (handles cold TTS init on head units)
+            var waitStartMs = 0L
+            while (!latestIsTtsSpeaking && waitStartMs < 900L) {
+                delay(60L)
+                waitStartMs += 60L
+            }
+            // If TTS started, wait patiently until it finishes speaking (capped at 15s safety bound)
+            var speakElapsedMs = 0L
+            while (latestIsTtsSpeaking && speakElapsedMs < 15_000L) {
+                delay(80L)
+                speakElapsedMs += 80L
+            }
+            // Tiny breath after readback so the driver hears the silence before countdown begins
+            delay(180L)
+            readbackFinished = true
+        } else {
+            readbackFinished = true
+        }
+    }
+
+    // Run calm Auto-Send countdown ONLY AFTER TTS readback completes!
+    LaunchedEffect(voiceReplyState.stage, voiceReplyState.transcript, readbackFinished, autoSendSec) {
+        if (voiceReplyState.stage != VoiceReplyStage.VERIFY || !readbackFinished) {
+            autoSendProgress.snapTo(1f)
+            return@LaunchedEffect
+        }
+        if (autoSendSec == VOICE_REPLY_AUTO_SEND_OFF || autoSendSec <= 0) {
+            autoSendProgress.snapTo(1f)
+            return@LaunchedEffect
+        }
+        autoSendProgress.snapTo(1f)
+        autoSendProgress.animateTo(
+            targetValue = 0f,
+            animationSpec = tween(durationMillis = autoSendSec * 1_000, easing = LinearEasing),
+        )
+        if (voiceReplyState.stage == VoiceReplyStage.VERIFY && autoSendProgress.value <= 0.001f) {
+            latestOnSendNow(voiceReplyState.transcript)
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        HorizontalDivider(color = GlassColors.Hairline)
+
+        when (voiceReplyState.stage) {
+            VoiceReplyStage.LISTENING, VoiceReplyStage.PROCESSING -> {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(Color(0xFF0A1424))
+                            .border(1.25.dp, GlassColors.Accent.copy(alpha = 0.65f), RoundedCornerShape(18.dp))
+                            .padding(horizontal = 14.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        VoiceWaveVisualizer(
+                            phase = if (voiceReplyState.stage == VoiceReplyStage.PROCESSING) {
+                                AssistantPhase.THINKING
+                            } else {
+                                AssistantPhase.LISTENING
+                            },
+                            micRmsLevel = micRmsLevel,
+                        )
+                        Text(
+                            text = when {
+                                voiceReplyState.transcript.isNotBlank() -> "“${voiceReplyState.transcript}”"
+                                voiceReplyState.stage == VoiceReplyStage.PROCESSING -> "Finishing transcription…"
+                                else -> "Listening via Car Mic…"
+                            },
+                            style = MaterialTheme.typography.titleMedium.copy(
+                                fontSize = 18.sp,
+                                lineHeight = 24.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            ),
+                            color = GlassColors.TextPrimary,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        CarAlertActionButton(
+                            icon = GlassIcons.CheckCircle,
+                            label = if (voiceReplyState.stage == VoiceReplyStage.PROCESSING) "Transcribing…" else "Done Speaking",
+                            active = true,
+                            accent = true,
+                            onClick = onDoneSpeaking,
+                            modifier = Modifier.weight(1.25f),
+                        )
+                        CarAlertActionButton(
+                            icon = GlassIcons.Close,
+                            label = "Cancel",
+                            active = false,
+                            accent = false,
+                            onClick = onCancel,
+                            modifier = Modifier.weight(0.85f),
                         )
                     }
                 }
             }
+
+            VoiceReplyStage.VERIFY -> {
+                val remainingSec = if (autoSendSec > 0) {
+                    ceil(autoSendProgress.value * autoSendSec).toInt().coerceAtLeast(1)
+                } else 0
+                val statusHint = when {
+                    !readbackFinished && ttsReadbackEnabled -> "Reading back your reply…"
+                    autoSendSec > 0 -> "Auto-sending in ${remainingSec}s · Tap Cancel to stop"
+                    else -> "Review your reply and tap Send Now"
+                }
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(Color(0xFF0E1D2D))
+                            .border(1.25.dp, GlassColors.Ready.copy(alpha = 0.65f), RoundedCornerShape(18.dp))
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = statusHint,
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            ),
+                            color = GlassColors.Ready,
+                        )
+                        Text(
+                            text = "“${voiceReplyState.transcript}”",
+                            style = MaterialTheme.typography.titleLarge.copy(
+                                fontSize = 20.sp,
+                                lineHeight = 26.sp,
+                                fontWeight = FontWeight.Bold,
+                            ),
+                            color = GlassColors.TextPrimary,
+                            maxLines = 4,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Surface(
+                            modifier = Modifier
+                                .weight(1.25f)
+                                .defaultMinSize(minHeight = 52.dp),
+                            shape = RoundedCornerShape(16.dp),
+                            color = GlassColors.Ready,
+                            onClick = { onSendNow(voiceReplyState.transcript) },
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center,
+                            ) {
+                                Icon(
+                                    imageVector = GlassIcons.Send,
+                                    contentDescription = null,
+                                    tint = Color(0xFF032117),
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(Modifier.width(7.dp))
+                                Text(
+                                    text = "Send Now",
+                                    style = MaterialTheme.typography.titleMedium.copy(
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    ),
+                                    color = Color(0xFF032117),
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+
+                        CarAlertActionButton(
+                            icon = GlassIcons.Mic,
+                            label = "Redo",
+                            active = false,
+                            accent = true,
+                            onClick = onRedo,
+                            modifier = Modifier.weight(0.90f),
+                        )
+
+                        Surface(
+                            modifier = Modifier
+                                .weight(0.90f)
+                                .defaultMinSize(minHeight = 52.dp),
+                            shape = RoundedCornerShape(16.dp),
+                            color = GlassColors.Danger.copy(alpha = 0.16f),
+                            border = BorderStroke(1.dp, GlassColors.Danger.copy(alpha = 0.55f)),
+                            onClick = onCancel,
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center,
+                            ) {
+                                Icon(
+                                    imageVector = GlassIcons.Close,
+                                    contentDescription = null,
+                                    tint = GlassColors.Danger,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(Modifier.width(5.dp))
+                                Text(
+                                    text = "Cancel",
+                                    style = MaterialTheme.typography.titleMedium.copy(
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                    ),
+                                    color = GlassColors.TextPrimary,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Glowing emerald post-readback countdown bar
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(5.dp)
+                        .background(Color.White.copy(alpha = 0.08f)),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(autoSendProgress.value.coerceIn(0f, 1f))
+                            .height(5.dp)
+                            .background(GlassColors.Ready),
+                    )
+                }
+            }
+
+            VoiceReplyStage.ERROR -> {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(GlassColors.SearchingSoft)
+                            .border(1.dp, GlassColors.Searching.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = voiceReplyState.errorMessage ?: "Didn't catch that — tap Try Again or pick a quick reply",
+                            style = MaterialTheme.typography.bodyLarge.copy(fontSize = 15.sp),
+                            color = GlassColors.Searching,
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        CarAlertActionButton(
+                            icon = GlassIcons.Mic,
+                            label = "Try Again",
+                            active = true,
+                            accent = true,
+                            onClick = onRedo,
+                            modifier = Modifier.weight(1.2f),
+                        )
+                        CarAlertActionButton(
+                            icon = GlassIcons.Close,
+                            label = "Cancel",
+                            active = false,
+                            accent = false,
+                            onClick = onCancel,
+                            modifier = Modifier.weight(0.8f),
+                        )
+                    }
+
+                    if (notification.smartReplies.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            notification.smartReplies.forEach { reply ->
+                                QuickReplyChip(
+                                    text = reply,
+                                    onClick = { onQuickReplyFallback(reply) },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            VoiceReplyStage.SENT -> {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(GlassColors.ReadySoft)
+                        .border(1.25.dp, GlassColors.Ready.copy(alpha = 0.65f), RoundedCornerShape(16.dp))
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Icon(
+                            imageVector = GlassIcons.CheckCircle,
+                            contentDescription = null,
+                            tint = GlassColors.Ready,
+                            modifier = Modifier.size(22.dp),
+                        )
+                        Text(
+                            text = "Sent to ${notification.title.ifBlank { notification.appLabel }}",
+                            style = MaterialTheme.typography.titleMedium.copy(
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.Bold,
+                            ),
+                            color = GlassColors.Ready,
+                        )
+                    }
+                }
+            }
+
+            VoiceReplyStage.IDLE -> Unit
         }
     }
 }
@@ -542,20 +980,30 @@ fun CarNotificationDrawerOverlay(
     visible: Boolean,
     notifications: List<ControlPacket.CarNotification>,
     privacyMode: Boolean,
+    voiceReplyState: VoiceReplyUiState = VoiceReplyUiState(),
+    micRmsLevel: Float = 0f,
+    voiceReplyAutoSendSec: Int = DEFAULT_VOICE_REPLY_AUTO_SEND_SEC,
+    voiceReplyTtsReadback: Boolean = true,
     onDismiss: () -> Unit,
     onClearAll: () -> Unit,
     onDismissSingleOnPhone: (String) -> Unit,
     onReply: (notificationKey: String, replyText: String) -> Unit,
+    onStartVoiceReply: (notificationKey: String) -> Unit = {},
+    onFinishVoiceReplySpeaking: (notificationKey: String) -> Unit = {},
+    onConfirmVoiceReplySend: (notificationKey: String, replyText: String) -> Unit = { k, t -> onReply(k, t) },
+    onCancelVoiceReply: () -> Unit = {},
     onOpenInSplit: (ControlPacket.CarNotification) -> Unit,
     onTtsSpeakingChanged: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
     var speakingKey by remember { mutableStateOf<String?>(null) }
+    var isTtsSpeaking by remember { mutableStateOf(false) }
     val latestOnTtsSpeaking by rememberUpdatedState(onTtsSpeakingChanged)
     val ttsSpeaker = remember(context) {
         CarTtsSpeaker(
             context = context.applicationContext,
             onSpeakingChanged = { speaking ->
+                isTtsSpeaking = speaking
                 if (!speaking) speakingKey = null
                 latestOnTtsSpeaking(speaking)
             },
@@ -754,6 +1202,12 @@ fun CarNotificationDrawerOverlay(
                                     notification = item,
                                     privacyMode = privacyMode,
                                     isSpeaking = speakingKey == item.key,
+                                    voiceReplyState = voiceReplyState,
+                                    micRmsLevel = micRmsLevel,
+                                    autoSendSec = voiceReplyAutoSendSec,
+                                    ttsReadbackEnabled = voiceReplyTtsReadback,
+                                    ttsSpeaker = ttsSpeaker,
+                                    isAnyTtsSpeaking = isTtsSpeaking,
                                     onToggleListen = {
                                         if (speakingKey == item.key) {
                                             ttsSpeaker.stop()
@@ -768,6 +1222,20 @@ fun CarNotificationDrawerOverlay(
                                         speakingKey = null
                                         onReply(item.key, replyText)
                                     },
+                                    onStartVoiceReply = {
+                                        ttsSpeaker.stop()
+                                        speakingKey = null
+                                        onStartVoiceReply(item.key)
+                                    },
+                                    onDoneSpeaking = { onFinishVoiceReplySpeaking(item.key) },
+                                    onConfirmVoiceSend = { text ->
+                                        ttsSpeaker.stop()
+                                        onConfirmVoiceReplySend(item.key, text)
+                                    },
+                                    onCancelVoiceReply = {
+                                        ttsSpeaker.stop()
+                                        onCancelVoiceReply()
+                                    },
                                     onOpenInSplit = {
                                         ttsSpeaker.stop()
                                         speakingKey = null
@@ -778,6 +1246,9 @@ fun CarNotificationDrawerOverlay(
                                         if (speakingKey == item.key) {
                                             ttsSpeaker.stop()
                                             speakingKey = null
+                                        }
+                                        if (voiceReplyState.activeKey == item.key) {
+                                            onCancelVoiceReply()
                                         }
                                         onDismissSingleOnPhone(item.key)
                                     },
@@ -796,8 +1267,18 @@ private fun RecentAlertCard(
     notification: ControlPacket.CarNotification,
     privacyMode: Boolean,
     isSpeaking: Boolean,
+    voiceReplyState: VoiceReplyUiState,
+    micRmsLevel: Float,
+    autoSendSec: Int,
+    ttsReadbackEnabled: Boolean,
+    ttsSpeaker: CarTtsSpeaker,
+    isAnyTtsSpeaking: Boolean,
     onToggleListen: () -> Unit,
     onReply: (String) -> Unit,
+    onStartVoiceReply: () -> Unit,
+    onDoneSpeaking: () -> Unit,
+    onConfirmVoiceSend: (String) -> Unit,
+    onCancelVoiceReply: () -> Unit,
     onOpenInSplit: () -> Unit,
     onClearOnPhone: () -> Unit,
 ) {
@@ -805,8 +1286,7 @@ private fun RecentAlertCard(
         decodeNotifIcon(notification.iconBytes)
     }
     var revealed by remember(notification.key, notification.timestampMs) { mutableStateOf(false) }
-    var showReplies by remember(notification.key, notification.timestampMs) { mutableStateOf(false) }
-    val hasReplies = notification.canReply && notification.smartReplies.isNotEmpty()
+    val isVoiceHere = voiceReplyState.isActive && voiceReplyState.activeKey == notification.key
     val timeLabel = rememberRelativeTimeLabel(notification.timestampMs)
 
     Surface(
@@ -817,147 +1297,171 @@ private fun RecentAlertCard(
         color = Color(0xFF151F30),
         border = BorderStroke(
             width = 1.dp,
-            color = if (isSpeaking) GlassColors.Accent.copy(alpha = 0.65f) else GlassColors.HairlineStrong,
+            color = if (isSpeaking || isVoiceHere) GlassColors.Accent.copy(alpha = 0.72f) else GlassColors.HairlineStrong,
         ),
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable { revealed = true }
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { revealed = true }
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                NotificationAvatar(iconBitmap = iconBitmap, size = 48.dp, cornerRadius = 14.dp)
-                Spacer(Modifier.width(12.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = notification.title.ifBlank { notification.appLabel.ifBlank { "Notification" } },
-                        style = MaterialTheme.typography.titleMedium.copy(
-                            fontSize = 18.sp,
-                            fontWeight = FontWeight.Bold,
-                        ),
-                        color = GlassColors.TextPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Spacer(Modifier.height(2.dp))
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        if (notification.appLabel.isNotBlank()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    NotificationAvatar(iconBitmap = iconBitmap, size = 48.dp, cornerRadius = 14.dp)
+                    Spacer(Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = notification.title.ifBlank { notification.appLabel.ifBlank { "Notification" } },
+                            style = MaterialTheme.typography.titleMedium.copy(
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.Bold,
+                            ),
+                            color = GlassColors.TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            if (notification.appLabel.isNotBlank()) {
+                                Text(
+                                    text = notification.appLabel,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = GlassColors.TextSecondary,
+                                    maxLines = 1,
+                                )
+                                Text(
+                                    text = "·",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = GlassColors.TextTertiary,
+                                )
+                            }
                             Text(
-                                text = notification.appLabel,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = GlassColors.TextSecondary,
-                                maxLines = 1,
-                            )
-                            Text(
-                                text = "·",
+                                text = timeLabel,
                                 style = MaterialTheme.typography.labelMedium,
                                 color = GlassColors.TextTertiary,
+                                maxLines = 1,
                             )
                         }
-                        Text(
-                            text = timeLabel,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = GlassColors.TextTertiary,
-                            maxLines = 1,
-                        )
+                    }
+                    Surface(
+                        modifier = Modifier.size(38.dp),
+                        shape = CircleShape,
+                        color = Color.White.copy(alpha = 0.07f),
+                        onClick = onClearOnPhone,
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = GlassIcons.Close,
+                                contentDescription = "Clear notification",
+                                tint = GlassColors.TextSecondary,
+                                modifier = Modifier.size(17.dp),
+                            )
+                        }
                     }
                 }
-                Surface(
-                    modifier = Modifier.size(38.dp),
-                    shape = CircleShape,
-                    color = Color.White.copy(alpha = 0.07f),
-                    onClick = onClearOnPhone,
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = GlassIcons.Close,
-                            contentDescription = "Clear notification",
-                            tint = GlassColors.TextSecondary,
-                            modifier = Modifier.size(17.dp),
-                        )
-                    }
-                }
-            }
 
-            if (privacyMode && !revealed) {
-                Text(
-                    text = "Tap to reveal message",
-                    style = MaterialTheme.typography.bodyLarge.copy(fontSize = 16.sp),
-                    color = GlassColors.Accent,
-                )
-            } else if (notification.text.isNotBlank()) {
-                Text(
-                    text = notification.text,
-                    style = MaterialTheme.typography.bodyLarge.copy(
-                        fontSize = 16.sp,
-                        lineHeight = 22.sp,
-                    ),
-                    color = Color(0xFFE6EFFA),
-                    maxLines = 4,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                CarAlertActionButton(
-                    icon = GlassIcons.VolumeUp,
-                    label = if (isSpeaking) "Stop" else "Listen",
-                    active = isSpeaking,
-                    accent = true,
-                    minHeight = 46.dp,
-                    onClick = onToggleListen,
-                    modifier = Modifier.weight(1f),
-                )
-                if (hasReplies) {
-                    CarAlertActionButton(
-                        icon = GlassIcons.Send,
-                        label = "Reply",
-                        active = showReplies,
-                        accent = true,
-                        minHeight = 46.dp,
-                        onClick = {
-                            revealed = true
-                            showReplies = !showReplies
-                        },
-                        modifier = Modifier.weight(1f),
+                if (privacyMode && !revealed && !isVoiceHere) {
+                    Text(
+                        text = "Tap to reveal message",
+                        style = MaterialTheme.typography.bodyLarge.copy(fontSize = 16.sp),
+                        color = GlassColors.Accent,
+                    )
+                } else if (notification.text.isNotBlank()) {
+                    Text(
+                        text = notification.text,
+                        style = MaterialTheme.typography.bodyLarge.copy(
+                            fontSize = 16.sp,
+                            lineHeight = 22.sp,
+                        ),
+                        color = Color(0xFFE6EFFA),
+                        maxLines = if (isVoiceHere) 2 else 4,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
-                CarAlertActionButton(
-                    icon = GlassIcons.SplitScreen,
-                    label = "Open",
-                    active = false,
-                    accent = !hasReplies,
-                    minHeight = 46.dp,
-                    onClick = onOpenInSplit,
-                    modifier = Modifier.weight(1f),
-                )
-            }
 
-            if (showReplies && hasReplies) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    notification.smartReplies.forEach { reply ->
-                        QuickReplyChip(
-                            text = reply,
-                            onClick = { onReply(reply) },
+                if (!isVoiceHere) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        CarAlertActionButton(
+                            icon = GlassIcons.VolumeUp,
+                            label = if (isSpeaking) "Stop" else "Listen",
+                            active = isSpeaking,
+                            accent = !notification.canReply,
+                            minHeight = 46.dp,
+                            onClick = onToggleListen,
+                            modifier = Modifier.weight(0.95f),
+                        )
+                        if (notification.canReply) {
+                            CarAlertActionButton(
+                                icon = GlassIcons.Mic,
+                                label = "Voice Reply",
+                                active = true,
+                                accent = true,
+                                minHeight = 46.dp,
+                                onClick = {
+                                    revealed = true
+                                    onStartVoiceReply()
+                                },
+                                modifier = Modifier.weight(1.30f),
+                            )
+                        }
+                        CarAlertActionButton(
+                            icon = GlassIcons.SplitScreen,
+                            label = "Open",
+                            active = false,
+                            accent = false,
+                            minHeight = 46.dp,
+                            onClick = onOpenInSplit,
+                            modifier = Modifier.weight(0.85f),
                         )
                     }
+
+                    if (notification.canReply && notification.smartReplies.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            notification.smartReplies.forEach { reply ->
+                                QuickReplyChip(
+                                    text = reply,
+                                    onClick = { onReply(reply) },
+                                )
+                            }
+                        }
+                    }
                 }
+            }
+
+            if (isVoiceHere) {
+                NotificationVoiceReplyDock(
+                    notification = notification,
+                    voiceReplyState = voiceReplyState,
+                    micRmsLevel = micRmsLevel,
+                    autoSendSec = autoSendSec,
+                    ttsReadbackEnabled = ttsReadbackEnabled,
+                    ttsSpeaker = ttsSpeaker,
+                    isTtsSpeaking = isAnyTtsSpeaking,
+                    onDoneSpeaking = onDoneSpeaking,
+                    onSendNow = onConfirmVoiceSend,
+                    onRedo = onStartVoiceReply,
+                    onCancel = onCancelVoiceReply,
+                    onQuickReplyFallback = { reply ->
+                        onCancelVoiceReply()
+                        onReply(reply)
+                    },
+                )
             }
         }
     }

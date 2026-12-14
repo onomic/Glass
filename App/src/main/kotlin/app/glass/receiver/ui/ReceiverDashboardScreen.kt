@@ -64,9 +64,11 @@ import app.glass.protocol.ControlPacket
 import app.glass.protocol.NavAction
 import app.glass.protocol.QualityPreset
 import app.glass.protocol.StreamState
+import app.glass.receiver.audio.CarMicTelemetry
 import app.glass.receiver.data.NOTIFICATION_DURATION_STAY
 import app.glass.receiver.data.SWC_KEY_DISABLED
 import app.glass.receiver.data.TaskbarPosition
+import app.glass.receiver.data.VOICE_REPLY_AUTO_SEND_OFF
 import app.glass.receiver.data.swcKeyDisplayName
 import app.glass.receiver.input.SwcLearnTarget
 import app.glass.receiver.network.ConnectedSessionInfo
@@ -76,6 +78,7 @@ import app.glass.receiver.network.ReceiverUiState
 import app.glass.receiver.ui.components.GlassPrimaryButton
 import app.glass.receiver.ui.components.GlassStatusPill
 import app.glass.receiver.ui.theme.GlassColors
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -89,12 +92,24 @@ fun ReceiverDashboardScreen(
     onToggleAutoConnect: (Boolean) -> Unit,
     onToggleStatsHud: (Boolean) -> Unit,
     onToggleWifiAudio: (Boolean) -> Unit,
+    onToggleCarMic: (Boolean) -> Unit,
+    onSetCarMicGain: (Float) -> Unit,
+    onToggleCarMicVoiceRecSource: (Boolean) -> Unit,
+    onToggleCarMicNoiseFilter: (Boolean) -> Unit,
+    onTestCarMic: (playBackSample: Boolean) -> Unit,
+    onStopCarMicTest: () -> Unit,
     onToggleShowNotifications: (Boolean) -> Unit,
     onToggleNotificationPrivacyMode: (Boolean) -> Unit,
     onSetNotificationDurationSec: (Int) -> Unit,
+    onSetVoiceReplyAutoSendSec: (Int) -> Unit,
+    onToggleVoiceReplyTtsReadback: (Boolean) -> Unit,
     onDismissNotificationLocal: () -> Unit,
     onDismissNotificationOnPhone: () -> Unit,
     onReplyToNotification: (String, String) -> Unit,
+    onStartVoiceReply: (String) -> Unit,
+    onFinishVoiceReplySpeaking: (String) -> Unit,
+    onConfirmVoiceReplySend: (String, String) -> Unit,
+    onCancelVoiceReply: () -> Unit,
     onOpenNotificationInSplit: (ControlPacket.CarNotification) -> Unit,
     onTtsSpeakingChanged: (Boolean) -> Unit,
     onSelectPreset: (QualityPreset) -> Unit,
@@ -281,9 +296,17 @@ fun ReceiverDashboardScreen(
             notification = uiState.activeNotification,
             privacyMode = uiState.settings.notificationPrivacyMode,
             durationSec = uiState.settings.notificationDurationSec,
+            voiceReplyState = uiState.voiceReplyState,
+            micRmsLevel = uiState.carMicTelemetry.rmsLevel,
+            voiceReplyAutoSendSec = uiState.settings.voiceReplyAutoSendSec,
+            voiceReplyTtsReadback = uiState.settings.voiceReplyTtsReadback,
             onDismissLocal = onDismissNotificationLocal,
             onDismissOnPhone = onDismissNotificationOnPhone,
             onReply = onReplyToNotification,
+            onStartVoiceReply = onStartVoiceReply,
+            onFinishVoiceReplySpeaking = onFinishVoiceReplySpeaking,
+            onConfirmVoiceReplySend = onConfirmVoiceReplySend,
+            onCancelVoiceReply = onCancelVoiceReply,
             onOpenInSplit = onOpenNotificationInSplit,
             onTtsSpeakingChanged = onTtsSpeakingChanged,
             modifier = Modifier.align(Alignment.TopCenter),
@@ -300,6 +323,16 @@ fun ReceiverDashboardScreen(
             onSelectCarLayoutMode = onSelectCarLayoutMode,
             wifiAudioEnabled = uiState.settings.wifiAudioEnabled,
             onToggleWifiAudio = onToggleWifiAudio,
+            carMicEnabled = uiState.settings.carMicEnabled,
+            carMicGain = uiState.settings.carMicGain,
+            carMicUseVoiceRecSource = uiState.settings.carMicUseVoiceRecSource,
+            carMicNoiseFilter = uiState.settings.carMicNoiseFilter,
+            carMicTelemetry = uiState.carMicTelemetry,
+            onToggleCarMic = onToggleCarMic,
+            onSetCarMicGain = onSetCarMicGain,
+            onToggleCarMicVoiceRecSource = onToggleCarMicVoiceRecSource,
+            onToggleCarMicNoiseFilter = onToggleCarMicNoiseFilter,
+            onTestCarMic = onTestCarMic,
             swcVoiceKeyCode = uiState.settings.swcVoiceKeyCode,
             swcPlayPauseKeyCode = uiState.settings.swcPlayPauseKeyCode,
             swcForwardSkipKeys = uiState.settings.swcForwardSkipKeys,
@@ -316,6 +349,10 @@ fun ReceiverDashboardScreen(
             onToggleNotificationPrivacyMode = onToggleNotificationPrivacyMode,
             notificationDurationSec = uiState.settings.notificationDurationSec,
             onSetNotificationDurationSec = onSetNotificationDurationSec,
+            voiceReplyAutoSendSec = uiState.settings.voiceReplyAutoSendSec,
+            onSetVoiceReplyAutoSendSec = onSetVoiceReplyAutoSendSec,
+            voiceReplyTtsReadback = uiState.settings.voiceReplyTtsReadback,
+            onToggleVoiceReplyTtsReadback = onToggleVoiceReplyTtsReadback,
             autoConnect = uiState.settings.autoConnect,
             onToggleAutoConnect = onToggleAutoConnect,
             showStatsHud = uiState.settings.showStatsHud,
@@ -323,11 +360,13 @@ fun ReceiverDashboardScreen(
             manualIp = uiState.settings.manualIp,
             onManualIpChange = onManualIpChange,
             onConnectManualNow = {
+                onStopCarMicTest()
                 onCancelSwcLearning()
                 showSettingsSheet = false
                 onConnectClick()
             },
             onDismiss = {
+                onStopCarMicTest()
                 onCancelSwcLearning()
                 showSettingsSheet = false
             },
@@ -783,6 +822,16 @@ internal fun ReceiverSettingsSheet(
     onSelectCarLayoutMode: (CarLayoutMode) -> Unit,
     wifiAudioEnabled: Boolean,
     onToggleWifiAudio: (Boolean) -> Unit,
+    carMicEnabled: Boolean,
+    carMicGain: Float,
+    carMicUseVoiceRecSource: Boolean,
+    carMicNoiseFilter: Boolean,
+    carMicTelemetry: CarMicTelemetry,
+    onToggleCarMic: (Boolean) -> Unit,
+    onSetCarMicGain: (Float) -> Unit,
+    onToggleCarMicVoiceRecSource: (Boolean) -> Unit,
+    onToggleCarMicNoiseFilter: (Boolean) -> Unit,
+    onTestCarMic: (playBackSample: Boolean) -> Unit,
     swcVoiceKeyCode: Int,
     swcPlayPauseKeyCode: Int,
     swcForwardSkipKeys: Boolean,
@@ -799,6 +848,10 @@ internal fun ReceiverSettingsSheet(
     onToggleNotificationPrivacyMode: (Boolean) -> Unit,
     notificationDurationSec: Int,
     onSetNotificationDurationSec: (Int) -> Unit,
+    voiceReplyAutoSendSec: Int,
+    onSetVoiceReplyAutoSendSec: (Int) -> Unit,
+    voiceReplyTtsReadback: Boolean,
+    onToggleVoiceReplyTtsReadback: (Boolean) -> Unit,
     autoConnect: Boolean,
     onToggleAutoConnect: (Boolean) -> Unit,
     showStatsHud: Boolean,
@@ -945,10 +998,162 @@ internal fun ReceiverSettingsSheet(
                 GlassPanel(shape = RoundedCornerShape(20.dp)) {
                     SettingsToggleRow(
                         title = "Car Wi-Fi Audio (48 kHz)",
-                        subtitle = "Play phone music & navigation directly through car speakers without opening the Bluetooth app",
+                        subtitle = "Play phone music, navigation & Gemini directly through car speakers",
                         checked = wifiAudioEnabled,
                         onCheckedChange = onToggleWifiAudio,
                     )
+                }
+            }
+
+            // Car Microphone over Wi-Fi + FYT UIS7862 Calibration Card
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = GlassIcons.Mic,
+                        contentDescription = null,
+                        tint = GlassColors.Accent,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                        text = "CAR MICROPHONE OVER WI-FI",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = GlassColors.TextTertiary,
+                    )
+                }
+
+                GlassPanel(shape = RoundedCornerShape(20.dp)) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        SettingsToggleRow(
+                            title = "Use Car Mic (16 kHz On-Demand)",
+                            subtitle = "Streams cabin mic to your phone only while speaking (0 kbps idle)",
+                            checked = carMicEnabled,
+                            onCheckedChange = onToggleCarMic,
+                        )
+                        HorizontalDivider(color = GlassColors.Hairline)
+
+                        // Live 16-segment VU Meter + Cabin Test Buttons
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 18.dp, vertical = 14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = carMicTelemetry.statusLabel,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = when {
+                                        carMicTelemetry.clipping -> GlassColors.Danger
+                                        carMicTelemetry.testing || carMicTelemetry.streaming -> GlassColors.Ready
+                                        else -> GlassColors.TextSecondary
+                                    },
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = if (carMicTelemetry.testing && !carMicTelemetry.playingBackTest) {
+                                            GlassColors.Danger.copy(alpha = 0.20f)
+                                        } else {
+                                            GlassColors.AccentSoft
+                                        },
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (carMicTelemetry.testing) GlassColors.Danger else GlassColors.Accent,
+                                        ),
+                                        onClick = { onTestCarMic(false) },
+                                    ) {
+                                        Text(
+                                            text = if (carMicTelemetry.testing) "Stop" else "VU Test",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = if (carMicTelemetry.testing) GlassColors.Danger else GlassColors.Accent,
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                        )
+                                    }
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = Color.White.copy(alpha = 0.07f),
+                                        border = BorderStroke(1.dp, GlassColors.HairlineStrong),
+                                        onClick = { onTestCarMic(true) },
+                                    ) {
+                                        Text(
+                                            text = "2.5s Echo",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = GlassColors.TextPrimary,
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                        )
+                                    }
+                                }
+                            }
+
+                            // 16-segment automotive VU bar
+                            val litSegments = (carMicTelemetry.rmsLevel * 16f).roundToInt().coerceIn(0, 16)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(14.dp),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                for (i in 0 until 16) {
+                                    val segColor = when {
+                                        i >= litSegments -> Color.White.copy(alpha = 0.08f)
+                                        i >= 13 -> GlassColors.Danger
+                                        i >= 10 -> GlassColors.Searching
+                                        i >= 6 -> GlassColors.Accent
+                                        else -> GlassColors.Ready
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxSize()
+                                            .clip(RoundedCornerShape(3.dp))
+                                            .background(segColor),
+                                    )
+                                }
+                            }
+
+                            // Gain Booster (1.0× - 2.5×) for quiet FYT mics
+                            Text(
+                                text = "Mic Gain Boost",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = GlassColors.TextSecondary,
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                listOf(1.0f to "1.0×", 1.5f to "1.5×", 2.0f to "2.0×", 2.5f to "2.5×").forEach { (g, label) ->
+                                    LayoutOptionButton(
+                                        label = label,
+                                        selected = kotlin.math.abs(carMicGain - g) < 0.05f,
+                                        onClick = { onSetCarMicGain(g) },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                            }
+                        }
+
+                        HorizontalDivider(color = GlassColors.Hairline)
+                        SettingsToggleRow(
+                            title = "Road-Noise Filter (NS + AGC)",
+                            subtitle = "Suppresses highway hum and balances speaking volume",
+                            checked = carMicNoiseFilter,
+                            onCheckedChange = onToggleCarMicNoiseFilter,
+                        )
+                        HorizontalDivider(color = GlassColors.Hairline)
+                        SettingsToggleRow(
+                            title = "Use Voice-Recognition HAL Source",
+                            subtitle = "Keep OFF (Standard Mic) on FYT head units to avoid clipped first words",
+                            checked = carMicUseVoiceRecSource,
+                            onCheckedChange = onToggleCarMicVoiceRecSource,
+                        )
+                    }
                 }
             }
 
@@ -1100,6 +1305,51 @@ internal fun ReceiverSettingsSheet(
                                         label = label,
                                         selected = notificationDurationSec == sec,
                                         onClick = { onSetNotificationDurationSec(sec) },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                            }
+                        }
+                        HorizontalDivider(color = GlassColors.Hairline)
+                        SettingsToggleRow(
+                            title = "Voice Reply TTS Readback",
+                            subtitle = "Reads your dictated reply aloud before auto-send begins",
+                            checked = voiceReplyTtsReadback,
+                            onCheckedChange = onToggleVoiceReplyTtsReadback,
+                        )
+                        HorizontalDivider(color = GlassColors.Hairline)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 18.dp, vertical = 14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Column {
+                                Text(
+                                    text = "Voice Reply Auto-Send Delay",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = GlassColors.TextPrimary,
+                                )
+                                Text(
+                                    text = "Starts calmly after TTS readback finishes · Tap Cancel or Redo anytime",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = GlassColors.TextSecondary,
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                listOf(
+                                    VOICE_REPLY_AUTO_SEND_OFF to "Off",
+                                    5 to "5s",
+                                    8 to "8s",
+                                    12 to "12s",
+                                ).forEach { (sec, label) ->
+                                    LayoutOptionButton(
+                                        label = label,
+                                        selected = voiceReplyAutoSendSec == sec,
+                                        onClick = { onSetVoiceReplyAutoSendSec(sec) },
                                         modifier = Modifier.weight(1f),
                                     )
                                 }

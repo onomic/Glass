@@ -4,6 +4,12 @@ import android.graphics.SurfaceTexture
 import android.view.Surface
 import android.view.TextureView
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
@@ -42,25 +48,33 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import app.glass.protocol.AssistantPhase
 import app.glass.protocol.CarLayoutMode
 import app.glass.protocol.ControlPacket
 import app.glass.protocol.CoordinateMapper
 import app.glass.protocol.DockAppEntry
 import app.glass.protocol.MediaAction
 import app.glass.protocol.NavAction
+import app.glass.protocol.PipAction
+import app.glass.protocol.PipCorner
 import app.glass.protocol.TargetPane
 import app.glass.protocol.VideoRect
 import app.glass.receiver.audio.AudioTelemetry
+import app.glass.receiver.audio.CarMicTelemetry
 import app.glass.receiver.data.TaskbarPosition
 import app.glass.receiver.network.ConnectedSessionInfo
+import app.glass.receiver.network.VoiceReplyUiState
 import app.glass.receiver.touch.VideoTouchForwarder
 import app.glass.receiver.ui.components.GlassIcons
 import app.glass.receiver.ui.theme.GlassColors
@@ -82,16 +96,22 @@ fun ReceiverVideoScreen(
     session: ConnectedSessionInfo,
     telemetry: VideoTelemetry,
     audioTelemetry: AudioTelemetry,
+    carMicTelemetry: CarMicTelemetry,
     showStatsHud: Boolean,
     taskbarPosition: TaskbarPosition,
     carLayoutMode: CarLayoutMode,
     mediaState: ControlPacket.MediaState,
+    assistantState: ControlPacket.AssistantState,
+    voiceReplyState: VoiceReplyUiState,
+    pipState: ControlPacket.PipState,
     dockApps: List<DockAppEntry>,
     activeNotification: ControlPacket.CarNotification?,
     recentNotifications: List<ControlPacket.CarNotification>,
     unreadNotificationCount: Int,
     notificationPrivacyMode: Boolean,
     notificationDurationSec: Int,
+    voiceReplyAutoSendSec: Int,
+    voiceReplyTtsReadback: Boolean,
     notificationDrawerVisible: Boolean,
     onOpenNotificationDrawer: () -> Unit,
     onDismissNotificationDrawer: () -> Unit,
@@ -100,6 +120,10 @@ fun ReceiverVideoScreen(
     onDismissNotificationOnPhone: () -> Unit,
     onDismissNotificationByKey: (String) -> Unit,
     onReplyToNotification: (String, String) -> Unit,
+    onStartVoiceReply: (String) -> Unit,
+    onFinishVoiceReplySpeaking: (String) -> Unit,
+    onConfirmVoiceReplySend: (String, String) -> Unit,
+    onCancelVoiceReply: () -> Unit,
     onOpenNotificationInSplit: (ControlPacket.CarNotification) -> Unit,
     onTtsSpeakingChanged: (Boolean) -> Unit,
     commandOverlayVisible: Boolean,
@@ -112,12 +136,14 @@ fun ReceiverVideoScreen(
     onNavAction: (NavAction) -> Unit,
     onMediaAction: (MediaAction) -> Unit,
     onTriggerAssistant: () -> Unit,
+    onCancelAssistant: () -> Unit,
     onLaunchApp: (TargetPane, String) -> Unit,
     onCycleLayoutMode: () -> Unit,
     onSelectLayoutMode: (CarLayoutMode) -> Unit,
     onSwapPanes: () -> Unit,
     onFlipOrientation: () -> Unit,
     onExpandPaneFull: (isSecondaryPane: Boolean) -> Unit,
+    onPipCommand: (PipAction, PipCorner) -> Unit,
     onRefreshVideo: () -> Unit,
     onOpenSettings: () -> Unit,
     onDisconnect: () -> Unit,
@@ -127,12 +153,20 @@ fun ReceiverVideoScreen(
             session = session,
             telemetry = telemetry,
             audioTelemetry = audioTelemetry,
+            carMicTelemetry = carMicTelemetry,
             showStatsHud = showStatsHud,
+            taskbarPosition = taskbarPosition,
             carLayoutMode = carLayoutMode,
+            mediaIsPlaying = mediaState.isPlaying,
+            assistantState = assistantState,
+            voiceReplyState = voiceReplyState,
+            pipState = pipState,
             activeNotification = activeNotification,
             recentNotifications = recentNotifications,
             notificationPrivacyMode = notificationPrivacyMode,
             notificationDurationSec = notificationDurationSec,
+            voiceReplyAutoSendSec = voiceReplyAutoSendSec,
+            voiceReplyTtsReadback = voiceReplyTtsReadback,
             notificationDrawerVisible = notificationDrawerVisible,
             onDismissNotificationDrawer = onDismissNotificationDrawer,
             onClearAllNotifications = onClearAllNotifications,
@@ -140,6 +174,10 @@ fun ReceiverVideoScreen(
             onDismissNotificationOnPhone = onDismissNotificationOnPhone,
             onDismissNotificationByKey = onDismissNotificationByKey,
             onReplyToNotification = onReplyToNotification,
+            onStartVoiceReply = onStartVoiceReply,
+            onFinishVoiceReplySpeaking = onFinishVoiceReplySpeaking,
+            onConfirmVoiceReplySend = onConfirmVoiceReplySend,
+            onCancelVoiceReply = onCancelVoiceReply,
             onOpenNotificationInSplit = onOpenNotificationInSplit,
             onTtsSpeakingChanged = onTtsSpeakingChanged,
             commandOverlayVisible = commandOverlayVisible,
@@ -150,10 +188,13 @@ fun ReceiverVideoScreen(
             onVideoRectChanged = onVideoRectChanged,
             onTouchEvent = onTouchEvent,
             onNavAction = onNavAction,
+            onMediaAction = onMediaAction,
+            onCancelAssistant = onCancelAssistant,
             onSelectLayoutMode = onSelectLayoutMode,
             onSwapPanes = onSwapPanes,
             onFlipOrientation = onFlipOrientation,
             onExpandPaneFull = onExpandPaneFull,
+            onPipCommand = onPipCommand,
             onLaunchHomeInPane = { pane -> onLaunchApp(pane, "") },
             onRefreshVideo = onRefreshVideo,
             onOpenSettings = onOpenSettings,
@@ -167,6 +208,8 @@ fun ReceiverVideoScreen(
             position = taskbarPosition,
             carLayoutMode = carLayoutMode,
             mediaState = mediaState,
+            assistantState = assistantState,
+            micRmsLevel = carMicTelemetry.rmsLevel,
             dockApps = dockApps,
             unreadNotificationCount = unreadNotificationCount,
             hasRecentNotifications = recentNotifications.isNotEmpty(),
@@ -174,6 +217,7 @@ fun ReceiverVideoScreen(
             onNavAction = onNavAction,
             onMediaAction = onMediaAction,
             onTriggerAssistant = onTriggerAssistant,
+            onCancelAssistant = onCancelAssistant,
             onLaunchApp = onLaunchApp,
             onCycleLayoutMode = onCycleLayoutMode,
             onOpenSettings = onOpenSettings,
@@ -217,12 +261,20 @@ private fun VideoCanvasContainer(
     session: ConnectedSessionInfo,
     telemetry: VideoTelemetry,
     audioTelemetry: AudioTelemetry,
+    carMicTelemetry: CarMicTelemetry,
     showStatsHud: Boolean,
+    taskbarPosition: TaskbarPosition,
     carLayoutMode: CarLayoutMode,
+    mediaIsPlaying: Boolean,
+    assistantState: ControlPacket.AssistantState,
+    voiceReplyState: VoiceReplyUiState,
+    pipState: ControlPacket.PipState,
     activeNotification: ControlPacket.CarNotification?,
     recentNotifications: List<ControlPacket.CarNotification>,
     notificationPrivacyMode: Boolean,
     notificationDurationSec: Int,
+    voiceReplyAutoSendSec: Int,
+    voiceReplyTtsReadback: Boolean,
     notificationDrawerVisible: Boolean,
     onDismissNotificationDrawer: () -> Unit,
     onClearAllNotifications: () -> Unit,
@@ -230,6 +282,10 @@ private fun VideoCanvasContainer(
     onDismissNotificationOnPhone: () -> Unit,
     onDismissNotificationByKey: (String) -> Unit,
     onReplyToNotification: (String, String) -> Unit,
+    onStartVoiceReply: (String) -> Unit,
+    onFinishVoiceReplySpeaking: (String) -> Unit,
+    onConfirmVoiceReplySend: (String, String) -> Unit,
+    onCancelVoiceReply: () -> Unit,
     onOpenNotificationInSplit: (ControlPacket.CarNotification) -> Unit,
     onTtsSpeakingChanged: (Boolean) -> Unit,
     commandOverlayVisible: Boolean,
@@ -240,10 +296,13 @@ private fun VideoCanvasContainer(
     onVideoRectChanged: (VideoRect) -> Unit,
     onTouchEvent: (ControlPacket.TouchEvent) -> Unit,
     onNavAction: (NavAction) -> Unit,
+    onMediaAction: (MediaAction) -> Unit,
+    onCancelAssistant: () -> Unit,
     onSelectLayoutMode: (CarLayoutMode) -> Unit,
     onSwapPanes: () -> Unit,
     onFlipOrientation: () -> Unit,
     onExpandPaneFull: (isSecondaryPane: Boolean) -> Unit,
+    onPipCommand: (PipAction, PipCorner) -> Unit,
     onLaunchHomeInPane: (TargetPane) -> Unit,
     onRefreshVideo: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -345,6 +404,45 @@ private fun VideoCanvasContainer(
                 onFlipOrientation = onFlipOrientation,
                 onExpandPaneFull = onExpandPaneFull,
                 onLaunchHomeInPane = onLaunchHomeInPane,
+                onFloatPrimaryInPip = { onPipCommand(PipAction.FLOAT_PRIMARY, pipState.corner) },
+                onFloatSecondaryInPip = { onPipCommand(PipAction.FLOAT_SECONDARY, pipState.corner) },
+            )
+
+            // 4. Glass-Native Floating PiP interactive layer (Option 1A: 60 fps drag, edge snap, mini pill)
+            PipOverlayControls(
+                pipState = pipState,
+                carLayoutMode = carLayoutMode,
+                mediaIsPlaying = mediaIsPlaying,
+                videoRect = videoRect,
+                videoWidth = telemetry.videoWidth,
+                videoHeight = telemetry.videoHeight,
+                canvasWidthPx = containerWidthPx.roundToInt(),
+                canvasHeightPx = containerHeightPx.roundToInt(),
+                onPipCommand = onPipCommand,
+                onMediaAction = onMediaAction,
+            )
+        }
+
+        // 5. Option 2B Luminous Perimeter Aura around the video canvas while Gemini Assistant is active
+        AssistantPerimeterAura(
+            phase = assistantState.phase,
+            micRmsLevel = carMicTelemetry.rmsLevel,
+            modifier = Modifier.fillMaxSize(),
+        )
+
+        // Compact edge-dock voice pill fallback when Taskbar is on Left/Right (Bottom taskbar morphs directly!)
+        AnimatedVisibility(
+            visible = taskbarPosition != TaskbarPosition.BOTTOM && assistantState.phase.isActive,
+            enter = fadeIn(tween(150)),
+            exit = fadeOut(tween(150)),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(start = 16.dp, end = 44.dp, bottom = 14.dp),
+        ) {
+            CompactAssistantOverlayPill(
+                assistantState = assistantState,
+                micRmsLevel = carMicTelemetry.rmsLevel,
+                onCancel = onCancelAssistant,
             )
         }
 
@@ -382,6 +480,8 @@ private fun VideoCanvasContainer(
             StreamStatsHud(
                 telemetry = telemetry,
                 audioTelemetry = audioTelemetry,
+                carMicTelemetry = carMicTelemetry,
+                pipActive = pipState.active,
                 rttMs = session.rttMs,
                 carLayoutMode = carLayoutMode,
                 touchOk = session.senderLastTouchInjectOk,
@@ -396,9 +496,17 @@ private fun VideoCanvasContainer(
             notification = activeNotification,
             privacyMode = notificationPrivacyMode,
             durationSec = notificationDurationSec,
+            voiceReplyState = voiceReplyState,
+            micRmsLevel = carMicTelemetry.rmsLevel,
+            voiceReplyAutoSendSec = voiceReplyAutoSendSec,
+            voiceReplyTtsReadback = voiceReplyTtsReadback,
             onDismissLocal = onDismissNotificationLocal,
             onDismissOnPhone = onDismissNotificationOnPhone,
             onReply = onReplyToNotification,
+            onStartVoiceReply = onStartVoiceReply,
+            onFinishVoiceReplySpeaking = onFinishVoiceReplySpeaking,
+            onConfirmVoiceReplySend = onConfirmVoiceReplySend,
+            onCancelVoiceReply = onCancelVoiceReply,
             onOpenInSplit = onOpenNotificationInSplit,
             onTtsSpeakingChanged = onTtsSpeakingChanged,
             modifier = Modifier.align(Alignment.TopCenter),
@@ -409,10 +517,18 @@ private fun VideoCanvasContainer(
             visible = notificationDrawerVisible,
             notifications = recentNotifications,
             privacyMode = notificationPrivacyMode,
+            voiceReplyState = voiceReplyState,
+            micRmsLevel = carMicTelemetry.rmsLevel,
+            voiceReplyAutoSendSec = voiceReplyAutoSendSec,
+            voiceReplyTtsReadback = voiceReplyTtsReadback,
             onDismiss = onDismissNotificationDrawer,
             onClearAll = onClearAllNotifications,
             onDismissSingleOnPhone = onDismissNotificationByKey,
             onReply = onReplyToNotification,
+            onStartVoiceReply = onStartVoiceReply,
+            onFinishVoiceReplySpeaking = onFinishVoiceReplySpeaking,
+            onConfirmVoiceReplySend = onConfirmVoiceReplySend,
+            onCancelVoiceReply = onCancelVoiceReply,
             onOpenInSplit = onOpenNotificationInSplit,
             onTtsSpeakingChanged = onTtsSpeakingChanged,
         )
@@ -426,6 +542,7 @@ private fun VideoCanvasContainer(
         ) {
             QuickCommandOverlay(
                 carLayoutMode = carLayoutMode,
+                pipActive = pipState.active,
                 onDismiss = onDismissCommandOverlay,
                 onNavAction = { action ->
                     onDismissCommandOverlay()
@@ -438,6 +555,14 @@ private fun VideoCanvasContainer(
                 onSwapPanes = {
                     onDismissCommandOverlay()
                     onSwapPanes()
+                },
+                onTogglePip = {
+                    onDismissCommandOverlay()
+                    if (pipState.active) {
+                        onPipCommand(PipAction.CLOSE, pipState.corner)
+                    } else {
+                        onPipCommand(PipAction.FLOAT_ACTIVE_PANE, pipState.corner)
+                    }
                 },
                 onRefreshVideo = {
                     onDismissCommandOverlay()
@@ -459,10 +584,12 @@ private fun VideoCanvasContainer(
 @Composable
 private fun QuickCommandOverlay(
     carLayoutMode: CarLayoutMode,
+    pipActive: Boolean,
     onDismiss: () -> Unit,
     onNavAction: (NavAction) -> Unit,
     onSelectLayoutMode: (CarLayoutMode) -> Unit,
     onSwapPanes: () -> Unit,
+    onTogglePip: () -> Unit,
     onRefreshVideo: () -> Unit,
     onOpenSettings: () -> Unit,
     onDisconnect: () -> Unit,
@@ -566,9 +693,23 @@ private fun QuickCommandOverlay(
                     }
                 }
 
-                if (carLayoutMode.isSplit) {
-                    CommandTile(GlassIcons.SwapHoriz, "Swap Split Panes", Modifier.fillMaxWidth(), accent = true) {
-                        onSwapPanes()
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    if (carLayoutMode.isSplit) {
+                        CommandTile(GlassIcons.SwapHoriz, "Swap Panes", Modifier.weight(1f), accent = true) {
+                            onSwapPanes()
+                        }
+                    }
+                    CommandTile(
+                        icon = if (pipActive) GlassIcons.Close else GlassIcons.PipFloat,
+                        label = if (pipActive) "Close PiP" else "Float in PiP",
+                        modifier = Modifier.weight(1f),
+                        accent = !pipActive,
+                        danger = pipActive,
+                    ) {
+                        onTogglePip()
                     }
                 }
 
@@ -681,9 +822,134 @@ private fun VideoTextureViewHost(
 }
 
 @Composable
+private fun AssistantPerimeterAura(
+    phase: AssistantPhase,
+    micRmsLevel: Float,
+    modifier: Modifier = Modifier,
+) {
+    AnimatedVisibility(
+        visible = phase.isActive,
+        enter = fadeIn(tween(180)),
+        exit = fadeOut(tween(240)),
+        modifier = modifier,
+    ) {
+        val transition = rememberInfiniteTransition(label = "assistant_aura")
+        val breath by transition.animateFloat(
+            initialValue = 0.45f,
+            targetValue = 0.95f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1_100, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "aura_breath",
+        )
+        val effectiveAlpha = when (phase) {
+            AssistantPhase.LISTENING -> (breath * 0.62f + micRmsLevel * 0.28f).coerceIn(0.35f, 0.95f)
+            AssistantPhase.THINKING -> (breath * 0.65f).coerceIn(0.35f, 0.85f)
+            AssistantPhase.SPEAKING -> (breath * 0.72f).coerceIn(0.40f, 0.90f)
+            AssistantPhase.IDLE -> 0f
+        }
+        val colors = when (phase) {
+            AssistantPhase.LISTENING -> listOf(
+                GlassColors.Accent.copy(alpha = effectiveAlpha),
+                Color(0xFF60A5FA).copy(alpha = effectiveAlpha),
+                Color(0xFF818CF8).copy(alpha = effectiveAlpha),
+                GlassColors.Accent.copy(alpha = effectiveAlpha),
+            )
+            AssistantPhase.THINKING -> listOf(
+                Color(0xFF818CF8).copy(alpha = effectiveAlpha),
+                Color(0xFFA78BFA).copy(alpha = effectiveAlpha),
+                GlassColors.Accent.copy(alpha = effectiveAlpha),
+            )
+            AssistantPhase.SPEAKING -> listOf(
+                GlassColors.Ready.copy(alpha = effectiveAlpha),
+                GlassColors.Accent.copy(alpha = effectiveAlpha),
+                GlassColors.Ready.copy(alpha = effectiveAlpha),
+            )
+            AssistantPhase.IDLE -> listOf(Color.Transparent, Color.Transparent)
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(3.dp)
+                .border(
+                    width = 3.5.dp,
+                    brush = Brush.linearGradient(colors),
+                    shape = RoundedCornerShape(18.dp),
+                ),
+        )
+    }
+}
+
+@Composable
+private fun CompactAssistantOverlayPill(
+    assistantState: ControlPacket.AssistantState,
+    micRmsLevel: Float,
+    onCancel: () -> Unit,
+) {
+    val phaseColor = when (assistantState.phase) {
+        AssistantPhase.LISTENING -> GlassColors.Accent
+        AssistantPhase.THINKING -> Color(0xFF818CF8)
+        AssistantPhase.SPEAKING -> GlassColors.Ready
+        AssistantPhase.IDLE -> GlassColors.Accent
+    }
+    val label = assistantState.subtitle.ifBlank {
+        when (assistantState.phase) {
+            AssistantPhase.LISTENING -> if (assistantState.carMicInjected) "Car Mic · Listening…" else "Listening…"
+            AssistantPhase.THINKING -> "Thinking…"
+            AssistantPhase.SPEAKING -> "Gemini Speaking"
+            AssistantPhase.IDLE -> "Gemini"
+        }
+    }
+
+    ComposeSurface(
+        shape = CircleShape,
+        color = Color(0xF20D1524),
+        border = BorderStroke(1.25.dp, phaseColor.copy(alpha = 0.70f)),
+        shadowElevation = 16.dp,
+    ) {
+        Row(
+            modifier = Modifier.padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            VoiceWaveVisualizer(phase = assistantState.phase, micRmsLevel = micRmsLevel)
+            Text(
+                text = label,
+                style = MaterialTheme.typography.titleMedium.copy(
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                ),
+                color = GlassColors.TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            ComposeSurface(
+                modifier = Modifier.size(36.dp),
+                shape = CircleShape,
+                color = Color.White.copy(alpha = 0.12f),
+                onClick = onCancel,
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = GlassIcons.Close,
+                        contentDescription = "Cancel assistant",
+                        tint = GlassColors.TextPrimary,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun StreamStatsHud(
     telemetry: VideoTelemetry,
     audioTelemetry: AudioTelemetry,
+    carMicTelemetry: CarMicTelemetry,
+    pipActive: Boolean,
     rttMs: Long?,
     carLayoutMode: CarLayoutMode,
     touchOk: Boolean,
@@ -692,13 +958,15 @@ private fun StreamStatsHud(
     val mbps = "%.1f".format(telemetry.bitrateKbps / 1000f)
     val pingText = rttMs?.let { "${it}ms" } ?: "…"
     val layoutPart = if (carLayoutMode.isSplit) " · ${carLayoutMode.shortLabel}" else ""
+    val pipPart = if (pipActive) " · PiP" else ""
     val audioPart = when {
         audioTelemetry.playing -> " · Audio:${(audioTelemetry.sampleRate / 1000).coerceAtLeast(48)}k"
         audioTelemetry.connected -> " · Audio:Ready"
         else -> ""
     }
+    val micPart = if (carMicTelemetry.streaming) " · Mic:16k" else ""
     val touchPart = if (touchOk) " · Touch:OK" else " · Touch:BLOCKED"
-    val hudText = "${telemetry.videoWidth}×${telemetry.videoHeight}$layoutPart · ${telemetry.decodedFps} fps · $mbps Mbps · $pingText$audioPart$touchPart"
+    val hudText = "${telemetry.videoWidth}×${telemetry.videoHeight}$layoutPart$pipPart · ${telemetry.decodedFps} fps · $mbps Mbps · $pingText$audioPart$micPart$touchPart"
 
     Row(
         modifier = modifier

@@ -20,6 +20,8 @@ import app.glass.protocol.ControlPacket
 import app.glass.protocol.DimensionUtils
 import app.glass.protocol.GlassConstants
 import app.glass.protocol.NavAction
+import app.glass.protocol.PipAction
+import app.glass.protocol.PipCorner
 import app.glass.protocol.SplitLayoutSpec
 import app.glass.protocol.StreamState
 import app.glass.protocol.TargetPane
@@ -44,11 +46,16 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 /**
- * Foreground Service powering native Car Display Mode (Full, 50/50 Split, and 60/40 Split)
- * via Shizuku multi-slot VirtualDisplays + zero-copy OpenGL ES 2.0 side-by-side compositing.
+ * Foreground Service powering native Car Display Mode (Full, Side-by-Side, Stacked Top/Bottom,
+ * AND whole-screen Glass-Native Floating PiP) via a 3-slot Shizuku VirtualDisplay pool +
+ * zero-copy OpenGL ES 2.0 compositing.
  *
- * Switching between Full, 50/50, 60/40, and Swap Panes resizes the existing VirtualDisplays
- * live in-place without restarting running apps or dropping navigation.
+ * Key architectural wins:
+ * - Zero-reload in-place VirtualDisplay slot reassignment: floating YouTube/Emby into PiP OR
+ *   snapping PiP back into Top/Bottom/Side/Full resizes its existing VirtualDisplay in place
+ *   without migrating tasks across display IDs or rebuffering video.
+ * - Session-scoped Android PiP Guard suppresses broken non-decorated `WINDOWING_MODE_PINNED`
+ *   boxes for video apps while Glass is active and cleanly restores `appops` on disconnect.
  */
 class GlassCarDisplayService : Service(), MirrorSessionController {
 
@@ -65,11 +72,20 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
     @Volatile
     private var shellService: IGlassShellService? = null
 
-    @Volatile
-    private var slot0DisplayId: Int = -1
+    private val slotDisplayIds = IntArray(SLOT_COUNT) { -1 }
+    private val slotPackages = Array(SLOT_COUNT) { "" }
 
     @Volatile
-    private var slot1DisplayId: Int = -1
+    private var primarySlot: Int = 0
+
+    @Volatile
+    private var secondarySlot: Int = 1
+
+    @Volatile
+    private var pipSlot: Int = -1
+
+    @Volatile
+    private var pipCorner: PipCorner = PipCorner.BOTTOM_LEFT
 
     @Volatile
     private var encoder: H264ScreenEncoder? = null
@@ -96,9 +112,6 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
 
     @Volatile
     private var currentFullDpi: Int = GlassConstants.DEFAULT_CAR_DISPLAY_DPI
-
-    @Volatile
-    private var swapped: Boolean = false
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var screenDimWakeLock: PowerManager.WakeLock? = null
@@ -153,7 +166,6 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
 
     override fun requestSyncFrame() {
         encoder?.requestSyncFrame()
-        // Push one fresh GL swap so Qualcomm Surface encoders emit an instant IDR even on static UI.
         compositor?.triggerRedraw()
     }
 
@@ -176,10 +188,115 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
     override fun swapPanes() {
         serviceScope.launch {
             pipelineMutex.withLock {
-                if (slot1DisplayId <= 0) return@withLock
+                if (slotDisplayIds[secondarySlot] <= 0) return@withLock
                 inputInjector.cancelAllPointers()
-                swapped = !swapped
+                val tmp = primarySlot
+                primarySlot = secondarySlot
+                secondarySlot = tmp
                 applyLayoutInPlaceLocked()
+            }
+        }
+    }
+
+    override fun currentPipState(): ControlPacket.PipState {
+        val active = pipSlot in 0 until SLOT_COUNT && slotDisplayIds[pipSlot] > 0
+        val pkg = if (active) slotPackages[pipSlot] else ""
+        val label = if (active && pkg.isNotBlank()) hostManager.resolveAppDisplayLabel(pkg) else ""
+        return ControlPacket.PipState(
+            active = active,
+            corner = pipCorner,
+            packageName = pkg,
+            appLabel = label,
+        )
+    }
+
+    override fun handlePipCommand(command: ControlPacket.PipCommand) {
+        serviceScope.launch {
+            pipelineMutex.withLock {
+                val svc = shellService ?: return@withLock
+                inputInjector.cancelAllPointers()
+                reconfigureJob?.cancel()
+                reconfigureJob = null
+
+                when (command.action) {
+                    PipAction.SET_CORNER -> {
+                        if (pipSlot !in 0 until SLOT_COUNT) return@withLock
+                        if (pipCorner != command.corner) {
+                            pipCorner = command.corner
+                            val cfg = currentConfig ?: hostManager.currentSessionConfig()
+                            currentSpec = computeSpec(cfg, currentLayoutConfig, currentFullDpi)
+                            compositor?.updateLayout(
+                                spec = currentSpec,
+                                primarySlot = primarySlot,
+                                secondarySlot = secondarySlot,
+                                pipSlot = pipSlot,
+                                activePane = inputInjector.activeVisualPane,
+                            )
+                            compositor?.triggerRedraw()
+                            encoder?.requestSyncFrame()
+                            hostManager.publishPipState(currentPipState())
+                        }
+                    }
+
+                    PipAction.FLOAT_ACTIVE_PANE -> {
+                        val pane = if (currentSpec.isSplit) inputInjector.activeVisualPane else VisualPane.PRIMARY
+                        val targetSlot = if (pane == VisualPane.SECONDARY) secondarySlot else primarySlot
+                        floatSlotIntoPipLocked(svc, targetSlot, preferredCorner = command.corner)
+                    }
+
+                    PipAction.FLOAT_PRIMARY -> {
+                        floatSlotIntoPipLocked(svc, primarySlot, preferredCorner = command.corner)
+                    }
+
+                    PipAction.FLOAT_SECONDARY -> {
+                        val targetSlot = if (currentSpec.isSplit) secondarySlot else primarySlot
+                        floatSlotIntoPipLocked(svc, targetSlot, preferredCorner = command.corner)
+                    }
+
+                    PipAction.DOCK_FULL -> {
+                        if (pipSlot !in 0 until SLOT_COUNT) return@withLock
+                        val promoted = pipSlot
+                        val displacedPrimary = primarySlot
+                        primarySlot = promoted
+                        pipSlot = -1
+                        if (secondarySlot == primarySlot) {
+                            secondarySlot = displacedPrimary
+                        }
+                        // Release any unused 3rd slot cleanly
+                        val spare = findUnusedSlot()
+                        if (spare >= 0 && spare != primarySlot && spare != secondarySlot) {
+                            releaseSlotLocked(svc, spare)
+                        }
+                        currentLayoutConfig = currentLayoutConfig.copy(layoutMode = CarLayoutMode.FULL)
+                        hostManager.updateActiveLayoutConfigFromSession(currentLayoutConfig)
+                        inputInjector.setActivePane(VisualPane.PRIMARY)
+                        val cfg = currentConfig ?: hostManager.currentSessionConfig()
+                        currentSpec = computeSpec(cfg, currentLayoutConfig, currentFullDpi)
+                        applyLayoutInPlaceLocked()
+                        hostManager.publishPipState(currentPipState())
+                    }
+
+                    PipAction.DOCK_PRIMARY -> {
+                        dockPipIntoSplitSlotLocked(svc, asPrimary = true)
+                    }
+
+                    PipAction.DOCK_SECONDARY -> {
+                        dockPipIntoSplitSlotLocked(svc, asPrimary = false)
+                    }
+
+                    PipAction.CLOSE -> {
+                        if (pipSlot !in 0 until SLOT_COUNT) return@withLock
+                        val closingSlot = pipSlot
+                        val closingPkg = resolveLivePackageOnSlot(svc, closingSlot)
+                        hostManager.pauseMediaIfPlayingForPackage(closingPkg)
+                        pipSlot = -1
+                        releaseSlotLocked(svc, closingSlot)
+                        val cfg = currentConfig ?: hostManager.currentSessionConfig()
+                        currentSpec = computeSpec(cfg, currentLayoutConfig, currentFullDpi)
+                        applyLayoutInPlaceLocked()
+                        hostManager.publishPipState(currentPipState())
+                    }
+                }
             }
         }
     }
@@ -187,7 +304,6 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
     override fun launchPackageInPane(targetPane: TargetPane, packageName: String) {
         serviceScope.launch {
             inputInjector.cancelAllPointers()
-            // Cancel any pending debounce and apply the latest layout immediately so Secondary exists!
             reconfigureJob?.cancel()
             reconfigureJob = null
             if (currentLayoutConfig.layoutMode != currentSpec.layoutMode ||
@@ -201,19 +317,32 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
                 val visualPane = when (targetPane) {
                     TargetPane.PRIMARY, TargetPane.HOME_PRIMARY -> VisualPane.PRIMARY
                     TargetPane.SECONDARY, TargetPane.HOME_SECONDARY ->
-                        if (currentSpec.isSplit && slot1DisplayId > 0) VisualPane.SECONDARY else VisualPane.PRIMARY
+                        if (currentSpec.isSplit && slotDisplayIds[secondarySlot] > 0) VisualPane.SECONDARY else VisualPane.PRIMARY
                     TargetPane.ACTIVE ->
                         if (currentSpec.isSplit) inputInjector.activeVisualPane else VisualPane.PRIMARY
                 }
-                val displayId = resolveDisplayIdForVisualPane(visualPane)
+
+                val isCarHomeTarget = targetPane == TargetPane.HOME_PRIMARY ||
+                    targetPane == TargetPane.HOME_SECONDARY ||
+                    packageName.isBlank()
+
+                // Auto-Float magic: if the user leaves an actively displayed video app (YouTube, Emby, etc.)
+                // by launching another app or opening the Apps drawer, seamlessly promote that exact
+                // VirtualDisplay into Glass Floating PiP in-place (zero video reload, zero stuck Android PiP)!
+                val currentSlot = if (visualPane == VisualPane.SECONDARY) secondarySlot else primarySlot
+                val liveVideoPkg = detectAutoFloatVideoPackage(svc, currentSlot, incomingPackage = packageName)
+                if (liveVideoPkg != null && pipSlot < 0) {
+                    promoteSlotToPipForReplacementLocked(svc, currentSlot, liveVideoPkg)
+                }
+
+                val targetSlot = if (visualPane == VisualPane.SECONDARY) secondarySlot else primarySlot
+                val displayId = slotDisplayIds[targetSlot]
                 if (displayId <= 0) return@withLock
 
                 inputInjector.setActivePane(visualPane)
 
-                if (targetPane == TargetPane.HOME_PRIMARY ||
-                    targetPane == TargetPane.HOME_SECONDARY ||
-                    packageName.isBlank()
-                ) {
+                if (isCarHomeTarget) {
+                    slotPackages[targetSlot] = ""
                     runCatching {
                         svc.launchActivityOnDisplay(
                             this@GlassCarDisplayService.packageName,
@@ -225,6 +354,7 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
                 } else {
                     val component = hostManager.mediaDockBridge.resolveLaunchActivity(packageName)
                     if (component != null) {
+                        slotPackages[targetSlot] = component.packageName
                         runCatching {
                             svc.launchActivityOnDisplay(
                                 component.packageName,
@@ -254,6 +384,16 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
     }
 
     override fun onNavCommand(action: NavAction) {
+        if (action == NavAction.HOME) {
+            // Route Taskbar Apps Grid button through launchPackageInPane so Auto-Float protects playing video!
+            val pane = if (currentSpec.isSplit && inputInjector.activeVisualPane == VisualPane.SECONDARY) {
+                TargetPane.HOME_SECONDARY
+            } else {
+                TargetPane.HOME_PRIMARY
+            }
+            launchPackageInPane(pane, "")
+            return
+        }
         inputInjector.onNavAction(action)
     }
 
@@ -269,6 +409,10 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
         }
         if (id <= 0) return false
         val isCarHome = className == GlassCarHomeActivity::class.java.name
+        val slot = slotForDisplayId(id)
+        if (slot in 0 until SLOT_COUNT) {
+            slotPackages[slot] = if (isCarHome) "" else packageName
+        }
         return runCatching {
             svc.launchActivityOnDisplay(packageName, className, id, isCarHome)
         }.getOrDefault(false)
@@ -278,16 +422,162 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
         serviceScope.launch { stopAndFinish() }
     }
 
-    private fun resolveDisplayIdForVisualPane(pane: VisualPane): Int {
-        val effectiveSwapped = swapped && slot1DisplayId > 0
-        if (!currentSpec.isSplit) {
-            return if (!effectiveSwapped) slot0DisplayId else slot1DisplayId
+    private fun resolveDisplayIdForVisualPane(pane: VisualPane): Int = when (pane) {
+        VisualPane.PRIMARY -> slotDisplayIds[primarySlot]
+        VisualPane.SECONDARY -> if (currentSpec.isSplit) slotDisplayIds[secondarySlot] else slotDisplayIds[primarySlot]
+        VisualPane.PIP -> if (pipSlot in 0 until SLOT_COUNT) slotDisplayIds[pipSlot] else -1
+    }
+
+    private fun slotForDisplayId(displayId: Int): Int {
+        for (i in 0 until SLOT_COUNT) {
+            if (slotDisplayIds[i] == displayId) return i
         }
-        val slot = when (pane) {
-            VisualPane.PRIMARY -> if (!effectiveSwapped) SLOT_PRIMARY else SLOT_SECONDARY
-            VisualPane.SECONDARY -> if (!effectiveSwapped) SLOT_SECONDARY else SLOT_PRIMARY
+        return -1
+    }
+
+    private fun findUnusedSlot(): Int {
+        for (i in 0 until SLOT_COUNT) {
+            if (i != primarySlot && i != secondarySlot && i != pipSlot) return i
         }
-        return if (slot == SLOT_PRIMARY) slot0DisplayId else slot1DisplayId
+        return -1
+    }
+
+    private fun resolveLivePackageOnSlot(svc: IGlassShellService, slot: Int): String {
+        val id = slotDisplayIds[slot]
+        val live = if (id > 0) runCatching { svc.getTopPackageOnDisplay(id) }.getOrDefault("") else ""
+        return live.ifBlank { slotPackages[slot] }
+    }
+
+    private fun detectAutoFloatVideoPackage(
+        svc: IGlassShellService,
+        slot: Int,
+        incomingPackage: String,
+    ): String? {
+        if (slot !in 0 until SLOT_COUNT || slotDisplayIds[slot] <= 0) return null
+        val livePkg = resolveLivePackageOnSlot(svc, slot)
+        if (livePkg.isBlank() || livePkg == packageName || livePkg == incomingPackage) return null
+        if (livePkg !in VIDEO_PIP_PACKAGES) return null
+
+        // Auto-float if this video app is either actively playing media OR is a dedicated video player open on top
+        val media = hostManager.mediaDockBridge.mediaState.value
+        val isPlayingThisApp = media.isPlaying && media.packageName == livePkg
+        val isExplicitVideoPlayer = livePkg in ALWAYS_VIDEO_PACKAGES
+        return if (isPlayingThisApp || isExplicitVideoPlayer) livePkg else null
+    }
+
+    private suspend fun promoteSlotToPipForReplacementLocked(
+        svc: IGlassShellService,
+        videoSlot: Int,
+        videoPackage: String,
+    ) {
+        val wasSplit = currentSpec.isSplit
+        val replacementSlot = if (!wasSplit) {
+            // In Full mode, secondarySlot is idle — give it the primary role!
+            secondarySlot
+        } else {
+            findUnusedSlot().takeIf { it >= 0 } ?: return
+        }
+
+        slotPackages[videoSlot] = videoPackage
+        pipSlot = videoSlot
+        if (videoSlot == primarySlot) {
+            primarySlot = replacementSlot
+            if (!wasSplit) {
+                secondarySlot = findUnusedSlot().coerceAtLeast(0)
+            }
+        } else {
+            secondarySlot = replacementSlot
+        }
+
+        val cfg = currentConfig ?: hostManager.currentSessionConfig()
+        currentSpec = computeSpec(cfg, currentLayoutConfig, currentFullDpi)
+        applyLayoutInPlaceLocked()
+        hostManager.publishPipState(currentPipState())
+        Log.i(TAG, "Auto-floated $videoPackage (slot=$videoSlot) into Glass PiP without reload")
+    }
+
+    private suspend fun floatSlotIntoPipLocked(
+        svc: IGlassShellService,
+        sourceSlot: Int,
+        preferredCorner: PipCorner,
+    ) {
+        if (sourceSlot !in 0 until SLOT_COUNT || slotDisplayIds[sourceSlot] <= 0) return
+        val pkg = resolveLivePackageOnSlot(svc, sourceSlot)
+        if (pipSlot in 0 until SLOT_COUNT && pipSlot != sourceSlot) {
+            // Close prior PiP slot before promoting a new one
+            releaseSlotLocked(svc, pipSlot)
+            pipSlot = -1
+        }
+        pipCorner = preferredCorner
+        slotPackages[sourceSlot] = pkg
+
+        val wasSplit = currentSpec.isSplit
+        if (wasSplit) {
+            // If floating one side of a split screen, expand the remaining pane to Full underneath!
+            val remainingSlot = if (sourceSlot == primarySlot) secondarySlot else primarySlot
+            val freeSlot = findUnusedSlot().takeIf { it >= 0 } ?: sourceSlot
+            pipSlot = sourceSlot
+            primarySlot = remainingSlot
+            secondarySlot = if (freeSlot != pipSlot && freeSlot != primarySlot) freeSlot else findUnusedSlot().coerceAtLeast(0)
+            currentLayoutConfig = currentLayoutConfig.copy(layoutMode = CarLayoutMode.FULL)
+            hostManager.updateActiveLayoutConfigFromSession(currentLayoutConfig)
+            inputInjector.setActivePane(VisualPane.PRIMARY)
+        } else {
+            val replacement = secondarySlot
+            pipSlot = sourceSlot
+            primarySlot = replacement
+            secondarySlot = findUnusedSlot().coerceAtLeast(0)
+        }
+
+        val cfg = currentConfig ?: hostManager.currentSessionConfig()
+        currentSpec = computeSpec(cfg, currentLayoutConfig, currentFullDpi)
+        applyLayoutInPlaceLocked()
+        hostManager.publishPipState(currentPipState())
+        Log.i(TAG, "Floated slot=$sourceSlot ($pkg) into Glass PiP @ $pipCorner")
+    }
+
+    private suspend fun dockPipIntoSplitSlotLocked(
+        svc: IGlassShellService,
+        asPrimary: Boolean,
+    ) {
+        if (pipSlot !in 0 until SLOT_COUNT) return
+        val promoted = pipSlot
+        if (!currentLayoutConfig.layoutMode.isSplit) {
+            // Orientation-aware Windows Snap from Full Screen:
+            // Portrait / Subaru 768×820 -> Stacked Top/Bottom; Landscape / Tablet -> Side-by-Side!
+            val splitMode = DimensionUtils.defaultSplitForViewport(
+                viewportWidth = currentLayoutConfig.viewportWidth,
+                viewportHeight = currentLayoutConfig.viewportHeight,
+            )
+            currentLayoutConfig = currentLayoutConfig.copy(layoutMode = splitMode)
+            hostManager.updateActiveLayoutConfigFromSession(currentLayoutConfig)
+            if (asPrimary) {
+                val existingFull = primarySlot
+                primarySlot = promoted
+                secondarySlot = existingFull
+            } else {
+                secondarySlot = promoted
+            }
+            pipSlot = -1
+        } else {
+            // Already in Split Screen: dock directly into the chosen slot and cleanly release the displaced slot
+            val displaced = if (asPrimary) primarySlot else secondarySlot
+            if (asPrimary) {
+                primarySlot = promoted
+            } else {
+                secondarySlot = promoted
+            }
+            pipSlot = -1
+            if (displaced != primarySlot && displaced != secondarySlot) {
+                releaseSlotLocked(svc, displaced)
+            }
+        }
+
+        inputInjector.setActivePane(if (asPrimary) VisualPane.PRIMARY else VisualPane.SECONDARY)
+        val cfg = currentConfig ?: hostManager.currentSessionConfig()
+        currentSpec = computeSpec(cfg, currentLayoutConfig, currentFullDpi)
+        applyLayoutInPlaceLocked()
+        hostManager.publishPipState(currentPipState())
     }
 
     private fun enterForeground(): Boolean {
@@ -319,6 +609,8 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
 
         shellService = svc
         runCatching { svc.registerClientToken(clientDeathToken) }
+        // Suppress broken non-decorated Android system PiP for video apps while Glass session is active
+        runCatching { svc.setPipSuppressedForPackages(VIDEO_PIP_PACKAGES.toTypedArray(), true) }
         acquireWakeLock()
 
         val cfg = hostManager.currentSessionConfig()
@@ -326,7 +618,10 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
         currentConfig = cfg
         currentLayoutConfig = layoutCfg
         currentFullDpi = hostManager.preferences.settings.value.carDisplayDpi
-        swapped = false
+        primarySlot = 0
+        secondarySlot = 1
+        pipSlot = -1
+        pipCorner = PipCorner.BOTTOM_LEFT
 
         val spec = computeSpec(cfg, layoutCfg, currentFullDpi)
         currentSpec = spec
@@ -345,54 +640,60 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
             encoder = newEncoder
 
             val glComp = SplitScreenGlCompositor(encoderInputSurface, spec)
-            val (surface0, surface1) = glComp.start()
+            val surfaces = glComp.start()
             compositor = glComp
 
-            // Create Slot 0 (Primary) VirtualDisplay matching rounded primary card bounds
+            // Create Primary VirtualDisplay
             val pRect = spec.primaryRect
             val id0 = svc.createSlotDisplay(
-                SLOT_PRIMARY,
-                "GlassCarPrimary",
+                primarySlot,
+                "GlassCarSlot$primarySlot",
                 pRect.width,
                 pRect.height,
                 spec.primaryDpi,
-                surface0,
+                surfaces[primarySlot],
             )
             if (id0 <= 0) {
-                throw IllegalStateException("Shizuku createSlotDisplay(0) failed (displayId=$id0)")
+                throw IllegalStateException("Shizuku createSlotDisplay($primarySlot) failed (displayId=$id0)")
             }
-            slot0DisplayId = id0
+            slotDisplayIds[primarySlot] = id0
 
-            // If starting directly in Split Mode, also spin up Slot 1 (Secondary)
+            // If starting directly in Split Mode, spin up Secondary slot
             val sRect = spec.secondaryRect
             if (spec.isSplit && sRect != null) {
                 val id1 = svc.createSlotDisplay(
-                    SLOT_SECONDARY,
-                    "GlassCarSecondary",
+                    secondarySlot,
+                    "GlassCarSlot$secondarySlot",
                     sRect.width,
                     sRect.height,
                     spec.secondaryDpi,
-                    surface1,
+                    surfaces[secondarySlot],
                 )
-                slot1DisplayId = id1
+                slotDisplayIds[secondarySlot] = id1
             }
 
             hostManager.attachMirrorSession(this)
             hostManager.startCarAudioIfEnabled(svc)
             hostManager.setStreamState(StreamState.STREAMING)
+            hostManager.publishPipState(currentPipState())
 
             delay(120L)
             svc.launchActivityOnDisplay(packageName, GlassCarHomeActivity::class.java.name, id0, true)
-            if (spec.isSplit && slot1DisplayId > 0) {
+            if (spec.isSplit && slotDisplayIds[secondarySlot] > 0) {
                 delay(80L)
-                svc.launchActivityOnDisplay(packageName, GlassCarHomeActivity::class.java.name, slot1DisplayId, true)
+                svc.launchActivityOnDisplay(
+                    packageName,
+                    GlassCarHomeActivity::class.java.name,
+                    slotDisplayIds[secondarySlot],
+                    true,
+                )
             }
             glComp.triggerRedraw()
 
             Log.i(
                 TAG,
                 "Car Display started: ${spec.canvasWidth}x${spec.canvasHeight} mode=${spec.layoutMode} " +
-                    "(slot0=$slot0DisplayId, slot1=$slot1DisplayId)",
+                    "(primary=${slotDisplayIds[primarySlot]}, secondary=${slotDisplayIds[secondarySlot]})",
             )
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start Car Display pipeline: ${e.message}", e)
@@ -410,8 +711,7 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
     }
 
     private suspend fun updatePipelineLocked(): Unit = pipelineMutex.withLock {
-        val svc = shellService ?: return@withLock
-        if (slot0DisplayId <= 0) return@withLock
+        if (shellService == null || slotDisplayIds[primarySlot] <= 0) return@withLock
 
         val cfg = currentConfig ?: hostManager.currentSessionConfig()
         val nextSpec = computeSpec(cfg, currentLayoutConfig, currentFullDpi)
@@ -426,12 +726,10 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
         currentSpec = nextSpec
 
         if (!needsEncoderRebuild) {
-            // Fast path: live layout/split/DPI change with ZERO encoder interruption!
             applyLayoutInPlaceLocked()
             return@withLock
         }
 
-        // Canvas dimensions or bitrate/FPS changed: rebuild encoder + GL compositor while keeping apps alive!
         Log.i(
             TAG,
             "Rebuilding Car Display encoder -> ${nextSpec.canvasWidth}x${nextSpec.canvasHeight} " +
@@ -470,77 +768,90 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
         val svc = shellService ?: return
         val comp = compositor ?: return
         val spec = currentSpec
-        val s0 = comp.slot0Surface ?: return
-        val s1 = comp.slot1Surface ?: return
 
-        val effectiveSwapped = swapped && slot1DisplayId > 0
-        val pRect = spec.primaryRect
+        comp.updateLayout(
+            spec = spec,
+            primarySlot = primarySlot,
+            secondarySlot = secondarySlot,
+            pipSlot = pipSlot,
+            activePane = inputInjector.activeVisualPane,
+        )
+
+        ensureSlotBoundToBoundsLocked(
+            svc = svc,
+            comp = comp,
+            slot = primarySlot,
+            width = spec.primaryRect.width,
+            height = spec.primaryRect.height,
+            dpi = spec.primaryDpi,
+            launchCarHomeIfNew = true,
+        )
+
         val sRect = spec.secondaryRect
-
-        val slot0Rect = if (!effectiveSwapped) pRect else sRect
-        val slot0Dpi = if (!effectiveSwapped) spec.primaryDpi else spec.secondaryDpi
-
-        val slot1Rect = if (!effectiveSwapped) sRect else pRect
-        val slot1Dpi = if (!effectiveSwapped) spec.secondaryDpi else spec.primaryDpi
-
-        comp.updateLayout(spec, effectiveSwapped, inputInjector.activeVisualPane)
-
-        // Resize Slot 0 in place whenever it is visible (preserves running primary app!)
-        if (slot0Rect != null) {
-            val resized0 = svc.resizeSlotDisplay(SLOT_PRIMARY, slot0Rect.width, slot0Rect.height, slot0Dpi, s0)
-            if (!resized0) {
-                val id0 = svc.createSlotDisplay(
-                    SLOT_PRIMARY,
-                    "GlassCarPrimary",
-                    slot0Rect.width,
-                    slot0Rect.height,
-                    slot0Dpi,
-                    s0,
-                )
-                slot0DisplayId = id0
-                if (id0 > 0) {
-                    svc.launchActivityOnDisplay(packageName, GlassCarHomeActivity::class.java.name, id0, true)
-                }
-            }
+        if (sRect != null) {
+            ensureSlotBoundToBoundsLocked(
+                svc = svc,
+                comp = comp,
+                slot = secondarySlot,
+                width = sRect.width,
+                height = sRect.height,
+                dpi = spec.secondaryDpi,
+                launchCarHomeIfNew = true,
+            )
         }
 
-        // Create or resize Slot 1 in place whenever it is visible (split OR expanded full!)
-        if (slot1Rect != null) {
-            if (slot1DisplayId <= 0) {
-                val id1 = svc.createSlotDisplay(
-                    SLOT_SECONDARY,
-                    "GlassCarSecondary",
-                    slot1Rect.width,
-                    slot1Rect.height,
-                    slot1Dpi,
-                    s1,
-                )
-                slot1DisplayId = id1
-                if (id1 > 0) {
-                    delay(100L)
-                    svc.launchActivityOnDisplay(packageName, GlassCarHomeActivity::class.java.name, id1, true)
-                }
-            } else {
-                val resized1 = svc.resizeSlotDisplay(SLOT_SECONDARY, slot1Rect.width, slot1Rect.height, slot1Dpi, s1)
-                if (!resized1) {
-                    val id1 = svc.createSlotDisplay(
-                        SLOT_SECONDARY,
-                        "GlassCarSecondary",
-                        slot1Rect.width,
-                        slot1Rect.height,
-                        slot1Dpi,
-                        s1,
-                    )
-                    slot1DisplayId = id1
-                    if (id1 > 0) {
-                        svc.launchActivityOnDisplay(packageName, GlassCarHomeActivity::class.java.name, id1, true)
-                    }
-                }
-            }
+        if (pipSlot in 0 until SLOT_COUNT && spec.pipRect != null) {
+            ensureSlotBoundToBoundsLocked(
+                svc = svc,
+                comp = comp,
+                slot = pipSlot,
+                width = GlassConstants.PIP_DISPLAY_WIDTH,
+                height = GlassConstants.PIP_DISPLAY_HEIGHT,
+                dpi = GlassConstants.PIP_DISPLAY_DPI,
+                launchCarHomeIfNew = false,
+            )
         }
 
         comp.triggerRedraw()
         encoder?.requestSyncFrame()
+    }
+
+    private suspend fun ensureSlotBoundToBoundsLocked(
+        svc: IGlassShellService,
+        comp: SplitScreenGlCompositor,
+        slot: Int,
+        width: Int,
+        height: Int,
+        dpi: Int,
+        launchCarHomeIfNew: Boolean,
+    ) {
+        val surface = comp.surfaceForSlot(slot) ?: return
+        val existingId = slotDisplayIds[slot]
+        if (existingId > 0) {
+            val resized = runCatching { svc.resizeSlotDisplay(slot, width, height, dpi, surface) }
+                .getOrDefault(false)
+            if (resized) return
+        }
+
+        val newId = runCatching {
+            svc.createSlotDisplay(slot, "GlassCarSlot$slot", width, height, dpi, surface)
+        }.getOrDefault(-1)
+        slotDisplayIds[slot] = newId
+        if (newId > 0 && launchCarHomeIfNew) {
+            delay(90L)
+            slotPackages[slot] = ""
+            runCatching {
+                svc.launchActivityOnDisplay(packageName, GlassCarHomeActivity::class.java.name, newId, true)
+            }
+        }
+    }
+
+    private fun releaseSlotLocked(svc: IGlassShellService, slot: Int) {
+        if (slot !in 0 until SLOT_COUNT) return
+        slotDisplayIds[slot] = -1
+        slotPackages[slot] = ""
+        compositor?.clearSlotFrameState(slot)
+        runCatching { svc.releaseSlotDisplay(slot) }
     }
 
     private fun computeSpec(
@@ -559,6 +870,8 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
             canvasHeight = canvas.height,
             layoutMode = layoutCfg.layoutMode,
             fullDpi = fullDpi,
+            pipActive = pipSlot in 0 until SLOT_COUNT,
+            pipCorner = pipCorner,
         )
     }
 
@@ -581,9 +894,13 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
 
         val svc = shellService
         shellService = null
-        slot0DisplayId = -1
-        slot1DisplayId = -1
+        for (i in 0 until SLOT_COUNT) {
+            slotDisplayIds[i] = -1
+            slotPackages[i] = ""
+        }
+        pipSlot = -1
         hostManager.stopCarAudio()
+        runCatching { svc?.setPipSuppressedForPackages(VIDEO_PIP_PACKAGES.toTypedArray(), false) }
         runCatching { svc?.releaseAllDisplays() }
 
         val comp = compositor
@@ -595,6 +912,7 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
         runCatching { enc?.stop() }
 
         releaseWakeLock()
+        hostManager.publishPipState(ControlPacket.PipState(active = false, corner = pipCorner))
         hostManager.detachMirrorSession(this)
     }
 
@@ -609,8 +927,6 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
                 }
             }
         }
-        // Keep Display 0 awake (dimmed) even when Glass Companion is backgrounded so OxygenOS 16
-        // does not power off / lock the phone and suspend secondary VirtualDisplay touch injection.
         if (screenDimWakeLock?.isHeld != true) {
             runCatching {
                 screenDimWakeLock = pm.newWakeLock(PowerManager.SCREEN_DIM_WAKE_LOCK, "Glass:CarDisplayScreenDim").apply {
@@ -625,15 +941,11 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
 
     private fun releaseWakeLock() {
         runCatching {
-            if (wakeLock?.isHeld == true) {
-                wakeLock?.release()
-            }
+            if (wakeLock?.isHeld == true) wakeLock?.release()
         }
         wakeLock = null
         runCatching {
-            if (screenDimWakeLock?.isHeld == true) {
-                screenDimWakeLock?.release()
-            }
+            if (screenDimWakeLock?.isHeld == true) screenDimWakeLock?.release()
         }
         screenDimWakeLock = null
     }
@@ -683,12 +995,41 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
         private const val TAG = "GlassCarDisplaySvc"
         private const val CHANNEL_ID = "glass_car_display_session"
         private const val NOTIFICATION_ID = 5272
-        private const val SLOT_PRIMARY = 0
-        private const val SLOT_SECONDARY = 1
+        private const val SLOT_COUNT = 3
         private const val MAX_WAKELOCK_MS = 6L * 60L * 60L * 1000L
 
         const val ACTION_START = "app.glass.sender.action.START_CAR_DISPLAY"
         const val ACTION_STOP = "app.glass.sender.action.STOP_CAR_DISPLAY"
+
+        // Video & streaming apps whose broken Android PiP is guarded & upgraded to Glass Native PiP
+        private val VIDEO_PIP_PACKAGES = setOf(
+            "com.google.android.youtube",
+            "com.google.android.apps.youtube.kids",
+            "com.mb.android",                     // Emby
+            "com.emby.embyatv",                   // Emby for Android TV
+            "org.jellyfin.mobile",                // Jellyfin
+            "com.plexapp.android",                // Plex
+            "tv.twitch.android.app",              // Twitch
+            "org.videolan.vlc",                   // VLC
+            "com.netflix.mediaclient",            // Netflix
+            "com.disney.disneyplus",              // Disney+
+            "com.amazon.avod.thirdpartyclient",   // Prime Video
+            "com.mxtech.videoplayer.ad",          // MX Player
+            "com.mxtech.videoplayer.pro",         // MX Player Pro
+            "com.hulu.plus",                      // Hulu
+            "com.max.android",                    // Max
+            "com.wbd.stream",                     // Max (new pkg)
+        )
+
+        private val ALWAYS_VIDEO_PACKAGES = setOf(
+            "com.google.android.youtube",
+            "com.mb.android",
+            "com.emby.embyatv",
+            "org.jellyfin.mobile",
+            "com.plexapp.android",
+            "tv.twitch.android.app",
+            "org.videolan.vlc",
+        )
 
         fun createStartIntent(context: Context): Intent =
             Intent(context, GlassCarDisplayService::class.java).apply {

@@ -49,6 +49,9 @@ interface ControlServerListener {
     fun onNavCommand(action: NavAction) {}
     fun onMediaCommand(action: MediaAction) {}
     fun onTriggerAssistant() {}
+    fun onCancelAssistant() {}
+    fun onVoiceSessionControl(control: ControlPacket.VoiceSessionControl) {}
+    fun onPipCommand(command: ControlPacket.PipCommand) {}
     fun onLaunchApp(targetPane: TargetPane, packageName: String) {}
     fun onNotificationAction(action: ControlPacket.NotificationAction) {}
     fun onTouchEvent(event: ControlPacket.TouchEvent) {}
@@ -284,6 +287,30 @@ class ControlServer(
                             safeNotify("onTriggerAssistant") { listener.onTriggerAssistant() }
                         }
 
+                        ControlPacket.CancelAssistant -> {
+                            connectedState = connectedState.copy(
+                                lastControlSummary = "Cancel Assistant",
+                            )
+                            _state.value = connectedState
+                            safeNotify("onCancelAssistant") { listener.onCancelAssistant() }
+                        }
+
+                        is ControlPacket.VoiceSessionControl -> {
+                            connectedState = connectedState.copy(
+                                lastControlSummary = "Voice ${packet.mode.name}: ${if (packet.active) "ON" else "OFF"}",
+                            )
+                            _state.value = connectedState
+                            safeNotify("onVoiceSessionControl") { listener.onVoiceSessionControl(packet) }
+                        }
+
+                        is ControlPacket.PipCommand -> {
+                            connectedState = connectedState.copy(
+                                lastControlSummary = "PiP: ${packet.action.name}",
+                            )
+                            _state.value = connectedState
+                            safeNotify("onPipCommand") { listener.onPipCommand(packet) }
+                        }
+
                         is ControlPacket.LaunchApp -> {
                             connectedState = connectedState.copy(
                                 lastControlSummary = "Launch: ${packet.packageName.ifBlank { packet.targetPane.name }}",
@@ -308,7 +335,10 @@ class ControlServer(
                         is ControlPacket.MediaState,
                         is ControlPacket.DockApps,
                         is ControlPacket.CarNotification,
-                        is ControlPacket.CarNotificationDismiss -> Unit
+                        is ControlPacket.CarNotificationDismiss,
+                        is ControlPacket.AssistantState,
+                        is ControlPacket.VoiceTranscript,
+                        is ControlPacket.PipState -> Unit
                     }
                 }
             } catch (e: SocketTimeoutException) {

@@ -5,6 +5,7 @@ import android.util.Log
 import android.view.KeyEvent
 import android.view.MotionEvent
 import app.glass.protocol.ControlPacket
+import app.glass.protocol.GlassConstants
 import app.glass.protocol.NavAction
 import app.glass.protocol.SplitLayoutSpec
 import app.glass.protocol.TouchAction
@@ -66,6 +67,7 @@ class CarDisplayInputInjector(
     private val lock = Any()
     private val primaryState = PaneTouchState()
     private val secondaryState = PaneTouchState()
+    private val pipState = PaneTouchState()
     private val pointerPaneMap = HashMap<Int, VisualPane>()
 
     @Volatile
@@ -86,7 +88,7 @@ class CarDisplayInputInjector(
                 TouchAction.DOWN -> {
                     val pane = resolveHitPane(canvasX, canvasY, spec)
                     pointerPaneMap[event.pointerId] = pane
-                    if (activeVisualPane != pane) {
+                    if (pane != VisualPane.PIP && activeVisualPane != pane) {
                         activeVisualPane = pane
                         onActivePaneChanged(pane)
                     }
@@ -228,6 +230,13 @@ class CarDisplayInputInjector(
     }
 
     private fun resolveHitPane(canvasX: Float, canvasY: Float, spec: SplitLayoutSpec): VisualPane {
+        val pip = spec.pipRect
+        if (pip != null &&
+            canvasX >= pip.x && canvasX < pip.right &&
+            canvasY >= pip.y && canvasY < pip.bottom
+        ) {
+            return VisualPane.PIP
+        }
         val sec = spec.secondaryRect
         if (!spec.isSplit || sec == null) return VisualPane.PRIMARY
         return if (spec.isVerticalSplit) {
@@ -262,6 +271,14 @@ class CarDisplayInputInjector(
         spec: SplitLayoutSpec,
         pane: VisualPane,
     ): Pair<Float, Float> {
+        if (pane == VisualPane.PIP) {
+            val pip = spec.pipRect ?: spec.primaryRect
+            val normX = ((canvasX - pip.x) / pip.width.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
+            val normY = ((canvasY - pip.y) / pip.height.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
+            val localX = normX * (GlassConstants.PIP_DISPLAY_WIDTH - 1).toFloat()
+            val localY = normY * (GlassConstants.PIP_DISPLAY_HEIGHT - 1).toFloat()
+            return localX to localY
+        }
         val rect = if (!spec.isSplit || pane == VisualPane.PRIMARY) {
             spec.primaryRect
         } else {
@@ -274,8 +291,11 @@ class CarDisplayInputInjector(
         return localX to localY
     }
 
-    private fun stateFor(pane: VisualPane): PaneTouchState =
-        if (pane == VisualPane.PRIMARY) primaryState else secondaryState
+    private fun stateFor(pane: VisualPane): PaneTouchState = when (pane) {
+        VisualPane.PRIMARY -> primaryState
+        VisualPane.SECONDARY -> secondaryState
+        VisualPane.PIP -> pipState
+    }
 
     private fun cancelAllLocked(service: IGlassShellService, now: Long) {
         pointerPaneMap.clear()
@@ -292,6 +312,13 @@ class CarDisplayInputInjector(
                 dispatchMotionLocked(service, id, secondaryState, MotionEvent.ACTION_CANCEL, now)
             }
             secondaryState.clearAll()
+        }
+        if (pipState.activePointers.isNotEmpty()) {
+            val id = displayIdForPaneProvider(VisualPane.PIP)
+            if (id > 0) {
+                dispatchMotionLocked(service, id, pipState, MotionEvent.ACTION_CANCEL, now)
+            }
+            pipState.clearAll()
         }
     }
 

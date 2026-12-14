@@ -14,6 +14,7 @@ object GlassConstants {
     const val DEFAULT_VIDEO_PORT: Int = 52701
     const val DEFAULT_CONTROL_PORT: Int = 52702
     const val DEFAULT_AUDIO_PORT: Int = 52703
+    const val DEFAULT_MIC_PORT: Int = 52704
 
     const val VIDEO_HEADER_SIZE: Int = 13
     const val VIDEO_META_PAYLOAD_SIZE: Int = 14
@@ -27,6 +28,9 @@ object GlassConstants {
     const val DEFAULT_AUDIO_SAMPLE_RATE: Int = 48_000
     const val DEFAULT_AUDIO_CHANNELS: Int = 2
     const val DEFAULT_AUDIO_BITS_PER_SAMPLE: Int = 16
+    const val DEFAULT_MIC_SAMPLE_RATE: Int = 16_000
+    const val DEFAULT_MIC_CHANNELS: Int = 1
+    const val DEFAULT_MIC_BITS_PER_SAMPLE: Int = 16
     const val MAX_DISCOVERY_PACKET_BYTES: Int = 512
     const val MAX_DEVICE_NAME_BYTES: Int = 128
     const val MAX_MEDIA_TEXT_BYTES: Int = 256
@@ -35,6 +39,7 @@ object GlassConstants {
     const val MAX_DOCK_ICON_BYTES: Int = 16 * 1024
     const val MAX_NOTIFICATION_TEXT_BYTES: Int = 512
     const val MAX_NOTIFICATION_ICON_BYTES: Int = 24 * 1024
+    const val MAX_VOICE_TRANSCRIPT_BYTES: Int = 512
     const val MAX_SMART_REPLIES: Int = 4
 
     const val HEARTBEAT_INTERVAL_MS: Long = 2_000L
@@ -47,6 +52,10 @@ object GlassConstants {
     const val DEFAULT_CAR_CARD_INSET_PX: Int = 8
     const val DEFAULT_SPLIT_GUTTER_PX: Int = 12
     const val DEFAULT_CARD_CORNER_RADIUS_PX: Int = 22
+    const val PIP_DISPLAY_WIDTH: Int = 640
+    const val PIP_DISPLAY_HEIGHT: Int = 360
+    const val PIP_DISPLAY_DPI: Int = 160
+    const val PIP_CORNER_RADIUS_PX: Int = 18
 }
 
 /**

@@ -1,5 +1,6 @@
 package app.glass.receiver
 
+import android.Manifest
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.KeyEvent
@@ -7,6 +8,7 @@ import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -31,12 +33,52 @@ class MainActivity : ComponentActivity() {
         (application as GlassReceiverApplication).connectionManager
     }
 
+    private var pendingMicGrantedAction: (() -> Unit)? = null
+    private var pendingMicDeniedAction: (() -> Unit)? = null
+
+    private val recordAudioPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        val onGranted = pendingMicGrantedAction
+        val onDenied = pendingMicDeniedAction
+        pendingMicGrantedAction = null
+        pendingMicDeniedAction = null
+        if (granted) {
+            onGranted?.invoke()
+        } else {
+            onDenied?.invoke()
+        }
+    }
+
+    private fun runWithMicPermission(
+        onDenied: (() -> Unit)? = null,
+        onGranted: () -> Unit,
+    ) {
+        if (connectionManager.hasMicPermission()) {
+            onGranted()
+        } else {
+            pendingMicGrantedAction = onGranted
+            pendingMicDeniedAction = onDenied
+            recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
     private val steeringWheelController by lazy {
         SteeringWheelController(
             context = this,
             settingsProvider = { connectionManager.preferences.settings.value },
             onMediaAction = { action -> connectionManager.sendMediaCommand(action) },
-            onTriggerAssistant = { connectionManager.triggerVoiceAssistant() },
+            onTriggerAssistant = {
+                val useCarMic = connectionManager.preferences.settings.value.carMicEnabled
+                if (useCarMic && !connectionManager.hasMicPermission()) {
+                    runWithMicPermission(
+                        onDenied = { connectionManager.triggerVoiceAssistant() },
+                        onGranted = { connectionManager.triggerVoiceAssistant() },
+                    )
+                } else {
+                    connectionManager.triggerVoiceAssistant()
+                }
+            },
             onLearnedKey = { target, keyCode ->
                 when (target) {
                     SwcLearnTarget.VOICE_ASSISTANT -> connectionManager.setSwcVoiceKeyCode(keyCode)
@@ -81,11 +123,21 @@ class MainActivity : ComponentActivity() {
             // - Quick triple-tap (within 850 ms) opens the Glass Quick Command Menu.
             BackHandler(enabled = showVideo) {
                 when {
+                    uiState.voiceReplyState.isActive -> {
+                        connectionManager.cancelVoiceReply()
+                    }
+                    uiState.assistantState.phase.isActive -> {
+                        connectionManager.cancelVoiceAssistant()
+                    }
                     showStreamSettingsSheet -> {
                         steeringWheelController.cancelLearning()
+                        connectionManager.stopCabinMicTest()
                         showStreamSettingsSheet = false
                     }
-                    showNotificationDrawer -> showNotificationDrawer = false
+                    showNotificationDrawer -> {
+                        connectionManager.cancelVoiceReply(silent = true)
+                        showNotificationDrawer = false
+                    }
                     showCommandOverlay -> showCommandOverlay = false
                     else -> {
                         val now = SystemClock.elapsedRealtime()
@@ -107,41 +159,92 @@ class MainActivity : ComponentActivity() {
             }
 
             GlassReceiverTheme {
+                val startVoiceReplyWithPermission: (String) -> Unit = { notifKey ->
+                    if (uiState.settings.carMicEnabled && !connectionManager.hasMicPermission()) {
+                        runWithMicPermission(
+                            onDenied = { /* Car mic is required when enabled; user declined */ },
+                            onGranted = { connectionManager.startVoiceReply(notifKey) },
+                        )
+                    } else {
+                        connectionManager.startVoiceReply(notifKey)
+                    }
+                }
+                val toggleCarMicWithPermission: (Boolean) -> Unit = { enabled ->
+                    if (enabled && !connectionManager.hasMicPermission()) {
+                        runWithMicPermission(
+                            onDenied = { connectionManager.setCarMicEnabled(false) },
+                            onGranted = { connectionManager.setCarMicEnabled(true) },
+                        )
+                    } else {
+                        connectionManager.setCarMicEnabled(enabled)
+                    }
+                }
+                val testCarMicWithPermission: (Boolean) -> Unit = { playBackSample ->
+                    runWithMicPermission(
+                        onGranted = { connectionManager.toggleCabinMicTest(playBackSample) },
+                    )
+                }
+
                 if (connected != null && uiState.isVideoStreaming) {
                     ReceiverVideoScreen(
                         session = connected.session,
                         telemetry = uiState.videoTelemetry,
                         audioTelemetry = uiState.audioTelemetry,
+                        carMicTelemetry = uiState.carMicTelemetry,
                         showStatsHud = uiState.settings.showStatsHud,
                         taskbarPosition = uiState.settings.taskbarPosition,
                         carLayoutMode = uiState.settings.carLayoutMode,
                         mediaState = uiState.mediaState,
+                        assistantState = uiState.assistantState,
+                        voiceReplyState = uiState.voiceReplyState,
+                        pipState = uiState.pipState,
                         dockApps = uiState.dockApps,
                         activeNotification = uiState.activeNotification,
                         recentNotifications = uiState.recentNotifications,
                         unreadNotificationCount = uiState.unreadNotificationCount,
                         notificationPrivacyMode = uiState.settings.notificationPrivacyMode,
                         notificationDurationSec = uiState.settings.notificationDurationSec,
+                        voiceReplyAutoSendSec = uiState.settings.voiceReplyAutoSendSec,
+                        voiceReplyTtsReadback = uiState.settings.voiceReplyTtsReadback,
                         notificationDrawerVisible = showNotificationDrawer,
                         onOpenNotificationDrawer = {
                             val nextOpen = !showNotificationDrawer
                             if (nextOpen) {
                                 connectionManager.dismissNotification(cancelOnPhone = false)
                                 connectionManager.markRecentNotificationsRead()
+                            } else {
+                                connectionManager.cancelVoiceReply(silent = true)
                             }
                             showNotificationDrawer = nextOpen
                         },
-                        onDismissNotificationDrawer = { showNotificationDrawer = false },
+                        onDismissNotificationDrawer = {
+                            connectionManager.cancelVoiceReply(silent = true)
+                            showNotificationDrawer = false
+                        },
                         onClearAllNotifications = {
+                            connectionManager.cancelVoiceReply(silent = true)
                             connectionManager.clearAllRecentNotifications(cancelOnPhone = true)
                             showNotificationDrawer = false
                         },
-                        onDismissNotificationLocal = { connectionManager.dismissNotification(cancelOnPhone = false) },
-                        onDismissNotificationOnPhone = { connectionManager.dismissNotification(cancelOnPhone = true) },
+                        onDismissNotificationLocal = {
+                            connectionManager.cancelVoiceReply(silent = true)
+                            connectionManager.dismissNotification(cancelOnPhone = false)
+                        },
+                        onDismissNotificationOnPhone = {
+                            connectionManager.cancelVoiceReply(silent = true)
+                            connectionManager.dismissNotification(cancelOnPhone = true)
+                        },
                         onDismissNotificationByKey = { key ->
+                            if (uiState.voiceReplyState.activeKey == key) {
+                                connectionManager.cancelVoiceReply(silent = true)
+                            }
                             connectionManager.dismissNotificationByKey(key, cancelOnPhone = true)
                         },
                         onReplyToNotification = { key, text -> connectionManager.replyToNotification(key, text) },
+                        onStartVoiceReply = startVoiceReplyWithPermission,
+                        onFinishVoiceReplySpeaking = { key -> connectionManager.finishVoiceReplySpeaking(key) },
+                        onConfirmVoiceReplySend = { key, text -> connectionManager.confirmVoiceReplySend(key, text) },
+                        onCancelVoiceReply = { connectionManager.cancelVoiceReply() },
                         onOpenNotificationInSplit = { notif -> connectionManager.openNotificationInSplit(notif) },
                         onTtsSpeakingChanged = { speaking -> connectionManager.setNotificationTtsSpeaking(speaking) },
                         commandOverlayVisible = showCommandOverlay,
@@ -168,7 +271,17 @@ class MainActivity : ComponentActivity() {
                             connectionManager.sendMediaCommand(action)
                         },
                         onTriggerAssistant = {
-                            connectionManager.triggerVoiceAssistant()
+                            if (uiState.settings.carMicEnabled && !connectionManager.hasMicPermission()) {
+                                runWithMicPermission(
+                                    onDenied = { connectionManager.triggerVoiceAssistant() },
+                                    onGranted = { connectionManager.triggerVoiceAssistant() },
+                                )
+                            } else {
+                                connectionManager.triggerVoiceAssistant()
+                            }
+                        },
+                        onCancelAssistant = {
+                            connectionManager.cancelVoiceAssistant()
                         },
                         onLaunchApp = { pane, pkg ->
                             connectionManager.launchAppInPane(pane, pkg)
@@ -187,6 +300,9 @@ class MainActivity : ComponentActivity() {
                         },
                         onExpandPaneFull = { isSecondary ->
                             connectionManager.expandPaneToFull(isSecondary)
+                        },
+                        onPipCommand = { action, corner ->
+                            connectionManager.sendPipCommand(action, corner)
                         },
                         onRefreshVideo = {
                             connectionManager.refreshVideoStream()
@@ -209,6 +325,16 @@ class MainActivity : ComponentActivity() {
                             onSelectCarLayoutMode = { connectionManager.setCarLayoutMode(it) },
                             wifiAudioEnabled = uiState.settings.wifiAudioEnabled,
                             onToggleWifiAudio = { connectionManager.setWifiAudioEnabled(it) },
+                            carMicEnabled = uiState.settings.carMicEnabled,
+                            carMicGain = uiState.settings.carMicGain,
+                            carMicUseVoiceRecSource = uiState.settings.carMicUseVoiceRecSource,
+                            carMicNoiseFilter = uiState.settings.carMicNoiseFilter,
+                            carMicTelemetry = uiState.carMicTelemetry,
+                            onToggleCarMic = toggleCarMicWithPermission,
+                            onSetCarMicGain = { connectionManager.setCarMicGain(it) },
+                            onToggleCarMicVoiceRecSource = { connectionManager.setCarMicUseVoiceRecSource(it) },
+                            onToggleCarMicNoiseFilter = { connectionManager.setCarMicNoiseFilter(it) },
+                            onTestCarMic = testCarMicWithPermission,
                             swcVoiceKeyCode = uiState.settings.swcVoiceKeyCode,
                             swcPlayPauseKeyCode = uiState.settings.swcPlayPauseKeyCode,
                             swcForwardSkipKeys = uiState.settings.swcForwardSkipKeys,
@@ -225,6 +351,10 @@ class MainActivity : ComponentActivity() {
                             onToggleNotificationPrivacyMode = { connectionManager.setNotificationPrivacyMode(it) },
                             notificationDurationSec = uiState.settings.notificationDurationSec,
                             onSetNotificationDurationSec = { connectionManager.setNotificationDurationSec(it) },
+                            voiceReplyAutoSendSec = uiState.settings.voiceReplyAutoSendSec,
+                            onSetVoiceReplyAutoSendSec = { connectionManager.setVoiceReplyAutoSendSec(it) },
+                            voiceReplyTtsReadback = uiState.settings.voiceReplyTtsReadback,
+                            onToggleVoiceReplyTtsReadback = { connectionManager.setVoiceReplyTtsReadback(it) },
                             autoConnect = uiState.settings.autoConnect,
                             onToggleAutoConnect = { connectionManager.setAutoConnect(it) },
                             showStatsHud = uiState.settings.showStatsHud,
@@ -233,11 +363,13 @@ class MainActivity : ComponentActivity() {
                             onManualIpChange = { connectionManager.setManualIp(it) },
                             onConnectManualNow = {
                                 steeringWheelController.cancelLearning()
+                                connectionManager.stopCabinMicTest()
                                 showStreamSettingsSheet = false
                                 connectionManager.connectNow()
                             },
                             onDismiss = {
                                 steeringWheelController.cancelLearning()
+                                connectionManager.stopCabinMicTest()
                                 showStreamSettingsSheet = false
                             },
                         )
@@ -253,12 +385,30 @@ class MainActivity : ComponentActivity() {
                         onToggleAutoConnect = { connectionManager.setAutoConnect(it) },
                         onToggleStatsHud = { connectionManager.setShowStatsHud(it) },
                         onToggleWifiAudio = { connectionManager.setWifiAudioEnabled(it) },
+                        onToggleCarMic = toggleCarMicWithPermission,
+                        onSetCarMicGain = { connectionManager.setCarMicGain(it) },
+                        onToggleCarMicVoiceRecSource = { connectionManager.setCarMicUseVoiceRecSource(it) },
+                        onToggleCarMicNoiseFilter = { connectionManager.setCarMicNoiseFilter(it) },
+                        onTestCarMic = testCarMicWithPermission,
+                        onStopCarMicTest = { connectionManager.stopCabinMicTest() },
                         onToggleShowNotifications = { connectionManager.setShowNotifications(it) },
                         onToggleNotificationPrivacyMode = { connectionManager.setNotificationPrivacyMode(it) },
                         onSetNotificationDurationSec = { connectionManager.setNotificationDurationSec(it) },
-                        onDismissNotificationLocal = { connectionManager.dismissNotification(cancelOnPhone = false) },
-                        onDismissNotificationOnPhone = { connectionManager.dismissNotification(cancelOnPhone = true) },
+                        onSetVoiceReplyAutoSendSec = { connectionManager.setVoiceReplyAutoSendSec(it) },
+                        onToggleVoiceReplyTtsReadback = { connectionManager.setVoiceReplyTtsReadback(it) },
+                        onDismissNotificationLocal = {
+                            connectionManager.cancelVoiceReply(silent = true)
+                            connectionManager.dismissNotification(cancelOnPhone = false)
+                        },
+                        onDismissNotificationOnPhone = {
+                            connectionManager.cancelVoiceReply(silent = true)
+                            connectionManager.dismissNotification(cancelOnPhone = true)
+                        },
                         onReplyToNotification = { key, text -> connectionManager.replyToNotification(key, text) },
+                        onStartVoiceReply = startVoiceReplyWithPermission,
+                        onFinishVoiceReplySpeaking = { key -> connectionManager.finishVoiceReplySpeaking(key) },
+                        onConfirmVoiceReplySend = { key, text -> connectionManager.confirmVoiceReplySend(key, text) },
+                        onCancelVoiceReply = { connectionManager.cancelVoiceReply() },
                         onOpenNotificationInSplit = { notif -> connectionManager.openNotificationInSplit(notif) },
                         onTtsSpeakingChanged = { speaking -> connectionManager.setNotificationTtsSpeaking(speaking) },
                         onSelectPreset = { connectionManager.setQualityPreset(it) },
