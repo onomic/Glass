@@ -1,5 +1,6 @@
 package app.glass.sender.shizuku;
 
+import android.os.ParcelFileDescriptor;
 import android.view.MotionEvent;
 import android.view.Surface;
 
@@ -17,4 +18,6 @@ interface IGlassShellService {
     void destroy();
     boolean injectTouchPointers(int action, long downTimeMs, long eventTimeMs, int pointerCount, in int[] pointerIds, in float[] xs, in float[] ys, int displayId);
     void registerClientToken(IBinder token);
+    boolean startAudioCapture(in ParcelFileDescriptor writePipe, int sampleRate, int channels);
+    void stopAudioCapture();
 }

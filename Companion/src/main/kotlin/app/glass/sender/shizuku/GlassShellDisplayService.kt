@@ -2,15 +2,23 @@ package app.glass.sender.shizuku
 
 import android.annotation.SuppressLint
 import android.app.ActivityOptions
+import android.content.AttributionSource
 import android.content.ComponentName
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.hardware.input.InputManager
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioRecord
+import android.media.MediaRecorder
 import android.os.Build
 import android.os.IBinder
+import android.os.ParcelFileDescriptor
 import android.os.PowerManager
+import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import android.util.SparseArray
@@ -20,7 +28,10 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
 import androidx.annotation.Keep
+import androidx.annotation.RequiresApi
+import java.io.FileOutputStream
 import java.lang.reflect.Method
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.system.exitProcess
 
 /**
@@ -47,9 +58,16 @@ class GlassShellDisplayService : IGlassShellService.Stub {
     private val lock = Any()
     private val slotDisplays = SparseArray<VirtualDisplay>()
 
+    private val audioLock = Any()
+    private val audioRunning = AtomicBoolean(false)
+    private var audioRecord: AudioRecord? = null
+    private var audioPipe: ParcelFileDescriptor? = null
+    private var audioThread: Thread? = null
+
     private var linkedClientToken: IBinder? = null
     private val clientDeathRecipient = IBinder.DeathRecipient {
-        Log.w(TAG, "Client process died — releasing all Car VirtualDisplays to prevent zombie leaks")
+        Log.w(TAG, "Client process died — releasing all Car VirtualDisplays and audio capture")
+        stopAudioCapture()
         synchronized(lock) {
             releaseAllDisplaysLocked()
         }
@@ -491,7 +509,133 @@ class GlassShellDisplayService : IGlassShellService.Stub {
         }.getOrDefault(false)
     }
 
+    override fun startAudioCapture(
+        writePipe: ParcelFileDescriptor?,
+        sampleRate: Int,
+        channels: Int,
+    ): Boolean {
+        if (writePipe == null) {
+            Log.e(TAG, "startAudioCapture called with null pipe")
+            return false
+        }
+        stopAudioCapture()
+
+        val safeRate = sampleRate.coerceIn(8_000, 96_000)
+        val safeChannels = channels.coerceIn(1, 2)
+        val ctx = shellContext
+        if (ctx == null) {
+            Log.e(TAG, "startAudioCapture failed: shellContext unavailable")
+            runCatching { writePipe.close() }
+            return false
+        }
+
+        val record = buildRemoteSubmixRecord(ctx, safeRate, safeChannels)
+        if (record == null) {
+            runCatching { writePipe.close() }
+            return false
+        }
+
+        synchronized(audioLock) {
+            audioRecord = record
+            audioPipe = writePipe
+            audioRunning.set(true)
+
+            val chunkBytes = (safeRate / 50) * safeChannels * 2 // 20 ms stereo 16-bit PCM = 3840 bytes @ 48 kHz
+            val audioManager = ctx.getSystemService(AudioManager::class.java)
+
+            val worker = Thread(
+                {
+                    runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
+                    val buffer = ByteArray(chunkBytes)
+                    val silenceBuf = ByteArray(chunkBytes)
+                    var pausedForCall = false
+                    var lastModeCheckMs = 0L
+
+                    try {
+                        record.startRecording()
+                        FileOutputStream(writePipe.fileDescriptor).use { out ->
+                            Log.i(TAG, "REMOTE_SUBMIX capture started (${safeRate}Hz, ${safeChannels}ch, chunk=${chunkBytes}B)")
+                            while (audioRunning.get()) {
+                                val now = SystemClock.elapsedRealtime()
+                                if (audioManager != null && (now - lastModeCheckMs) >= CALL_MODE_POLL_MS) {
+                                    lastModeCheckMs = now
+                                    val mode = runCatching { audioManager.mode }.getOrDefault(AudioManager.MODE_NORMAL)
+                                    val inPhoneCall = mode == AudioManager.MODE_IN_CALL ||
+                                        mode == AudioManager.MODE_RINGTONE
+                                    if (inPhoneCall && !pausedForCall) {
+                                        pausedForCall = true
+                                        runCatching { record.stop() }
+                                        Log.i(TAG, "Paused REMOTE_SUBMIX capture during active phone call (mode=$mode)")
+                                    } else if (!inPhoneCall && pausedForCall) {
+                                        pausedForCall = false
+                                        runCatching { record.startRecording() }
+                                        Log.i(TAG, "Resumed REMOTE_SUBMIX capture after phone call")
+                                    }
+                                }
+
+                                if (pausedForCall) {
+                                    out.write(silenceBuf)
+                                    Thread.sleep(20L)
+                                    continue
+                                }
+
+                                val read = record.read(buffer, 0, buffer.size, AudioRecord.READ_BLOCKING)
+                                if (read > 0) {
+                                    out.write(buffer, 0, read)
+                                } else if (read < 0) {
+                                    Log.w(TAG, "AudioRecord.read returned error=$read; stopping capture")
+                                    break
+                                }
+                            }
+                        }
+                    } catch (e: Exception) {
+                        if (audioRunning.get()) {
+                            Log.w(TAG, "REMOTE_SUBMIX capture loop ended: ${e.message}")
+                        }
+                    } finally {
+                        audioRunning.set(false)
+                        runCatching { record.stop() }
+                        runCatching { record.release() }
+                        runCatching { writePipe.close() }
+                        synchronized(audioLock) {
+                            if (audioRecord === record) audioRecord = null
+                            if (audioPipe === writePipe) audioPipe = null
+                            if (audioThread === Thread.currentThread()) audioThread = null
+                        }
+                        Log.i(TAG, "REMOTE_SUBMIX capture stopped")
+                    }
+                },
+                "GlassShellAudio",
+            )
+            audioThread = worker
+            worker.start()
+        }
+        return true
+    }
+
+    override fun stopAudioCapture() {
+        val rec: AudioRecord?
+        val pipe: ParcelFileDescriptor?
+        val thread: Thread?
+        synchronized(audioLock) {
+            audioRunning.set(false)
+            rec = audioRecord
+            pipe = audioPipe
+            thread = audioThread
+            audioRecord = null
+            audioPipe = null
+            audioThread = null
+        }
+        runCatching { rec?.stop() }
+        runCatching { pipe?.close() }
+        if (thread != null && thread !== Thread.currentThread()) {
+            runCatching { thread.join(300L) }
+        }
+        runCatching { rec?.release() }
+    }
+
     override fun destroy() {
+        stopAudioCapture()
         synchronized(lock) {
             linkedClientToken?.let { old ->
                 runCatching { old.unlinkToDeath(clientDeathRecipient, 0) }
@@ -500,6 +644,50 @@ class GlassShellDisplayService : IGlassShellService.Stub {
             releaseAllDisplaysLocked()
         }
         exitProcess(0)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun buildRemoteSubmixRecord(
+        baseContext: Context,
+        sampleRate: Int,
+        channels: Int,
+    ): AudioRecord? {
+        val channelMask = if (channels == 1) AudioFormat.CHANNEL_IN_MONO else AudioFormat.CHANNEL_IN_STEREO
+        val format = AudioFormat.Builder()
+            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+            .setSampleRate(sampleRate)
+            .setChannelMask(channelMask)
+            .build()
+        val minBuf = AudioRecord.getMinBufferSize(sampleRate, channelMask, AudioFormat.ENCODING_PCM_16BIT)
+            .coerceAtLeast((sampleRate / 25) * channels * 2)
+        val bufferBytes = maxOf(minBuf * 2, (sampleRate / 10) * channels * 2)
+
+        val wrappedShellCtx = ShellAudioContext(baseContext)
+        val contextsToTry = listOf("ShellAudioContext" to wrappedShellCtx, "shellContext" to baseContext)
+        for ((label, ctx) in contextsToTry) {
+            val attempt = runCatching {
+                val builder = AudioRecord.Builder()
+                    .setAudioSource(MediaRecorder.AudioSource.REMOTE_SUBMIX)
+                    .setAudioFormat(format)
+                    .setBufferSizeInBytes(bufferBytes)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    builder.setContext(ctx)
+                }
+                val rec = builder.build()
+                if (rec.state == AudioRecord.STATE_INITIALIZED) {
+                    rec
+                } else {
+                    rec.release()
+                    throw IllegalStateException("AudioRecord state=${rec.state}")
+                }
+            }
+            attempt.getOrNull()?.let { initialized ->
+                Log.i(TAG, "Initialized REMOTE_SUBMIX AudioRecord via $label (${sampleRate}Hz, ${channels}ch, buf=${bufferBytes}B)")
+                return initialized
+            }
+            Log.w(TAG, "REMOTE_SUBMIX AudioRecord via $label failed: ${attempt.exceptionOrNull()?.message}")
+        }
+        return null
     }
 
     private fun releaseAllDisplaysLocked() {
@@ -586,5 +774,25 @@ class GlassShellDisplayService : IGlassShellService.Stub {
         private const val FLAG_TOUCH_FEEDBACK_DISABLED = 1 shl 13
         private const val DISPLAY_IME_POLICY_LOCAL = 0
         private const val TOUCH_WARN_THROTTLE_MS = 1_000L
+        private const val CALL_MODE_POLL_MS = 250L
+    }
+}
+
+/**
+ * Spoofs the shell package identity (`com.android.shell`, UID 2000) for `AudioRecord.Builder.setContext(...)`
+ * on Android 12–16 (matching scrcpy's `FakeContext`) so `AudioFlinger` validates `CAPTURE_AUDIO_OUTPUT`
+ * against `com.android.shell` instead of rejecting the client app's package attribution.
+ */
+private class ShellAudioContext(base: Context) : ContextWrapper(base) {
+    override fun getPackageName(): String = "com.android.shell"
+    override fun getOpPackageName(): String = "com.android.shell"
+    override fun getAttributionTag(): String? = null
+    override fun getApplicationContext(): Context = this
+
+    @RequiresApi(Build.VERSION_CODES.S)
+    override fun getAttributionSource(): AttributionSource {
+        return AttributionSource.Builder(Process.myUid())
+            .setPackageName("com.android.shell")
+            .build()
     }
 }

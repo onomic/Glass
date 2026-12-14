@@ -15,12 +15,15 @@ import app.glass.protocol.QualityPreset
 import app.glass.protocol.StreamState
 import app.glass.protocol.TargetPane
 import app.glass.protocol.VideoPacket
+import app.glass.sender.audio.AudioServer
+import app.glass.sender.audio.AudioServerStats
 import app.glass.sender.carhome.GlassCarDisplayService
 import app.glass.sender.data.DisplayMode
 import app.glass.sender.data.SenderPreferences
 import app.glass.sender.data.SenderSettings
 import app.glass.sender.media.GlassNotificationListenerService
 import app.glass.sender.media.MediaAndDockBridge
+import app.glass.sender.shizuku.IGlassShellService
 import app.glass.sender.shizuku.ShizukuController
 import app.glass.sender.shizuku.ShizukuStatus
 import app.glass.sender.touch.GlassAccessibilityService
@@ -52,6 +55,7 @@ data class SenderHostUiState(
     val streamState: StreamState = StreamState.IDLE,
     val activeSessionMode: DisplayMode? = null,
     val videoStats: VideoServerStats = VideoServerStats(),
+    val audioStats: AudioServerStats = AudioServerStats(),
     val settings: SenderSettings = SenderSettings(),
     val shizukuStatus: ShizukuStatus = ShizukuStatus.NOT_RUNNING,
     val lastErrorMessage: String? = null,
@@ -99,12 +103,27 @@ class SenderHostManager(context: Context) {
         onQueueOverflow = { mirrorSession?.requestSyncFrame() },
     )
 
-    private val controlServer = ControlServer(
+    private val audioServer: AudioServer = AudioServer(
+        scope = scope,
+        onCapturingStateChanged = { capturing ->
+            scope.launch {
+                controlServer.pushSenderStatus(
+                    streamState = _streamState.value,
+                    accessibilityEnabled = isTouchControlReady(),
+                    lastTouchInjectOk = lastTouchInjectOk,
+                    audioStreaming = capturing,
+                )
+            }
+        },
+    )
+
+    private val controlServer: ControlServer = ControlServer(
         scope = scope,
         deviceNameProvider = { deviceName },
         streamStateProvider = { _streamState.value },
         accessibilityEnabledProvider = { isTouchControlReady() },
         lastTouchInjectOkProvider = { lastTouchInjectOk },
+        audioStreamingProvider = { audioServer.stats.value.capturing },
         listener = object : ControlServerListener {
             override fun onClientConnected(peerName: String, peerIp: String) {
                 pushCurrentCarOsMetadata()
@@ -238,6 +257,7 @@ class SenderHostManager(context: Context) {
                 _streamState,
                 _activeSessionMode,
                 videoServer.stats,
+                audioServer.stats,
                 preferences.settings,
                 shizukuController.status,
                 _lastErrorMessage,
@@ -247,9 +267,10 @@ class SenderHostManager(context: Context) {
                 val stream = values[2] as StreamState
                 val activeMode = values[3] as DisplayMode?
                 val vStats = values[4] as VideoServerStats
-                val settings = values[5] as SenderSettings
-                val shizuku = values[6] as ShizukuStatus
-                val err = values[7] as String?
+                val aStats = values[5] as AudioServerStats
+                val settings = values[6] as SenderSettings
+                val shizuku = values[7] as ShizukuStatus
+                val err = values[8] as String?
 
                 when (serverState) {
                     ControlServerState.Stopped -> SenderHostUiState(
@@ -258,6 +279,7 @@ class SenderHostManager(context: Context) {
                         streamState = stream,
                         activeSessionMode = activeMode,
                         videoStats = vStats,
+                        audioStats = aStats,
                         settings = settings,
                         shizukuStatus = shizuku,
                         lastErrorMessage = err,
@@ -269,6 +291,7 @@ class SenderHostManager(context: Context) {
                         streamState = stream,
                         activeSessionMode = activeMode,
                         videoStats = vStats,
+                        audioStats = aStats,
                         settings = settings,
                         shizukuStatus = shizuku,
                         lastErrorMessage = err,
@@ -286,6 +309,7 @@ class SenderHostManager(context: Context) {
                         streamState = stream,
                         activeSessionMode = activeMode,
                         videoStats = vStats,
+                        audioStats = aStats,
                         settings = settings,
                         shizukuStatus = shizuku,
                         lastErrorMessage = err,
@@ -369,6 +393,7 @@ class SenderHostManager(context: Context) {
         }
         controlServer.start()
         videoServer.start()
+        audioServer.startServer()
         discoveryResponder.start()
     }
 
@@ -387,6 +412,34 @@ class SenderHostManager(context: Context) {
 
     fun setAutoDashBlackout(enabled: Boolean) {
         preferences.setAutoDashBlackout(enabled)
+    }
+
+    fun setWifiAudioEnabled(enabled: Boolean) {
+        preferences.setWifiAudioEnabled(enabled)
+        scope.launch(Dispatchers.IO) {
+            if (!enabled) {
+                audioServer.stopCapture()
+            } else if (_streamState.value == StreamState.STREAMING &&
+                _activeSessionMode.value == DisplayMode.CAR_DISPLAY
+            ) {
+                val svc = shizukuController.currentService() ?: shizukuController.ensureBound()
+                if (svc != null) {
+                    audioServer.startCapture(svc)
+                }
+            }
+        }
+    }
+
+    fun startCarAudioIfEnabled(shellService: IGlassShellService) {
+        if (preferences.settings.value.wifiAudioEnabled) {
+            audioServer.startCapture(shellService)
+        } else {
+            audioServer.stopCapture()
+        }
+    }
+
+    fun stopCarAudio() {
+        audioServer.stopCapture()
     }
 
     fun setCarDisplayDpi(dpi: Int) {
@@ -472,6 +525,7 @@ class SenderHostManager(context: Context) {
         networkMonitor.unregisterChangeCallback(networkCallback)
         networkCallback = null
         discoveryResponder.stop()
+        audioServer.stopServer()
         videoServer.stop()
         controlServer.stop()
         GlassNotificationListenerService.onCarNotificationPosted = null

@@ -34,6 +34,7 @@ data class ConnectedSessionInfo(
     val senderStreamState: StreamState = StreamState.IDLE,
     val senderAccessibilityEnabled: Boolean = false,
     val senderLastTouchInjectOk: Boolean = true,
+    val senderAudioStreaming: Boolean = false,
 )
 
 /**
@@ -136,6 +137,7 @@ class ControlClient(
                                     senderStreamState = packet.streamState,
                                     senderAccessibilityEnabled = packet.accessibilityEnabled,
                                     senderLastTouchInjectOk = packet.lastTouchInjectOk,
+                                    senderAudioStreaming = packet.audioStreaming,
                                 )
                                 onSessionUpdated(session)
                             }

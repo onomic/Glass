@@ -192,6 +192,9 @@ class MainActivity : ComponentActivity() {
                             autoBlackoutDismissedForSession = false
                         }
                     },
+                    onToggleWifiAudio = { enabled ->
+                        hostManager.setWifiAudioEnabled(enabled)
+                    },
                     onSelectCarDpi = { dpi ->
                         hostManager.setCarDisplayDpi(dpi)
                     },

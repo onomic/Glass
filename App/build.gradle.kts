@@ -25,8 +25,8 @@ android {
         // whose real underlying SDK is often Android 10 (API 29) even when Settings reports 11+.
         minSdk = 26
         targetSdk = 34
-        versionCode = 12
-        versionName = "0.6.6"
+        versionCode = 13
+        versionName = "0.7.0"
     }
 
     signingConfigs {
