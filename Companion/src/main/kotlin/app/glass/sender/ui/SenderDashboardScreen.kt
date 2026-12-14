@@ -1040,15 +1040,15 @@ private fun GlassVoiceApiKeyCard(
                 ) {
                     Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
                         Text(
-                            text = "Gemini 2.5 Flash Voice",
+                            text = "Gemini Flash Voice",
                             style = MaterialTheme.typography.titleMedium,
                             color = CompanionColors.TextPrimary,
                         )
                         Text(
                             text = if (hasSavedKey) {
-                                "Active — powers car voice commands, Q&A & notification voice reply"
+                                "Active · auto-selects top free Flash (3.6 Flash → 3.5 Flash-Lite)"
                             } else {
-                                "Paste a free Gemini API key (aistudio.google.com) for seamless Car Mic voice"
+                                "Paste a free Gemini API key (aistudio.google.com) for Car Mic voice"
                             },
                             style = MaterialTheme.typography.bodyMedium,
                             color = CompanionColors.TextSecondary,

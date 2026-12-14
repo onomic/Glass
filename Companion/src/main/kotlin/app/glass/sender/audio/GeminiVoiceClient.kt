@@ -28,19 +28,26 @@ data class GlassVoiceCommandResult(
 )
 
 /**
- * Lightweight zero-dependency REST client for **Gemini 2.5 Flash** native audio understanding.
+ * Lightweight zero-dependency REST client for **Gemini 3.x Flash** native audio understanding.
  *
- * Accepts raw 16 kHz mono 16-bit PCM streamed over Wi-Fi from the car head unit's microphone,
- * wraps it with a 44-byte RIFF WAV header, and sends it directly as inline `audio/wav` with
- * `thinkingBudget = 0` for sub-second automotive response times — completely bypassing OEM
- * `SpeechRecognizer` / `EXTRA_AUDIO_SOURCE` bugs and cabin road-noise fragility.
+ * Uses a smart free-tier model waterfall:
+ * 1. `gemini-3.6-flash` (top free full-intelligence Flash model, native audio, 250k TPM)
+ * 2. `gemini-3.5-flash-lite` (highest free daily quota fallback — 500–1,500 RPD, 15 RPM, 250k TPM)
+ * 3. `gemini-flash-latest` / `gemini-flash-lite-latest` (future-proof rolling aliases)
+ *
+ * Automatically falls back cleanly on `429 RESOURCE_EXHAUSTED` or model deprecation/unavailability,
+ * and uses Gemini 3.x `thinkingConfig.thinkingLevel = "minimal"` for sub-second car responses.
  */
 object GeminiVoiceClient {
 
     private const val TAG = "GlassGeminiVoice"
-    private const val MODEL = "gemini-2.5-flash"
-    private const val ENDPOINT =
-        "https://generativelanguage.googleapis.com/v1beta/models/$MODEL:generateContent"
+    private const val BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
+    private val MODEL_WATERFALL = listOf(
+        "gemini-3.6-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-flash-latest",
+        "gemini-flash-lite-latest",
+    )
     private const val CONNECT_TIMEOUT_MS = 6_000
     private const val READ_TIMEOUT_MS = 14_000
 
@@ -61,11 +68,13 @@ object GeminiVoiceClient {
                 "generationConfig",
                 JSONObject().apply {
                     put("maxOutputTokens", 12)
-                    put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+                    put("thinkingConfig", JSONObject().put("thinkingLevel", "minimal"))
                 },
             )
         }
-        return postGenerateContent(cleanKey, body).map { "Gemini 2.5 Flash ready" }
+        return postWithModelWaterfall(cleanKey, body).map { (model, _) ->
+            "Connected · $model"
+        }
     }
 
     fun transcribeNotificationReply(
@@ -87,7 +96,7 @@ object GeminiVoiceClient {
         """.trimIndent()
 
         val body = buildAudioRequestJson(prompt = prompt, wavBase64 = wavB64, maxTokens = 160)
-        return postGenerateContent(cleanKey, body).map { rawText ->
+        return postWithModelWaterfall(cleanKey, body).map { (_, rawText) ->
             val json = parseJsonLenient(rawText)
             json?.optString("transcript", "")?.trim().orEmpty()
         }
@@ -139,7 +148,7 @@ object GeminiVoiceClient {
         """.trimIndent()
 
         val body = buildAudioRequestJson(prompt = prompt, wavBase64 = wavB64, maxTokens = 260)
-        return postGenerateContent(cleanKey, body).map { rawText ->
+        return postWithModelWaterfall(cleanKey, body).map { (_, rawText) ->
             val json = parseJsonLenient(rawText)
             if (json == null) {
                 GlassVoiceCommandResult(
@@ -260,16 +269,56 @@ object GeminiVoiceClient {
                     put("responseMimeType", "application/json")
                     put("temperature", 0.2)
                     put("maxOutputTokens", maxTokens)
-                    put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+                    put("thinkingConfig", JSONObject().put("thinkingLevel", "minimal"))
                 },
             )
         }
     }
 
-    private fun postGenerateContent(apiKey: String, requestBody: JSONObject): Result<String> {
+    private fun postWithModelWaterfall(
+        apiKey: String,
+        requestBody: JSONObject,
+    ): Result<Pair<String, String>> {
+        var lastError: Throwable? = null
+        for (model in MODEL_WATERFALL) {
+            val attempt = postGenerateContent(model, apiKey, requestBody)
+            if (attempt.isSuccess) {
+                return Result.success(model to attempt.getOrThrow())
+            }
+            val err = attempt.exceptionOrNull()
+            lastError = err
+            val msg = err?.message.orEmpty()
+            // Auth failure (bad key) won't succeed on another model — stop immediately
+            if (msg.contains("API_KEY_INVALID", ignoreCase = true) ||
+                msg.contains("API key not valid", ignoreCase = true)
+            ) {
+                return Result.failure(err ?: IllegalStateException("Invalid API key"))
+            }
+            // If a model rejects thinkingConfig specifically, retry same model once without thinkingConfig
+            if (msg.contains("thinking", ignoreCase = true) && requestBody.optJSONObject("generationConfig")?.has("thinkingConfig") == true) {
+                val stripped = JSONObject(requestBody.toString()).apply {
+                    optJSONObject("generationConfig")?.remove("thinkingConfig")
+                }
+                val retry = postGenerateContent(model, apiKey, stripped)
+                if (retry.isSuccess) {
+                    return Result.success(model to retry.getOrThrow())
+                }
+                lastError = retry.exceptionOrNull()
+            }
+            Log.i(TAG, "Model $model unavailable/throttled ($msg); trying next free-tier model…")
+        }
+        return Result.failure(lastError ?: IllegalStateException("All Gemini models unavailable"))
+    }
+
+    private fun postGenerateContent(
+        model: String,
+        apiKey: String,
+        requestBody: JSONObject,
+    ): Result<String> {
         var conn: HttpURLConnection? = null
+        val endpoint = "$BASE_URL/$model:generateContent"
         return try {
-            conn = (URL(ENDPOINT).openConnection() as HttpURLConnection).apply {
+            conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = READ_TIMEOUT_MS
@@ -288,7 +337,7 @@ object GeminiVoiceClient {
                 val errMsg = runCatching {
                     JSONObject(responseText).optJSONObject("error")?.optString("message")
                 }.getOrNull().orEmpty().ifBlank { "HTTP $code" }
-                Log.w(TAG, "Gemini API error ($code): $errMsg")
+                Log.w(TAG, "Gemini API error ($model, HTTP $code): $errMsg")
                 return Result.failure(IllegalStateException(errMsg))
             }
 
@@ -299,13 +348,16 @@ object GeminiVoiceClient {
             val sb = StringBuilder()
             if (parts != null) {
                 for (i in 0 until parts.length()) {
-                    val textPart = parts.optJSONObject(i)?.optString("text").orEmpty()
+                    val partObj = parts.optJSONObject(i) ?: continue
+                    // Skip thought parts if any model emits them
+                    if (partObj.optBoolean("thought", false)) continue
+                    val textPart = partObj.optString("text").orEmpty()
                     if (textPart.isNotEmpty()) sb.append(textPart)
                 }
             }
             Result.success(sb.toString().trim())
         } catch (e: Exception) {
-            Log.w(TAG, "Gemini request failed: ${e.message}")
+            Log.w(TAG, "Gemini request failed ($model): ${e.message}")
             Result.failure(e)
         } finally {
             conn?.disconnect()
