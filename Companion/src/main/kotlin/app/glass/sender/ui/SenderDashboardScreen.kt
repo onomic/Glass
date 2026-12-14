@@ -37,13 +37,18 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -52,6 +57,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import app.glass.protocol.StreamState
@@ -84,6 +91,8 @@ fun SenderDashboardScreen(
     onToggleAutoBlackout: (Boolean) -> Unit,
     onToggleWifiAudio: (Boolean) -> Unit,
     onSelectCarDpi: (Int) -> Unit,
+    onSaveGeminiApiKey: (String) -> Unit,
+    onTestGeminiApiKey: (String, (Boolean, String) -> Unit) -> Unit,
     onStartSession: () -> Unit,
     onStopSession: () -> Unit,
     onConfigureShizuku: () -> Unit,
@@ -626,6 +635,13 @@ fun SenderDashboardScreen(
                     }
                 }
 
+                // Glass Voice (Gemini 2.5 Flash) Configuration Card
+                GlassVoiceApiKeyCard(
+                    savedApiKey = hostState.settings.geminiApiKey,
+                    onSaveKey = onSaveGeminiApiKey,
+                    onTestKey = onTestGeminiApiKey,
+                )
+
                 // Readiness Section
                 Text(
                     text = "SYSTEM READINESS",
@@ -971,6 +987,191 @@ private fun ReadinessRow(
                     tint = CompanionColors.Accent,
                     modifier = Modifier.size(18.dp),
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun GlassVoiceApiKeyCard(
+    savedApiKey: String,
+    onSaveKey: (String) -> Unit,
+    onTestKey: (String, (Boolean, String) -> Unit) -> Unit,
+) {
+    var draftKey by rememberSaveable(savedApiKey) { mutableStateOf(savedApiKey) }
+    var revealKey by rememberSaveable { mutableStateOf(false) }
+    var testing by remember { mutableStateOf(false) }
+    var testStatus by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
+    val hasSavedKey = savedApiKey.isNotBlank()
+
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text(
+            text = "GLASS VOICE & TRANSCRIPTION",
+            style = MaterialTheme.typography.labelMedium,
+            color = CompanionColors.TextTertiary,
+            modifier = Modifier.padding(start = 6.dp),
+        )
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(24.dp))
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(CompanionColors.CardTop, CompanionColors.CardBottom),
+                    )
+                )
+                .border(
+                    width = 1.dp,
+                    color = if (hasSavedKey) CompanionColors.Ready.copy(alpha = 0.35f) else CompanionColors.Hairline,
+                    shape = RoundedCornerShape(24.dp),
+                ),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                        Text(
+                            text = "Gemini 2.5 Flash Voice",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = CompanionColors.TextPrimary,
+                        )
+                        Text(
+                            text = if (hasSavedKey) {
+                                "Active — powers car voice commands, Q&A & notification voice reply"
+                            } else {
+                                "Paste a free Gemini API key (aistudio.google.com) for seamless Car Mic voice"
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = CompanionColors.TextSecondary,
+                        )
+                    }
+                    Surface(
+                        shape = CircleShape,
+                        color = if (hasSavedKey) CompanionColors.Ready.copy(alpha = 0.16f) else CompanionColors.Caution.copy(alpha = 0.14f),
+                        border = BorderStroke(
+                            1.dp,
+                            if (hasSavedKey) CompanionColors.Ready.copy(alpha = 0.50f) else CompanionColors.Caution.copy(alpha = 0.45f),
+                        ),
+                    ) {
+                        Text(
+                            text = if (hasSavedKey) "Active" else "Key Needed",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (hasSavedKey) CompanionColors.Ready else CompanionColors.Caution,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        )
+                    }
+                }
+
+                OutlinedTextField(
+                    value = draftKey,
+                    onValueChange = {
+                        draftKey = it
+                        testStatus = null
+                    },
+                    singleLine = true,
+                    placeholder = {
+                        Text("AIzaSy…", color = CompanionColors.TextTertiary)
+                    },
+                    visualTransformation = if (revealKey) VisualTransformation.None else PasswordVisualTransformation(),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = CompanionColors.Accent,
+                        unfocusedBorderColor = CompanionColors.Hairline,
+                        focusedTextColor = CompanionColors.TextPrimary,
+                        unfocusedTextColor = CompanionColors.TextPrimary,
+                        cursorColor = CompanionColors.Accent,
+                    ),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Surface(
+                        modifier = Modifier.weight(1f).defaultMinSize(minHeight = 44.dp),
+                        shape = RoundedCornerShape(13.dp),
+                        color = CompanionColors.Accent,
+                        onClick = {
+                            val trimmed = draftKey.trim()
+                            onSaveKey(trimmed)
+                            if (trimmed.isNotEmpty()) {
+                                testing = true
+                                testStatus = null
+                                onTestKey(trimmed) { ok, msg ->
+                                    testing = false
+                                    testStatus = ok to msg
+                                }
+                            } else {
+                                testStatus = null
+                            }
+                        },
+                    ) {
+                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 12.dp)) {
+                            Text(
+                                text = if (testing) "Testing…" else "Save & Test",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = Color(0xFF031521),
+                            )
+                        }
+                    }
+
+                    Surface(
+                        modifier = Modifier.defaultMinSize(minHeight = 44.dp),
+                        shape = RoundedCornerShape(13.dp),
+                        color = Color.White.copy(alpha = 0.06f),
+                        border = BorderStroke(1.dp, CompanionColors.Hairline),
+                        onClick = { revealKey = !revealKey },
+                    ) {
+                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 14.dp)) {
+                            Text(
+                                text = if (revealKey) "Hide" else "Show",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = CompanionColors.TextSecondary,
+                            )
+                        }
+                    }
+
+                    if (draftKey.isNotBlank() || hasSavedKey) {
+                        Surface(
+                            modifier = Modifier.defaultMinSize(minHeight = 44.dp),
+                            shape = RoundedCornerShape(13.dp),
+                            color = CompanionColors.Danger.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, CompanionColors.Danger.copy(alpha = 0.45f)),
+                            onClick = {
+                                draftKey = ""
+                                testStatus = null
+                                onSaveKey("")
+                            },
+                        ) {
+                            Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 14.dp)) {
+                                Text(
+                                    text = "Clear",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = CompanionColors.Danger,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                testStatus?.let { (ok, msg) ->
+                    Text(
+                        text = if (ok) "✓ $msg" else "✗ $msg",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = if (ok) CompanionColors.Ready else CompanionColors.Danger,
+                    )
+                }
             }
         }
     }

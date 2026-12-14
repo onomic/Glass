@@ -468,5 +468,6 @@ interface MirrorSessionController {
     fun onClientDisconnected() {}
     fun launchAppOnCarDisplay(packageName: String, className: String, targetDisplayId: Int): Boolean = false
     fun launchPackageInPane(targetPane: TargetPane, packageName: String) {}
+    fun primaryCarDisplayId(): Int = -1
     fun stopMirroring()
 }

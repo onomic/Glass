@@ -1,45 +1,51 @@
 package app.glass.sender.audio
 
+import android.app.ActivityOptions
+import android.app.SearchManager
 import android.content.Context
 import android.content.Intent
-import android.os.ParcelFileDescriptor
+import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.SystemClock
+import android.provider.MediaStore
 import android.util.Log
-import android.view.KeyEvent
 import app.glass.protocol.AssistantPhase
+import app.glass.protocol.CarLayoutMode
 import app.glass.protocol.ControlPacket
 import app.glass.protocol.GlassConstants
 import app.glass.protocol.MediaAction
+import app.glass.protocol.PipAction
+import app.glass.protocol.PipCorner
+import app.glass.protocol.TargetPane
 import app.glass.protocol.VoiceSessionMode
 import app.glass.protocol.VoiceTranscriptError
 import app.glass.sender.media.MediaAndDockBridge
-import app.glass.sender.shizuku.IGlassShellService
 import app.glass.sender.shizuku.ShizukuController
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import java.io.FileOutputStream
-import java.util.concurrent.LinkedBlockingQueue
-import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.ByteArrayOutputStream
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
 
 /**
- * Unified automotive Voice & Audio Coordinator on the phone Companion.
+ * Native Glass Car Voice Engine (Option A) on the phone Companion:
  *
- * Orchestrates:
- * 1. **Pause Media + Smart Auto-Resume:** Pauses Spotify/podcasts on voice start and resumes
- *    cleanly when finished — unless Gemini itself started/changed playback.
- * 2. **Gemini Car Experience (`2B`):** Starts on-demand Shizuku `AudioPolicy` car-mic injection,
- *    triggers Gemini with guaranteed audible assistant audio, monitors real-time Android
- *    `AudioRecording` / `AudioPlayback` states (`LISTENING → THINKING → SPEAKING → IDLE`),
- *    and enforces strict half-duplex turn-taking (zero speaker-to-mic echo!).
- * 3. **Notification Voice Reply (`4A`):** Pipes the incoming 16 kHz Wi-Fi car mic stream into
- *    the connected phone's native `PhoneSpeechTranscriber` and streams live partial + final
- *    transcripts right back to the head unit's Notification Alert Card.
+ * - **Zero phone Gemini popup**: everything stays seamlessly inside Glass on the Car Display.
+ * - **Car Mic over Wi-Fi (`TCP 52704`) -> Gemini 2.5 Flash Native Audio**:
+ *   records 16 kHz mono PCM with smart VAD (auto-stops 1.25 s after speech finishes, or instant
+ *   on tap) and sends raw WAV directly to Gemini 2.5 Flash for sub-second, noise-immune:
+ *   1. Car OS voice commands (`NAVIGATE`, `PLAY_MEDIA`, `MEDIA_CONTROL`, `CALL`, `LAYOUT`, `OPEN_APP`)
+ *      and concise driving Q&A spoken loudly over **`USAGE_MEDIA`** (`CarVoiceSpeaker`).
+ *   2. Notification Voice Reply (`4A`) transcription with crisp capitalization & punctuation.
+ * - **Zero-API-key fallback**: uses fixed `PhoneSpeechTranscriber` + local offline Car OS intent parser.
  */
 class VoiceAssistantCoordinator(
     context: Context,
@@ -47,38 +53,48 @@ class VoiceAssistantCoordinator(
     private val shizukuController: ShizukuController,
     private val mediaDockBridge: MediaAndDockBridge,
     private val carMicServer: CarMicServer,
+    private val apiKeyProvider: () -> String,
+    private val primaryDisplayIdProvider: () -> Int,
+    private val onLaunchApp: (TargetPane, String) -> Unit,
+    private val onApplyLayoutMode: (CarLayoutMode) -> Unit,
+    private val onSwapPanes: () -> Unit,
+    private val onPipCommand: (ControlPacket.PipCommand) -> Unit,
     private val sendControlPacket: suspend (ControlPacket) -> Unit,
 ) {
     private val appContext = context.applicationContext
+    private val voiceSpeaker = CarVoiceSpeaker(appContext)
 
-    private val transcriber = PhoneSpeechTranscriber(
+    private val fallbackTranscriber = PhoneSpeechTranscriber(
         context = appContext,
         scope = scope,
         onTranscript = { key, text, isFinal, error ->
-            scope.launch(Dispatchers.IO) {
-                sendControlPacket(
-                    ControlPacket.VoiceTranscript(
-                        targetKey = key,
-                        text = text,
-                        isFinal = isFinal,
-                        error = error,
+            if (key == ASSISTANT_FALLBACK_KEY) {
+                if (isFinal) {
+                    assistantFallbackDeferred?.complete(text)
+                }
+            } else {
+                scope.launch(Dispatchers.IO) {
+                    sendControlPacket(
+                        ControlPacket.VoiceTranscript(
+                            targetKey = key,
+                            text = text,
+                            isFinal = isFinal,
+                            error = error,
+                        )
                     )
-                )
+                }
             }
         },
     )
 
-    private var assistantMonitorJob: Job? = null
-    private var micInjectWriterJob: Job? = null
+    private var assistantJob: Job? = null
+    private var voiceReplyJob: Job? = null
 
     @Volatile
-    private var micInjectWritePipe: ParcelFileDescriptor? = null
+    private var activeCaptureStopSignal: CompletableDeferred<Unit>? = null
 
     @Volatile
-    private var activeShellForMic: IGlassShellService? = null
-
-    private val micInjectQueue = LinkedBlockingQueue<ByteArray>(MIC_INJECT_MAX_CHUNKS)
-    private val micInjectActive = AtomicBoolean(false)
+    private var assistantFallbackDeferred: CompletableDeferred<String>? = null
 
     @Volatile
     private var currentAssistantPhase: AssistantPhase = AssistantPhase.IDLE
@@ -93,45 +109,54 @@ class VoiceAssistantCoordinator(
     private var activeVoiceReplyKey: String? = null
 
     fun triggerAssistant() {
-        scope.launch(Dispatchers.IO) {
-            // Cancel any in-flight voice reply or previous assistant monitor
-            stopNotificationReplyInternal(resumeMedia = false)
-            stopAssistantInternal(sendIdle = false, resumeMedia = false, dismissUi = false)
+        // If already listening, a second tap finishes speaking early and processes immediately!
+        if (currentAssistantPhase == AssistantPhase.LISTENING && activeCaptureStopSignal != null) {
+            activeCaptureStopSignal?.complete(Unit)
+            return
+        }
+        // If already thinking or speaking, tapping again cancels cleanly
+        if (currentAssistantPhase == AssistantPhase.THINKING || currentAssistantPhase == AssistantPhase.SPEAKING) {
+            cancelAssistant()
+            return
+        }
 
+        assistantJob?.cancel()
+        assistantJob = scope.launch(Dispatchers.IO) {
+            stopNotificationReplyInternal(resumeMedia = false)
+            voiceSpeaker.stop()
             pauseMediaForVoiceIfPlaying()
 
-            val svc = shizukuController.currentService() ?: shizukuController.ensureBound()
-            runCatching { svc?.ensureAssistantAudioAudible() }
-            val carMicInjected = if (svc != null) startShizukuMicInjection(svc) else false
-
+            val apiKey = apiKeyProvider().trim()
             publishAssistantState(
                 phase = AssistantPhase.LISTENING,
-                subtitle = if (carMicInjected) "Car Mic · Listening…" else "Listening…",
-                carMicInjected = carMicInjected,
+                subtitle = if (apiKey.isNotEmpty()) "Car Mic · Listening…" else "Listening (Local)…",
+                carMicInjected = true,
             )
 
-            // Small beat (~140ms) lets Receiver's warm wake chime finish cleanly before Gemini opens mic
-            delay(WAKE_CHIME_LEAD_MS)
-
-            val triggeredViaShell = runCatching { svc?.triggerVoiceAssistant() == true }.getOrDefault(false)
-            if (!triggeredViaShell) {
-                runCatching {
-                    val intent = Intent(Intent.ACTION_ASSIST).apply {
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    }
-                    appContext.startActivity(intent)
-                }.onFailure {
-                    Log.w(TAG, "Assistant fallback intent failed: ${it.message}")
+            try {
+                if (apiKey.isNotEmpty()) {
+                    runGeminiAssistantSession(apiKey)
+                } else {
+                    runLocalFallbackAssistantSession()
                 }
+            } catch (c: CancellationException) {
+                throw c
+            } catch (e: Exception) {
+                Log.w(TAG, "Glass Voice session error: ${e.message}", e)
+            } finally {
+                carMicServer.setPcmSink(null, null)
+                activeCaptureStopSignal = null
+                if (currentAssistantPhase != AssistantPhase.IDLE) {
+                    publishAssistantState(AssistantPhase.IDLE, "", false)
+                }
+                resumeMediaIfPausedByVoice()
             }
-
-            startAssistantStateMonitor(svc, carMicInjected)
         }
     }
 
     fun cancelAssistant() {
         scope.launch(Dispatchers.IO) {
-            stopAssistantInternal(sendIdle = true, resumeMedia = true, dismissUi = true)
+            stopAssistantInternal(sendIdle = true, resumeMedia = true)
         }
     }
 
@@ -141,39 +166,32 @@ class VoiceAssistantCoordinator(
                 VoiceSessionMode.ASSISTANT -> {
                     if (packet.active) {
                         triggerAssistant()
+                    } else if (currentAssistantPhase == AssistantPhase.LISTENING) {
+                        activeCaptureStopSignal?.complete(Unit)
                     } else {
-                        stopAssistantInternal(sendIdle = true, resumeMedia = true, dismissUi = true)
+                        stopAssistantInternal(sendIdle = true, resumeMedia = true)
                     }
                 }
 
                 VoiceSessionMode.NOTIFICATION_REPLY -> {
                     if (packet.active) {
-                        // Start fresh notification voice reply dictation
-                        stopAssistantInternal(sendIdle = true, resumeMedia = false, dismissUi = false)
+                        stopAssistantInternal(sendIdle = true, resumeMedia = false)
                         stopNotificationReplyInternal(resumeMedia = false)
                         pauseMediaForVoiceIfPlaying()
 
                         activeVoiceReplyKey = packet.targetKey
-                        carMicServer.setPcmSink(
-                            sink = { pcm -> transcriber.feedPcm(pcm) },
-                            onEnded = { transcriber.finishInput() },
-                        )
-
-                        // Wait briefly for wake chime to clear cabin before opening recognizer
-                        delay(WAKE_CHIME_LEAD_MS)
-                        if (activeVoiceReplyKey == packet.targetKey) {
-                            transcriber.start(
-                                targetKey = packet.targetKey,
-                                sampleRate = GlassConstants.DEFAULT_MIC_SAMPLE_RATE,
-                                channels = GlassConstants.DEFAULT_MIC_CHANNELS,
-                            )
+                        val apiKey = apiKeyProvider().trim()
+                        if (apiKey.isNotEmpty()) {
+                            startGeminiNotificationReply(packet.targetKey, apiKey)
+                        } else {
+                            startFallbackNotificationReply(packet.targetKey)
                         }
                     } else if (packet.targetKey.isNotBlank() && packet.targetKey == activeVoiceReplyKey) {
-                        // User tapped "Done Speaking" -> finalize transcript, keep media paused for verify/TTS
-                        carMicServer.setPcmSink(null, null)
-                        transcriber.finishInput()
+                        // User tapped "Done Speaking" -> finalize capture/transcription immediately
+                        activeCaptureStopSignal?.complete(Unit)
+                        fallbackTranscriber.finishInput()
                     } else {
-                        // Voice reply flow ended (Sent or Cancelled) -> tear down & resume media cleanly
+                        // Sent or Cancelled -> tear down and resume paused music cleanly
                         stopNotificationReplyInternal(resumeMedia = true)
                     }
                 }
@@ -184,213 +202,424 @@ class VoiceAssistantCoordinator(
     fun onClientDisconnected() {
         scope.launch(Dispatchers.IO) {
             stopNotificationReplyInternal(resumeMedia = true)
-            stopAssistantInternal(sendIdle = false, resumeMedia = true, dismissUi = false)
+            stopAssistantInternal(sendIdle = false, resumeMedia = true)
         }
     }
 
     fun shutdown() {
-        transcriber.cancel()
-        stopShizukuMicInjection()
-        assistantMonitorJob?.cancel()
-        assistantMonitorJob = null
+        assistantJob?.cancel()
+        voiceReplyJob?.cancel()
+        fallbackTranscriber.cancel()
+        voiceSpeaker.shutdown()
+        carMicServer.setPcmSink(null, null)
     }
 
-    private fun startAssistantStateMonitor(
-        svc: IGlassShellService?,
-        carMicInjected: Boolean,
-    ) {
-        assistantMonitorJob?.cancel()
-        assistantMonitorJob = scope.launch(Dispatchers.IO) {
-            val startedMs = SystemClock.elapsedRealtime()
-            var sawRecording = false
-            var sawSpeaking = false
-            var thinkingSinceMs = 0L
-            var silenceAfterSpeakSinceMs = 0L
-
-            try {
-                while (isActive) {
-                    delay(POLL_INTERVAL_MS)
-                    val now = SystemClock.elapsedRealtime()
-                    val audioState = if (svc != null) {
-                        runCatching { svc.getAssistantAudioState() }.getOrDefault(SHELL_STATE_IDLE)
-                    } else {
-                        SHELL_STATE_IDLE
-                    }
-
-                    when (audioState) {
-                        SHELL_STATE_LISTENING -> {
-                            sawRecording = true
-                            thinkingSinceMs = 0L
-                            silenceAfterSpeakSinceMs = 0L
-                            if (currentAssistantPhase != AssistantPhase.LISTENING) {
-                                publishAssistantState(
-                                    phase = AssistantPhase.LISTENING,
-                                    subtitle = if (carMicInjected) "Car Mic · Listening…" else "Listening…",
-                                    carMicInjected = carMicInjected,
-                                )
-                            }
-                            if ((now - startedMs) >= MAX_LISTENING_MS) {
-                                Log.d(TAG, "Assistant listening reached safety timeout")
-                                break
-                            }
-                        }
-
-                        SHELL_STATE_SPEAKING -> {
-                            sawSpeaking = true
-                            silenceAfterSpeakSinceMs = 0L
-                            // Strict half-duplex: close car mic injector the moment Gemini starts speaking!
-                            stopShizukuMicInjection()
-                            if (currentAssistantPhase != AssistantPhase.SPEAKING) {
-                                publishAssistantState(
-                                    phase = AssistantPhase.SPEAKING,
-                                    subtitle = "Gemini speaking",
-                                    carMicInjected = false,
-                                )
-                            }
-                            if ((now - startedMs) >= MAX_TOTAL_ASSISTANT_MS) {
-                                break
-                            }
-                        }
-
-                        else -> {
-                            if (sawSpeaking) {
-                                if (silenceAfterSpeakSinceMs == 0L) {
-                                    silenceAfterSpeakSinceMs = now
-                                } else if ((now - silenceAfterSpeakSinceMs) >= SPEAK_TAIL_GRACE_MS) {
-                                    break
-                                }
-                            } else if (sawRecording) {
-                                // Gemini closed the mic -> now Thinking / processing response!
-                                stopShizukuMicInjection()
-                                if (thinkingSinceMs == 0L) {
-                                    thinkingSinceMs = now
-                                    publishAssistantState(
-                                        phase = AssistantPhase.THINKING,
-                                        subtitle = "Thinking…",
-                                        carMicInjected = false,
-                                    )
-                                } else if ((now - thinkingSinceMs) >= THINKING_SILENT_TIMEOUT_MS) {
-                                    // Silent action completed (e.g. navigation start / toggle)
-                                    break
-                                }
-                            } else {
-                                // Haven't seen recording start yet (or OEM hid recording config)
-                                if ((now - startedMs) >= INITIAL_LISTEN_WAIT_MS) {
-                                    break
-                                }
-                            }
-                        }
-                    }
-                }
-            } catch (c: CancellationException) {
-                throw c
-            } catch (e: Exception) {
-                Log.d(TAG, "Assistant monitor ended: ${e.message}")
-            } finally {
-                stopShizukuMicInjection()
-                if (currentAssistantPhase != AssistantPhase.IDLE) {
-                    publishAssistantState(AssistantPhase.IDLE, "", false)
-                }
-                resumeMediaIfPausedByVoice()
-            }
-        }
-    }
-
-    private fun startShizukuMicInjection(svc: IGlassShellService): Boolean {
-        stopShizukuMicInjection()
-        val pair = runCatching { ParcelFileDescriptor.createPipe() }.getOrNull() ?: return false
-        val pipeRead = pair[0]
-        val pipeWrite = pair[1]
-
-        val ok = runCatching {
-            svc.startMicInjection(
-                pipeRead,
-                GlassConstants.DEFAULT_MIC_SAMPLE_RATE,
-                GlassConstants.DEFAULT_MIC_CHANNELS,
-            )
-        }.getOrDefault(false)
-
-        // Close our local copy of read FD so EOF propagates cleanly on stop
-        runCatching { pipeRead.close() }
-
-        if (!ok) {
-            runCatching { pipeWrite.close() }
-            return false
-        }
-
-        activeShellForMic = svc
-        micInjectWritePipe = pipeWrite
-        micInjectQueue.clear()
-        micInjectActive.set(true)
-
-        carMicServer.setPcmSink(
-            sink = { pcm ->
-                if (micInjectActive.get()) {
-                    if (!micInjectQueue.offer(pcm)) {
-                        micInjectQueue.poll()
-                        micInjectQueue.offer(pcm)
-                    }
-                }
-            },
-            onEnded = null,
+    private suspend fun runGeminiAssistantSession(apiKey: String) {
+        val pcm = captureUtteranceFromCarMic(
+            initialWaitMs = INITIAL_SPEECH_WAIT_MS,
+            trailingSilenceMs = ASSISTANT_TRAILING_SILENCE_MS,
+            maxDurationMs = MAX_ASSISTANT_CAPTURE_MS,
         )
-
-        micInjectWriterJob = scope.launch(Dispatchers.IO) {
-            try {
-                FileOutputStream(pipeWrite.fileDescriptor).use { out ->
-                    while (isActive && micInjectActive.get()) {
-                        val chunk = micInjectQueue.poll(80L, TimeUnit.MILLISECONDS) ?: continue
-                        if (chunk.isEmpty()) break
-                        out.write(chunk)
-                    }
-                }
-            } catch (c: CancellationException) {
-                throw c
-            } catch (e: Exception) {
-                if (micInjectActive.get()) {
-                    Log.d(TAG, "Mic injection pipe writer ended: ${e.message}")
-                }
-            } finally {
-                runCatching { pipeWrite.close() }
-            }
-        }
-        return true
-    }
-
-    private fun stopShizukuMicInjection() {
-        if (!micInjectActive.compareAndSet(true, false) && micInjectWritePipe == null) {
+        if (pcm.size < MIN_VALID_PCM_BYTES) {
+            Log.i(TAG, "Glass Voice: no speech detected (${pcm.size}B)")
             return
         }
+
+        publishAssistantState(
+            phase = AssistantPhase.THINKING,
+            subtitle = "Thinking…",
+            carMicInjected = false,
+        )
+
+        val installedApps = loadInstalledAppIndex()
+        val result = GeminiVoiceClient.processCarVoiceCommand(
+            apiKey = apiKey,
+            pcm16Le = pcm,
+            installedAppNames = installedApps.map { it.first },
+        ).getOrElse { err ->
+            Log.w(TAG, "Gemini Voice error: ${err.message}")
+            speakAndShow("Sorry, I couldn't reach Gemini right now.")
+            return
+        }
+
+        if (result.transcript.isBlank() && result.spokenReply.isBlank()) {
+            Log.i(TAG, "Gemini Voice heard silence / unintelligible audio")
+            return
+        }
+
+        Log.i(TAG, "Glass Voice heard='${result.transcript}' -> ${result.action}(${result.target})")
+        executeCarVoiceAction(result, installedApps)
+
+        val reply = result.spokenReply.ifBlank {
+            when (result.action) {
+                GlassVoiceAction.NAVIGATE -> "Navigating to ${result.target}"
+                GlassVoiceAction.PLAY_MEDIA -> "Playing ${result.target}"
+                GlassVoiceAction.OPEN_APP -> "Opening ${result.target}"
+                else -> ""
+            }
+        }
+        if (reply.isNotBlank()) {
+            speakAndShow(reply)
+        }
+    }
+
+    private suspend fun runLocalFallbackAssistantSession() {
+        val deferred = CompletableDeferred<String>()
+        assistantFallbackDeferred = deferred
+
+        carMicServer.setPcmSink(
+            sink = { pcm -> fallbackTranscriber.feedPcm(pcm) },
+            onEnded = { fallbackTranscriber.finishInput() },
+        )
+        fallbackTranscriber.start(
+            targetKey = ASSISTANT_FALLBACK_KEY,
+            sampleRate = GlassConstants.DEFAULT_MIC_SAMPLE_RATE,
+            channels = GlassConstants.DEFAULT_MIC_CHANNELS,
+        )
+
+        val transcript = withTimeoutOrNull(14_000L) { deferred.await() }.orEmpty().trim()
+        assistantFallbackDeferred = null
         carMicServer.setPcmSink(null, null)
-        micInjectQueue.clear()
-        micInjectQueue.offer(ByteArray(0))
-        micInjectWriterJob?.cancel()
-        micInjectWriterJob = null
 
-        val pipe = micInjectWritePipe
-        micInjectWritePipe = null
-        runCatching { pipe?.close() }
+        if (transcript.isEmpty()) {
+            speakAndShow("Add a Gemini API key in Glass Companion for hands-free voice.")
+            return
+        }
 
-        val svc = activeShellForMic
-        activeShellForMic = null
-        runCatching { svc?.stopMicInjection() }
+        publishAssistantState(AssistantPhase.THINKING, "“${transcript.take(40)}”", false)
+        val cmd = GeminiVoiceClient.parseLocalCommand(transcript)
+        executeCarVoiceAction(cmd, loadInstalledAppIndex())
+        if (cmd.spokenReply.isNotBlank()) {
+            speakAndShow(cmd.spokenReply)
+        }
+    }
+
+    private fun startGeminiNotificationReply(targetKey: String, apiKey: String) {
+        voiceReplyJob?.cancel()
+        voiceReplyJob = scope.launch(Dispatchers.IO) {
+            try {
+                val pcm = captureUtteranceFromCarMic(
+                    initialWaitMs = INITIAL_SPEECH_WAIT_MS,
+                    trailingSilenceMs = REPLY_TRAILING_SILENCE_MS,
+                    maxDurationMs = MAX_REPLY_CAPTURE_MS,
+                )
+                if (activeVoiceReplyKey != targetKey) return@launch
+
+                if (pcm.size < MIN_VALID_PCM_BYTES) {
+                    sendControlPacket(
+                        ControlPacket.VoiceTranscript(
+                            targetKey = targetKey,
+                            text = "",
+                            isFinal = true,
+                            error = VoiceTranscriptError.NO_MATCH,
+                        )
+                    )
+                    return@launch
+                }
+
+                // Notify card that audio finished & Gemini is transcribing
+                sendControlPacket(
+                    ControlPacket.VoiceTranscript(
+                        targetKey = targetKey,
+                        text = "Transcribing…",
+                        isFinal = false,
+                        error = VoiceTranscriptError.NONE,
+                    )
+                )
+
+                val transcriptResult = GeminiVoiceClient.transcribeNotificationReply(apiKey, pcm)
+                if (activeVoiceReplyKey != targetKey) return@launch
+
+                val text = transcriptResult.getOrNull()?.trim().orEmpty()
+                if (text.isNotEmpty()) {
+                    sendControlPacket(
+                        ControlPacket.VoiceTranscript(
+                            targetKey = targetKey,
+                            text = text,
+                            isFinal = true,
+                            error = VoiceTranscriptError.NONE,
+                        )
+                    )
+                } else {
+                    val err = if (transcriptResult.isFailure) {
+                        VoiceTranscriptError.UNAVAILABLE
+                    } else {
+                        VoiceTranscriptError.NO_MATCH
+                    }
+                    sendControlPacket(
+                        ControlPacket.VoiceTranscript(
+                            targetKey = targetKey,
+                            text = "",
+                            isFinal = true,
+                            error = err,
+                        )
+                    )
+                }
+            } catch (c: CancellationException) {
+                throw c
+            } catch (e: Exception) {
+                Log.w(TAG, "Gemini notification voice reply failed: ${e.message}")
+                if (activeVoiceReplyKey == targetKey) {
+                    sendControlPacket(
+                        ControlPacket.VoiceTranscript(
+                            targetKey = targetKey,
+                            text = "",
+                            isFinal = true,
+                            error = VoiceTranscriptError.UNAVAILABLE,
+                        )
+                    )
+                }
+            } finally {
+                carMicServer.setPcmSink(null, null)
+                activeCaptureStopSignal = null
+            }
+        }
+    }
+
+    private fun startFallbackNotificationReply(targetKey: String) {
+        carMicServer.setPcmSink(
+            sink = { pcm -> fallbackTranscriber.feedPcm(pcm) },
+            onEnded = { fallbackTranscriber.finishInput() },
+        )
+        fallbackTranscriber.start(
+            targetKey = targetKey,
+            sampleRate = GlassConstants.DEFAULT_MIC_SAMPLE_RATE,
+            channels = GlassConstants.DEFAULT_MIC_CHANNELS,
+        )
+    }
+
+    /**
+     * Captures a single spoken utterance from the Car Mic TCP uplink (`16 kHz mono 16-bit PCM`)
+     * using adaptive energy VAD: waits for speech onset, stops automatically once the driver
+     * pauses for [trailingSilenceMs], or returns immediately when [activeCaptureStopSignal] completes.
+     */
+    private suspend fun captureUtteranceFromCarMic(
+        initialWaitMs: Long,
+        trailingSilenceMs: Long,
+        maxDurationMs: Long,
+    ): ByteArray {
+        val pcmBuffer = ByteArrayOutputStream(64 * 1024)
+        val stopSignal = CompletableDeferred<Unit>()
+        activeCaptureStopSignal = stopSignal
+
+        val heardSpeech = AtomicBoolean(false)
+        val receivedAnyPcm = AtomicBoolean(false)
+        var lastSpeechMs = SystemClock.elapsedRealtime()
+        var firstPcmMs = 0L
+        val startMs = lastSpeechMs
+        val bufLock = Any()
+
+        carMicServer.setPcmSink(
+            sink = { chunk ->
+                if (chunk.isEmpty() || stopSignal.isCompleted) return@setPcmSink
+                val now = SystemClock.elapsedRealtime()
+                if (receivedAnyPcm.compareAndSet(false, true)) {
+                    firstPcmMs = now
+                }
+                val peak = computePeakPcm16(chunk)
+                synchronized(bufLock) {
+                    if (pcmBuffer.size() < MAX_CAPTURE_BYTES) {
+                        pcmBuffer.write(chunk)
+                    }
+                }
+                if (peak >= SPEECH_PEAK_THRESHOLD) {
+                    heardSpeech.set(true)
+                    lastSpeechMs = now
+                }
+            },
+            onEnded = {
+                // Only treat TCP EOF as utterance end if we already received live audio!
+                if (receivedAnyPcm.get()) {
+                    stopSignal.complete(Unit)
+                }
+            },
+        )
+
+        val watchdog = scope.launch(Dispatchers.IO) {
+            while (isActive && !stopSignal.isCompleted) {
+                delay(80L)
+                val now = SystemClock.elapsedRealtime()
+                val elapsedTotal = now - startMs
+                if (elapsedTotal >= maxDurationMs) {
+                    stopSignal.complete(Unit)
+                    break
+                }
+                if (heardSpeech.get() && (now - lastSpeechMs) >= trailingSilenceMs) {
+                    stopSignal.complete(Unit)
+                    break
+                }
+                val waitAnchor = if (firstPcmMs > 0L) firstPcmMs else startMs
+                if (!heardSpeech.get() && (now - waitAnchor) >= initialWaitMs) {
+                    stopSignal.complete(Unit)
+                    break
+                }
+            }
+        }
+
+        try {
+            stopSignal.await()
+        } finally {
+            watchdog.cancel()
+            carMicServer.setPcmSink(null, null)
+            if (activeCaptureStopSignal === stopSignal) {
+                activeCaptureStopSignal = null
+            }
+        }
+
+        return synchronized(bufLock) { pcmBuffer.toByteArray() }
+    }
+
+    private suspend fun speakAndShow(text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        publishAssistantState(
+            phase = AssistantPhase.SPEAKING,
+            subtitle = clean.take(120),
+            carMicInjected = false,
+        )
+        // Small beat lets Receiver unmute CarAudioPlayer cleanly before phone TTS begins over REMOTE_SUBMIX
+        delay(120L)
+        voiceSpeaker.speakAndWait(clean)
+        delay(220L)
+    }
+
+    private fun executeCarVoiceAction(
+        result: GlassVoiceCommandResult,
+        installedApps: List<Pair<String, String>>,
+    ) {
+        val target = result.target.trim()
+        when (result.action) {
+            GlassVoiceAction.NAVIGATE -> {
+                if (target.isEmpty()) return
+                val uri = Uri.parse("google.navigation:q=${Uri.encode(target)}")
+                val navIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+                    setPackage("com.google.android.apps.maps")
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                launchIntentOnCarDisplay(navIntent)
+            }
+
+            GlassVoiceAction.PLAY_MEDIA -> {
+                if (target.isEmpty()) return
+                pausedMediaByVoice = false // Playing new media — don't resume old paused track
+                val searchIntent = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH).apply {
+                    putExtra(MediaStore.EXTRA_MEDIA_FOCUS, "vnd.android.cursor.item/*")
+                    putExtra(SearchManager.QUERY, target)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                val spotifyPkg = installedApps.firstOrNull { it.second == "com.spotify.music" }?.second
+                if (spotifyPkg != null) {
+                    searchIntent.setPackage(spotifyPkg)
+                }
+                launchIntentOnCarDisplay(searchIntent)
+            }
+
+            GlassVoiceAction.MEDIA_CONTROL -> {
+                val action = when (target.lowercase(Locale.US)) {
+                    "play", "resume" -> MediaAction.PLAY
+                    "pause", "stop" -> MediaAction.PAUSE
+                    "next", "skip" -> MediaAction.NEXT
+                    "previous", "prev", "back" -> MediaAction.PREVIOUS
+                    else -> null
+                } ?: return
+                pausedMediaByVoice = false // Respect explicit user media command!
+                mediaDockBridge.dispatchMediaAction(action) { keyCode ->
+                    runCatching { shizukuController.currentService()?.injectGlobalKeyEvent(keyCode) == true }
+                        .getOrDefault(false)
+                }
+            }
+
+            GlassVoiceAction.CALL -> {
+                if (target.isEmpty()) return
+                val digits = target.filter { it.isDigit() || it == '+' }
+                val dialIntent = if (digits.length >= 3) {
+                    Intent(Intent.ACTION_DIAL, Uri.parse("tel:$digits"))
+                } else {
+                    Intent(Intent.ACTION_DIAL)
+                }.apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                launchIntentOnCarDisplay(dialIntent)
+            }
+
+            GlassVoiceAction.LAYOUT -> {
+                when (target.lowercase(Locale.US)) {
+                    "full", "fullscreen" -> onApplyLayoutMode(CarLayoutMode.FULL)
+                    "split", "side_by_side" -> onApplyLayoutMode(CarLayoutMode.SPLIT_60_40)
+                    "stacked", "top_bottom" -> onApplyLayoutMode(CarLayoutMode.STACK_50_50)
+                    "swap" -> onSwapPanes()
+                    "float_pip", "pip" -> onPipCommand(ControlPacket.PipCommand(PipAction.FLOAT_ACTIVE_PANE, PipCorner.BOTTOM_LEFT))
+                    "close_pip" -> onPipCommand(ControlPacket.PipCommand(PipAction.CLOSE, PipCorner.BOTTOM_LEFT))
+                }
+            }
+
+            GlassVoiceAction.OPEN_APP -> {
+                if (target.isEmpty()) return
+                val matchedPkg = matchInstalledPackage(target, installedApps)
+                if (matchedPkg != null) {
+                    onLaunchApp(TargetPane.ACTIVE, matchedPkg)
+                }
+            }
+
+            GlassVoiceAction.SPEAK_ONLY -> Unit
+        }
+    }
+
+    private fun launchIntentOnCarDisplay(intent: Intent) {
+        val displayId = primaryDisplayIdProvider()
+        runCatching {
+            val options = ActivityOptions.makeBasic().apply {
+                if (displayId > 0) {
+                    launchDisplayId = displayId
+                }
+            }
+            appContext.startActivity(intent, options.toBundle())
+        }.onFailure { err ->
+            Log.w(TAG, "Car display intent launch failed (${intent.action}): ${err.message}")
+            // Fallback without package constraint if specific app wasn't installed
+            if (intent.getPackage() != null) {
+                intent.setPackage(null)
+                runCatching { appContext.startActivity(intent) }
+            }
+        }
+    }
+
+    private fun loadInstalledAppIndex(): List<Pair<String, String>> {
+        val pm = appContext.packageManager
+        val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val list = runCatching { pm.queryIntentActivities(mainIntent, PackageManager.MATCH_ALL) }
+            .getOrDefault(emptyList())
+        return list.mapNotNull { info ->
+            val pkg = info.activityInfo?.packageName ?: return@mapNotNull null
+            if (pkg == appContext.packageName) return@mapNotNull null
+            val label = info.loadLabel(pm).toString().trim()
+            if (label.isEmpty()) null else label to pkg
+        }.distinctBy { it.second }
+    }
+
+    private fun matchInstalledPackage(query: String, apps: List<Pair<String, String>>): String? {
+        val q = query.trim().lowercase(Locale.US)
+        if (q.isEmpty()) return null
+        return apps.firstOrNull { it.first.lowercase(Locale.US) == q }?.second
+            ?: apps.firstOrNull { it.first.lowercase(Locale.US).startsWith(q) }?.second
+            ?: apps.firstOrNull { it.first.lowercase(Locale.US).contains(q) }?.second
+            ?: apps.firstOrNull { q.contains(it.first.lowercase(Locale.US)) }?.second
     }
 
     private suspend fun stopAssistantInternal(
         sendIdle: Boolean,
         resumeMedia: Boolean,
-        dismissUi: Boolean,
     ) {
         val wasActive = currentAssistantPhase != AssistantPhase.IDLE
-        assistantMonitorJob?.cancel()
-        assistantMonitorJob = null
-        stopShizukuMicInjection()
+        activeCaptureStopSignal?.complete(Unit)
+        activeCaptureStopSignal = null
+        assistantFallbackDeferred?.complete("")
+        assistantFallbackDeferred = null
+        assistantJob?.cancel()
+        assistantJob = null
+        carMicServer.setPcmSink(null, null)
+        voiceSpeaker.stop()
 
-        if (dismissUi && wasActive) {
-            runCatching {
-                shizukuController.currentService()?.injectGlobalKeyEvent(KeyEvent.KEYCODE_BACK)
-            }
-        }
         if (sendIdle && wasActive) {
             publishAssistantState(AssistantPhase.IDLE, "", false)
         } else {
@@ -403,8 +632,12 @@ class VoiceAssistantCoordinator(
 
     private suspend fun stopNotificationReplyInternal(resumeMedia: Boolean) {
         activeVoiceReplyKey = null
+        activeCaptureStopSignal?.complete(Unit)
+        activeCaptureStopSignal = null
+        voiceReplyJob?.cancel()
+        voiceReplyJob = null
         carMicServer.setPcmSink(null, null)
-        transcriber.cancel()
+        fallbackTranscriber.cancel()
         if (resumeMedia) {
             resumeMediaIfPausedByVoice()
         }
@@ -420,7 +653,7 @@ class VoiceAssistantCoordinator(
                     shizukuController.currentService()?.injectGlobalKeyEvent(keyCode) == true
                 }.getOrDefault(false)
             }
-            Log.i(TAG, "Paused media (${media.appLabel}) for voice session")
+            Log.i(TAG, "Paused media (${media.appLabel}) for Glass Voice session")
         } else {
             pausedMediaByVoice = false
             mediaFingerprintBeforeVoice = ""
@@ -433,18 +666,16 @@ class VoiceAssistantCoordinator(
         val savedFingerprint = mediaFingerprintBeforeVoice
         mediaFingerprintBeforeVoice = ""
 
-        // Brief calm delay so Gemini's tail audio or confirmation chime finishes before music fades back
         delay(RESUME_MEDIA_DELAY_MS)
         val current = mediaDockBridge.mediaState.value
         val currentFingerprint = "${current.packageName}|${current.title}"
-        // Only auto-resume if media is still paused on the same track (respects "play X" / "pause music"!)
         if (!current.isPlaying && (savedFingerprint.isBlank() || currentFingerprint == savedFingerprint)) {
             mediaDockBridge.dispatchMediaAction(MediaAction.PLAY) { keyCode ->
                 runCatching {
                     shizukuController.currentService()?.injectGlobalKeyEvent(keyCode) == true
                 }.getOrDefault(false)
             }
-            Log.i(TAG, "Auto-resumed media after voice session")
+            Log.i(TAG, "Auto-resumed media after Glass Voice session")
         }
     }
 
@@ -463,19 +694,31 @@ class VoiceAssistantCoordinator(
         )
     }
 
+    private fun computePeakPcm16(pcmLe: ByteArray): Int {
+        var peak = 0
+        var i = 0
+        val limit = pcmLe.size - 1
+        while (i < limit) {
+            val lo = pcmLe[i].toInt() and 0xFF
+            val hi = pcmLe[i + 1].toInt()
+            val mag = abs((hi shl 8) or lo)
+            if (mag > peak) peak = mag
+            i += 2
+        }
+        return peak
+    }
+
     companion object {
         private const val TAG = "GlassVoiceCoord"
-        private const val SHELL_STATE_IDLE = 0
-        private const val SHELL_STATE_LISTENING = 1
-        private const val SHELL_STATE_SPEAKING = 3
-        private const val MIC_INJECT_MAX_CHUNKS = 40
-        private const val WAKE_CHIME_LEAD_MS = 140L
-        private const val POLL_INTERVAL_MS = 120L
-        private const val INITIAL_LISTEN_WAIT_MS = 7_500L
-        private const val MAX_LISTENING_MS = 14_000L
-        private const val THINKING_SILENT_TIMEOUT_MS = 4_800L
-        private const val SPEAK_TAIL_GRACE_MS = 650L
-        private const val MAX_TOTAL_ASSISTANT_MS = 45_000L
-        private const val RESUME_MEDIA_DELAY_MS = 350L
+        private const val ASSISTANT_FALLBACK_KEY = "__glass_assistant_fallback__"
+        private const val SPEECH_PEAK_THRESHOLD = 750
+        private const val MIN_VALID_PCM_BYTES = 3_200 // >= 100 ms of 16 kHz mono audio
+        private const val MAX_CAPTURE_BYTES = 16_000 * 2 * 15 // 15 s cap (~480 KB)
+        private const val INITIAL_SPEECH_WAIT_MS = 6_500L
+        private const val ASSISTANT_TRAILING_SILENCE_MS = 1_250L
+        private const val REPLY_TRAILING_SILENCE_MS = 1_400L
+        private const val MAX_ASSISTANT_CAPTURE_MS = 11_000L
+        private const val MAX_REPLY_CAPTURE_MS = 15_000L
+        private const val RESUME_MEDIA_DELAY_MS = 320L
     }
 }

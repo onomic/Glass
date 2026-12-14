@@ -89,6 +89,21 @@ class H264ScreenEncoder(
         }
     }
 
+    /** Dynamically adjusts H.264 bitrate live without tearing down or black-flashing the stream. */
+    fun updateBitrate(newBitrateBps: Int) {
+        val activeCodec = codec ?: return
+        if (!running.get()) return
+        val clamped = newBitrateBps.coerceIn(2_000_000, 24_000_000)
+        runCatching {
+            val params = Bundle().apply {
+                putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, clamped)
+            }
+            activeCodec.setParameters(params)
+        }.onFailure { e ->
+            Log.d(TAG, "updateBitrate($clamped) failed: ${e.message}")
+        }
+    }
+
     fun stop() {
         if (!running.getAndSet(false)) return
         val thread = drainThread

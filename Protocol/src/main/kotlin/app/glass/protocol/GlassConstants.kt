@@ -43,7 +43,7 @@ object GlassConstants {
     const val MAX_SMART_REPLIES: Int = 4
 
     const val HEARTBEAT_INTERVAL_MS: Long = 2_000L
-    const val HEARTBEAT_TIMEOUT_MS: Long = 5_000L
+    const val HEARTBEAT_TIMEOUT_MS: Long = 9_000L
     const val TOUCH_MOVE_THROTTLE_MS: Long = 8L // ~120 Hz for fluid fling & scroll tracking
 
     const val DEFAULT_CAR_VIEWPORT_WIDTH: Int = 768
@@ -72,27 +72,35 @@ enum class QualityPreset(
 ) {
     SMOOTH(
         displayName = "Smooth",
-        subtitle = "540p · 30 fps · 3 Mbps",
+        subtitle = "540p · 30 fps · 4 Mbps · 2.4 GHz safe",
         maxWidth = 540,
         maxHeight = 960,
         targetFps = 30,
-        bitrateBps = 3_000_000,
+        bitrateBps = 4_000_000,
     ),
     BALANCED(
         displayName = "Balanced",
-        subtitle = "768p · 30 fps · 6 Mbps · Recommended",
+        subtitle = "768p · 30 fps · 9 Mbps · Recommended",
         maxWidth = 768,
         maxHeight = 1280,
         targetFps = 30,
-        bitrateBps = 6_000_000,
+        bitrateBps = 9_000_000,
+    ),
+    ULTRA_CRISP(
+        displayName = "Ultra Crisp",
+        subtitle = "768p · 30 fps · 14 Mbps · 5/6 GHz max detail",
+        maxWidth = 768,
+        maxHeight = 1440,
+        targetFps = 30,
+        bitrateBps = 14_000_000,
     ),
     SHARP(
-        displayName = "Sharp",
-        subtitle = "768p · 60 fps · 9 Mbps · Ultra crisp",
+        displayName = "Silky 60",
+        subtitle = "768p · 60 fps · 16 Mbps · 5/6 GHz ultra fluid",
         maxWidth = 768,
         maxHeight = 1440,
         targetFps = 60,
-        bitrateBps = 9_000_000,
+        bitrateBps = 16_000_000,
     );
 
     fun toSessionConfig(): ControlPacket.SessionConfig = ControlPacket.SessionConfig(

@@ -1,5 +1,6 @@
 package app.glass.sender.carhome
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,6 +8,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Binder
 import android.os.Build
@@ -15,6 +17,7 @@ import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import app.glass.protocol.CarLayoutMode
 import app.glass.protocol.ControlPacket
 import app.glass.protocol.DimensionUtils
@@ -418,6 +421,8 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
         }.getOrDefault(false)
     }
 
+    override fun primaryCarDisplayId(): Int = slotDisplayIds[primarySlot]
+
     override fun stopMirroring() {
         serviceScope.launch { stopAndFinish() }
     }
@@ -583,7 +588,13 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
     private fun enterForeground(): Boolean {
         return try {
             val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+                    PackageManager.PERMISSION_GRANTED
+                if (hasMic) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                } else {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                }
             } else {
                 0
             }
@@ -639,7 +650,7 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
             val encoderInputSurface = newEncoder.start()
             encoder = newEncoder
 
-            val glComp = SplitScreenGlCompositor(encoderInputSurface, spec)
+            val glComp = SplitScreenGlCompositor(encoderInputSurface, spec, initialTargetFps = cfg.targetFps)
             val surfaces = glComp.start()
             compositor = glComp
 
@@ -720,12 +731,16 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
         val needsEncoderRebuild = currentEnc == null ||
             currentEnc.width != nextSpec.canvasWidth ||
             currentEnc.height != nextSpec.canvasHeight ||
-            currentEnc.fps != cfg.targetFps ||
-            currentEnc.bitrateBps != cfg.bitrateBps
+            currentEnc.fps != cfg.targetFps
 
         currentSpec = nextSpec
 
         if (!needsEncoderRebuild) {
+            if (currentEnc.bitrateBps != cfg.bitrateBps) {
+                currentEnc.updateBitrate(cfg.bitrateBps)
+                Log.i(TAG, "Updated H.264 bitrate live -> ${cfg.bitrateBps / 1000} kbps (zero flash)")
+            }
+            compositor?.setTargetFps(cfg.targetFps)
             applyLayoutInPlaceLocked()
             return@withLock
         }
@@ -753,7 +768,7 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
             val nextEncSurface = nextEncoder.start()
             encoder = nextEncoder
 
-            val nextComp = SplitScreenGlCompositor(nextEncSurface, nextSpec)
+            val nextComp = SplitScreenGlCompositor(nextEncSurface, nextSpec, initialTargetFps = cfg.targetFps)
             nextComp.start()
             compositor = nextComp
 

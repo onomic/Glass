@@ -40,6 +40,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -74,6 +75,7 @@ import app.glass.receiver.audio.AudioTelemetry
 import app.glass.receiver.audio.CarMicTelemetry
 import app.glass.receiver.data.TaskbarPosition
 import app.glass.receiver.network.ConnectedSessionInfo
+import app.glass.receiver.network.VideoGeometryState
 import app.glass.receiver.network.VoiceReplyUiState
 import app.glass.receiver.touch.VideoTouchForwarder
 import app.glass.receiver.ui.components.GlassIcons
@@ -81,6 +83,7 @@ import app.glass.receiver.ui.theme.GlassColors
 import app.glass.receiver.video.VideoTelemetry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.isActive
 import kotlin.math.roundToInt
 
@@ -94,9 +97,12 @@ import kotlin.math.roundToInt
 @Composable
 fun ReceiverVideoScreen(
     session: ConnectedSessionInfo,
-    telemetry: VideoTelemetry,
-    audioTelemetry: AudioTelemetry,
-    carMicTelemetry: CarMicTelemetry,
+    videoGeometry: VideoGeometryState,
+    videoTelemetryFlow: StateFlow<VideoTelemetry>,
+    audioTelemetryFlow: StateFlow<AudioTelemetry>,
+    carMicTelemetryFlow: StateFlow<CarMicTelemetry>,
+    linkRttMsFlow: StateFlow<Long?>,
+    wifiBandLabel: String,
     showStatsHud: Boolean,
     taskbarPosition: TaskbarPosition,
     carLayoutMode: CarLayoutMode,
@@ -151,9 +157,12 @@ fun ReceiverVideoScreen(
     val videoContent: @Composable (Modifier) -> Unit = { boxModifier ->
         VideoCanvasContainer(
             session = session,
-            telemetry = telemetry,
-            audioTelemetry = audioTelemetry,
-            carMicTelemetry = carMicTelemetry,
+            videoGeometry = videoGeometry,
+            videoTelemetryFlow = videoTelemetryFlow,
+            audioTelemetryFlow = audioTelemetryFlow,
+            carMicTelemetryFlow = carMicTelemetryFlow,
+            linkRttMsFlow = linkRttMsFlow,
+            wifiBandLabel = wifiBandLabel,
             showStatsHud = showStatsHud,
             taskbarPosition = taskbarPosition,
             carLayoutMode = carLayoutMode,
@@ -204,12 +213,17 @@ fun ReceiverVideoScreen(
     }
 
     val taskbarContent: @Composable () -> Unit = {
+        val taskbarMicRms = if (assistantState.phase.isActive) {
+            carMicTelemetryFlow.collectAsState().value.rmsLevel
+        } else {
+            0f
+        }
         CarOsTaskbar(
             position = taskbarPosition,
             carLayoutMode = carLayoutMode,
             mediaState = mediaState,
             assistantState = assistantState,
-            micRmsLevel = carMicTelemetry.rmsLevel,
+            micRmsLevel = taskbarMicRms,
             dockApps = dockApps,
             unreadNotificationCount = unreadNotificationCount,
             hasRecentNotifications = recentNotifications.isNotEmpty(),
@@ -259,9 +273,12 @@ fun ReceiverVideoScreen(
 @Composable
 private fun VideoCanvasContainer(
     session: ConnectedSessionInfo,
-    telemetry: VideoTelemetry,
-    audioTelemetry: AudioTelemetry,
-    carMicTelemetry: CarMicTelemetry,
+    videoGeometry: VideoGeometryState,
+    videoTelemetryFlow: StateFlow<VideoTelemetry>,
+    audioTelemetryFlow: StateFlow<AudioTelemetry>,
+    carMicTelemetryFlow: StateFlow<CarMicTelemetry>,
+    linkRttMsFlow: StateFlow<Long?>,
+    wifiBandLabel: String,
     showStatsHud: Boolean,
     taskbarPosition: TaskbarPosition,
     carLayoutMode: CarLayoutMode,
@@ -326,15 +343,15 @@ private fun VideoCanvasContainer(
         val videoRect = remember(
             containerWidthPx,
             containerHeightPx,
-            telemetry.videoWidth,
-            telemetry.videoHeight,
+            videoGeometry.videoWidth,
+            videoGeometry.videoHeight,
         ) {
-            if (telemetry.videoWidth > 0 && telemetry.videoHeight > 0) {
+            if (videoGeometry.videoWidth > 0 && videoGeometry.videoHeight > 0) {
                 CoordinateMapper.computeAspectFitRect(
                     containerWidth = containerWidthPx,
                     containerHeight = containerHeightPx,
-                    videoWidth = telemetry.videoWidth,
-                    videoHeight = telemetry.videoHeight,
+                    videoWidth = videoGeometry.videoWidth,
+                    videoHeight = videoGeometry.videoHeight,
                 )
             } else {
                 VideoRect(0f, 0f, containerWidthPx, containerHeightPx)
@@ -359,8 +376,8 @@ private fun VideoCanvasContainer(
             modifier = Modifier.fillMaxSize(),
             contentAlignment = Alignment.Center,
         ) {
-            val viewWidthDp = if (telemetry.videoWidth > 0) with(density) { videoRect.width.toDp() } else boxMaxWidth
-            val viewHeightDp = if (telemetry.videoHeight > 0) with(density) { videoRect.height.toDp() } else boxMaxHeight
+            val viewWidthDp = if (videoGeometry.videoWidth > 0) with(density) { videoRect.width.toDp() } else boxMaxWidth
+            val viewHeightDp = if (videoGeometry.videoHeight > 0) with(density) { videoRect.height.toDp() } else boxMaxHeight
 
             VideoTextureViewHost(
                 onSurfaceAvailable = onSurfaceAvailable,
@@ -393,7 +410,7 @@ private fun VideoCanvasContainer(
         )
 
         // 3. Single native-Android gutter slider & tap-anchored split menu (Option B)
-        if (telemetry.hasDecodedFrame) {
+        if (videoGeometry.hasDecodedFrame) {
             SplitOverlayControls(
                 carLayoutMode = carLayoutMode,
                 videoRect = videoRect,
@@ -414,8 +431,8 @@ private fun VideoCanvasContainer(
                 carLayoutMode = carLayoutMode,
                 mediaIsPlaying = mediaIsPlaying,
                 videoRect = videoRect,
-                videoWidth = telemetry.videoWidth,
-                videoHeight = telemetry.videoHeight,
+                videoWidth = videoGeometry.videoWidth,
+                videoHeight = videoGeometry.videoHeight,
                 canvasWidthPx = containerWidthPx.roundToInt(),
                 canvasHeightPx = containerHeightPx.roundToInt(),
                 onPipCommand = onPipCommand,
@@ -423,10 +440,10 @@ private fun VideoCanvasContainer(
             )
         }
 
-        // 5. Option 2B Luminous Perimeter Aura around the video canvas while Gemini Assistant is active
+        // 5. Option 2B Luminous Perimeter Aura around the video canvas while Glass Voice is active
         AssistantPerimeterAura(
             phase = assistantState.phase,
-            micRmsLevel = carMicTelemetry.rmsLevel,
+            carMicTelemetryFlow = carMicTelemetryFlow,
             modifier = Modifier.fillMaxSize(),
         )
 
@@ -441,14 +458,14 @@ private fun VideoCanvasContainer(
         ) {
             CompactAssistantOverlayPill(
                 assistantState = assistantState,
-                micRmsLevel = carMicTelemetry.rmsLevel,
+                carMicTelemetryFlow = carMicTelemetryFlow,
                 onCancel = onCancelAssistant,
             )
         }
 
         // Brief loading scrim before the very first decoded frame arrives
         AnimatedVisibility(
-            visible = !telemetry.hasDecodedFrame,
+            visible = !videoGeometry.hasDecodedFrame,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier.align(Alignment.Center),
@@ -475,14 +492,15 @@ private fun VideoCanvasContainer(
             }
         }
 
-        // Optional translucent Performance HUD (top-left, clear of right-edge dead zone)
-        if (showStatsHud && telemetry.hasDecodedFrame) {
+        // Optional translucent Performance HUD (collects telemetry ONLY when visible!)
+        if (showStatsHud && videoGeometry.hasDecodedFrame) {
             StreamStatsHud(
-                telemetry = telemetry,
-                audioTelemetry = audioTelemetry,
-                carMicTelemetry = carMicTelemetry,
+                videoTelemetryFlow = videoTelemetryFlow,
+                audioTelemetryFlow = audioTelemetryFlow,
+                carMicTelemetryFlow = carMicTelemetryFlow,
+                linkRttMsFlow = linkRttMsFlow,
+                wifiBandLabel = wifiBandLabel,
                 pipActive = pipState.active,
-                rttMs = session.rttMs,
                 carLayoutMode = carLayoutMode,
                 touchOk = session.senderLastTouchInjectOk,
                 modifier = Modifier
@@ -491,13 +509,18 @@ private fun VideoCanvasContainer(
             )
         }
 
-        // Flagship Automotive Notification Alert Card (top-center, clear of right-edge dead zone)
+        // Flagship Automotive Notification Alert Card (only subscribes to mic RMS when voice reply is active)
+        val replyMicRms = if (voiceReplyState.isActive) {
+            carMicTelemetryFlow.collectAsState().value.rmsLevel
+        } else {
+            0f
+        }
         CarNotificationBanner(
             notification = activeNotification,
             privacyMode = notificationPrivacyMode,
             durationSec = notificationDurationSec,
             voiceReplyState = voiceReplyState,
-            micRmsLevel = carMicTelemetry.rmsLevel,
+            micRmsLevel = replyMicRms,
             voiceReplyAutoSendSec = voiceReplyAutoSendSec,
             voiceReplyTtsReadback = voiceReplyTtsReadback,
             onDismissLocal = onDismissNotificationLocal,
@@ -518,7 +541,7 @@ private fun VideoCanvasContainer(
             notifications = recentNotifications,
             privacyMode = notificationPrivacyMode,
             voiceReplyState = voiceReplyState,
-            micRmsLevel = carMicTelemetry.rmsLevel,
+            micRmsLevel = replyMicRms,
             voiceReplyAutoSendSec = voiceReplyAutoSendSec,
             voiceReplyTtsReadback = voiceReplyTtsReadback,
             onDismiss = onDismissNotificationDrawer,
@@ -824,7 +847,7 @@ private fun VideoTextureViewHost(
 @Composable
 private fun AssistantPerimeterAura(
     phase: AssistantPhase,
-    micRmsLevel: Float,
+    carMicTelemetryFlow: StateFlow<CarMicTelemetry>,
     modifier: Modifier = Modifier,
 ) {
     AnimatedVisibility(
@@ -833,6 +856,11 @@ private fun AssistantPerimeterAura(
         exit = fadeOut(tween(240)),
         modifier = modifier,
     ) {
+        val micRmsLevel = if (phase == AssistantPhase.LISTENING) {
+            carMicTelemetryFlow.collectAsState().value.rmsLevel
+        } else {
+            0f
+        }
         val transition = rememberInfiniteTransition(label = "assistant_aura")
         val breath by transition.animateFloat(
             initialValue = 0.45f,
@@ -885,9 +913,14 @@ private fun AssistantPerimeterAura(
 @Composable
 private fun CompactAssistantOverlayPill(
     assistantState: ControlPacket.AssistantState,
-    micRmsLevel: Float,
+    carMicTelemetryFlow: StateFlow<CarMicTelemetry>,
     onCancel: () -> Unit,
 ) {
+    val micRmsLevel = if (assistantState.phase == AssistantPhase.LISTENING) {
+        carMicTelemetryFlow.collectAsState().value.rmsLevel
+    } else {
+        0f
+    }
     val phaseColor = when (assistantState.phase) {
         AssistantPhase.LISTENING -> GlassColors.Accent
         AssistantPhase.THINKING -> Color(0xFF818CF8)
@@ -946,17 +979,24 @@ private fun CompactAssistantOverlayPill(
 
 @Composable
 private fun StreamStatsHud(
-    telemetry: VideoTelemetry,
-    audioTelemetry: AudioTelemetry,
-    carMicTelemetry: CarMicTelemetry,
+    videoTelemetryFlow: StateFlow<VideoTelemetry>,
+    audioTelemetryFlow: StateFlow<AudioTelemetry>,
+    carMicTelemetryFlow: StateFlow<CarMicTelemetry>,
+    linkRttMsFlow: StateFlow<Long?>,
+    wifiBandLabel: String,
     pipActive: Boolean,
-    rttMs: Long?,
     carLayoutMode: CarLayoutMode,
     touchOk: Boolean,
     modifier: Modifier = Modifier,
 ) {
+    val telemetry by videoTelemetryFlow.collectAsState()
+    val audioTelemetry by audioTelemetryFlow.collectAsState()
+    val carMicTelemetry by carMicTelemetryFlow.collectAsState()
+    val rttMs by linkRttMsFlow.collectAsState()
+
     val mbps = "%.1f".format(telemetry.bitrateKbps / 1000f)
     val pingText = rttMs?.let { "${it}ms" } ?: "…"
+    val bandPart = if (wifiBandLabel.isNotBlank()) " · $wifiBandLabel" else ""
     val layoutPart = if (carLayoutMode.isSplit) " · ${carLayoutMode.shortLabel}" else ""
     val pipPart = if (pipActive) " · PiP" else ""
     val audioPart = when {
@@ -966,7 +1006,7 @@ private fun StreamStatsHud(
     }
     val micPart = if (carMicTelemetry.streaming) " · Mic:16k" else ""
     val touchPart = if (touchOk) " · Touch:OK" else " · Touch:BLOCKED"
-    val hudText = "${telemetry.videoWidth}×${telemetry.videoHeight}$layoutPart$pipPart · ${telemetry.decodedFps} fps · $mbps Mbps · $pingText$audioPart$micPart$touchPart"
+    val hudText = "${telemetry.videoWidth}×${telemetry.videoHeight}$layoutPart$pipPart · ${telemetry.decodedFps} fps · $mbps Mbps$bandPart · $pingText$audioPart$micPart$touchPart"
 
     Row(
         modifier = modifier

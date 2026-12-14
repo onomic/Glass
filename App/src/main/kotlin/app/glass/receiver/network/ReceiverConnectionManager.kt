@@ -49,6 +49,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -78,14 +80,18 @@ data class VoiceReplyUiState(
     val isActive: Boolean get() = stage != VoiceReplyStage.IDLE && activeKey != null
 }
 
+data class VideoGeometryState(
+    val videoWidth: Int = 0,
+    val videoHeight: Int = 0,
+    val hasDecodedFrame: Boolean = false,
+)
+
 data class ReceiverUiState(
     val linkState: ReceiverLinkState = ReceiverLinkState.Idle,
     val settings: ReceiverSettings = ReceiverSettings(),
     val gatewaySnapshot: NetworkGatewaySnapshot = NetworkGatewaySnapshot(),
     val discoveredSenders: List<DiscoveredSender> = emptyList(),
-    val videoTelemetry: VideoTelemetry = VideoTelemetry(),
-    val audioTelemetry: AudioTelemetry = AudioTelemetry(),
-    val carMicTelemetry: CarMicTelemetry = CarMicTelemetry(),
+    val videoGeometry: VideoGeometryState = VideoGeometryState(),
     val mediaState: ControlPacket.MediaState = ControlPacket.MediaState(),
     val assistantState: ControlPacket.AssistantState = ControlPacket.AssistantState(),
     val voiceReplyState: VoiceReplyUiState = VoiceReplyUiState(),
@@ -130,6 +136,7 @@ class ReceiverConnectionManager(context: Context) {
     private val _recentNotifications = MutableStateFlow<List<ControlPacket.CarNotification>>(emptyList())
     private val _unreadNotificationKeys = MutableStateFlow<Set<String>>(emptySet())
     private val _feedbackMessage = MutableStateFlow<String?>(null)
+    private val _linkRttMs = MutableStateFlow<Long?>(null)
     private val _uiVisible = MutableStateFlow(true)
 
     @Volatile
@@ -173,6 +180,12 @@ class ReceiverConnectionManager(context: Context) {
     private var micStartDelayJob: Job? = null
     private var voiceSentResetJob: Job? = null
 
+    /** High-frequency telemetry exposed separately so normal video playback triggers ZERO root UI recompositions. */
+    val videoTelemetryFlow: StateFlow<VideoTelemetry> = videoDecoder.telemetry
+    val audioTelemetryFlow: StateFlow<AudioTelemetry> = audioPlayer.telemetry
+    val carMicTelemetryFlow: StateFlow<CarMicTelemetry> = carMicStreamer.telemetry
+    val linkRttMsFlow: StateFlow<Long?> = _linkRttMs.asStateFlow()
+
     private val _uiState = MutableStateFlow(
         ReceiverUiState(
             settings = preferences.settings.value,
@@ -201,27 +214,28 @@ class ReceiverConnectionManager(context: Context) {
 
     init {
         scope.launch {
+            val videoGeometryFlow = videoDecoder.telemetry
+                .map { VideoGeometryState(it.videoWidth, it.videoHeight, it.hasDecodedFrame) }
+                .distinctUntilChanged()
             val voiceAndPipFlow = combine(
-                carMicStreamer.telemetry,
                 _assistantState,
                 _voiceReplyState,
                 _pipState,
-            ) { mic, assist, reply, pip ->
-                listOf(mic, assist, reply, pip)
+            ) { assist, reply, pip ->
+                Triple(assist, reply, pip)
             }
             combine(
                 _linkState,
                 preferences.settings,
                 _gatewaySnapshot,
                 discoveryClient.discoveredSenders,
-                videoDecoder.telemetry,
+                videoGeometryFlow,
                 _mediaState,
                 _dockApps,
                 _activeNotification,
                 _recentNotifications,
                 _unreadNotificationKeys,
                 _feedbackMessage,
-                audioPlayer.telemetry,
                 voiceAndPipFlow,
             ) { values ->
                 @Suppress("UNCHECKED_CAST")
@@ -233,19 +247,17 @@ class ReceiverConnectionManager(context: Context) {
                 @Suppress("UNCHECKED_CAST")
                 val unreadKeys = values[9] as Set<String>
                 @Suppress("UNCHECKED_CAST")
-                val extra = values[12] as List<Any>
+                val extra = values[11] as Triple<ControlPacket.AssistantState, VoiceReplyUiState, ControlPacket.PipState>
                 ReceiverUiState(
                     linkState = values[0] as ReceiverLinkState,
                     settings = values[1] as ReceiverSettings,
                     gatewaySnapshot = values[2] as NetworkGatewaySnapshot,
                     discoveredSenders = discovered,
-                    videoTelemetry = values[4] as VideoTelemetry,
-                    audioTelemetry = values[11] as AudioTelemetry,
-                    carMicTelemetry = extra[0] as CarMicTelemetry,
+                    videoGeometry = values[4] as VideoGeometryState,
                     mediaState = values[5] as ControlPacket.MediaState,
-                    assistantState = extra[1] as ControlPacket.AssistantState,
-                    voiceReplyState = extra[2] as VoiceReplyUiState,
-                    pipState = extra[3] as ControlPacket.PipState,
+                    assistantState = extra.first,
+                    voiceReplyState = extra.second,
+                    pipState = extra.third,
                     dockApps = dockApps,
                     activeNotification = values[7] as ControlPacket.CarNotification?,
                     recentNotifications = recent,
@@ -409,6 +421,7 @@ class ReceiverConnectionManager(context: Context) {
         videoClient.stop()
         videoDecoder.resetStream()
         controlClient.closeCurrent()
+        _linkRttMs.value = null
         _linkState.value = ReceiverLinkState.Idle
         _mediaState.value = ControlPacket.MediaState()
         _assistantState.value = ControlPacket.AssistantState()
@@ -692,7 +705,29 @@ class ReceiverConnectionManager(context: Context) {
     }
 
     fun triggerVoiceAssistant() {
-        if (_assistantState.value.phase.isActive) {
+        val currentPhase = _assistantState.value.phase
+        if (currentPhase == AssistantPhase.LISTENING) {
+            // Second tap while speaking finishes listening immediately & triggers processing!
+            micStartDelayJob?.cancel()
+            carMicStreamer.stop()
+            audioPlayer.setVoiceMuted(false)
+            _assistantState.value = ControlPacket.AssistantState(
+                phase = AssistantPhase.THINKING,
+                subtitle = "Thinking…",
+                carMicInjected = false,
+            )
+            scope.launch {
+                controlClient.send(
+                    ControlPacket.VoiceSessionControl(
+                        mode = VoiceSessionMode.ASSISTANT,
+                        active = false,
+                        targetKey = "",
+                    )
+                )
+            }
+            return
+        }
+        if (currentPhase.isActive) {
             cancelVoiceAssistant()
             return
         }
@@ -1133,6 +1168,9 @@ class ReceiverConnectionManager(context: Context) {
                             onSessionUpdated = { updated ->
                                 _linkState.value = ReceiverLinkState.Connected(updated)
                             },
+                            onHeartbeatRtt = { rtt ->
+                                _linkRttMs.value = rtt
+                            },
                             onMediaState = { media ->
                                 _mediaState.value = media
                             },
@@ -1283,6 +1321,6 @@ class ReceiverConnectionManager(context: Context) {
         private const val MAX_BACKOFF_MS = 3_000L
         private const val MAX_TOUCH_QUEUE_SIZE = 256
         private const val MAX_RECENT_NOTIFICATIONS = 10
-        private const val WAKE_CHIME_MIC_DELAY_MS = 175L
+        private const val WAKE_CHIME_MIC_DELAY_MS = 230L
     }
 }

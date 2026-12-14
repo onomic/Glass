@@ -14,9 +14,14 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -38,11 +43,15 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -59,12 +68,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -115,11 +129,17 @@ class GlassCarHomeActivity : ComponentActivity() {
             val settings by hostManager.preferences.settings.collectAsState()
             var installedApps by remember { mutableStateOf<List<CarAppEntry>>(emptyList()) }
             var showAllApps by rememberSaveable { mutableStateOf(false) }
+            var isSearchOpen by rememberSaveable { mutableStateOf(false) }
+            var searchQuery by rememberSaveable { mutableStateOf("") }
 
             // Never let Back close Car Home onto an empty black virtual display!
             BackHandler(enabled = true) {
-                if (showAllApps) {
-                    showAllApps = false
+                when {
+                    isSearchOpen -> {
+                        searchQuery = ""
+                        isSearchOpen = false
+                    }
+                    showAllApps -> showAllApps = false
                 }
             }
 
@@ -149,8 +169,20 @@ class GlassCarHomeActivity : ComponentActivity() {
                     allApps = installedApps,
                     pinnedPackageSet = effectivePins.toSet(),
                     showAllApps = showAllApps,
+                    isSearchOpen = isSearchOpen,
+                    searchQuery = searchQuery,
                     onToggleAllApps = { showAllApps = it },
-                    onLaunchApp = { entry -> launchAppOnThisDisplay(entry) },
+                    onOpenSearch = { isSearchOpen = true },
+                    onSearchQueryChange = { searchQuery = it },
+                    onCloseSearch = {
+                        searchQuery = ""
+                        isSearchOpen = false
+                    },
+                    onLaunchApp = { entry ->
+                        searchQuery = ""
+                        isSearchOpen = false
+                        launchAppOnThisDisplay(entry)
+                    },
                     onTogglePin = { entry ->
                         hostManager.preferences.togglePinnedPackage(entry.packageName, effectivePins)
                     },
@@ -321,12 +353,19 @@ private fun GlassCarHomeScreen(
     allApps: List<CarAppEntry>,
     pinnedPackageSet: Set<String>,
     showAllApps: Boolean,
+    isSearchOpen: Boolean,
+    searchQuery: String,
     onToggleAllApps: (Boolean) -> Unit,
+    onOpenSearch: () -> Unit,
+    onSearchQueryChange: (String) -> Unit,
+    onCloseSearch: () -> Unit,
     onLaunchApp: (CarAppEntry) -> Unit,
     onTogglePin: (CarAppEntry) -> Unit,
 ) {
     var timeText by remember { mutableStateOf(formatTime()) }
     var dateText by remember { mutableStateOf(formatDate()) }
+    val searchFocusRequester = remember { FocusRequester() }
+    val keyboardController = LocalSoftwareKeyboardController.current
 
     LaunchedEffect(Unit) {
         while (true) {
@@ -336,7 +375,26 @@ private fun GlassCarHomeScreen(
         }
     }
 
-    val displayedApps = if (showAllApps) allApps else pinnedApps
+    LaunchedEffect(isSearchOpen) {
+        if (isSearchOpen) {
+            delay(80L)
+            runCatching { searchFocusRequester.requestFocus() }
+            keyboardController?.show()
+        } else {
+            keyboardController?.hide()
+        }
+    }
+
+    val trimmedQuery = searchQuery.trim()
+    val displayedApps = remember(isSearchOpen, trimmedQuery, showAllApps, allApps, pinnedApps) {
+        if (isSearchOpen) {
+            filterAndRankApps(allApps, trimmedQuery)
+        } else if (showAllApps) {
+            allApps
+        } else {
+            pinnedApps
+        }
+    }
 
     BoxWithConstraints(
         modifier = Modifier
@@ -372,49 +430,165 @@ private fun GlassCarHomeScreen(
                 .fillMaxSize()
                 .padding(horizontal = hPad, vertical = vPad),
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Column {
-                    Text(
-                        text = timeText,
-                        style = MaterialTheme.typography.displaySmall.copy(
-                            fontSize = if (isCompactPane) 28.sp else 36.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            fontFeatureSettings = "tnum",
-                            letterSpacing = (-1.0).sp,
-                        ),
-                        color = CompanionColors.TextPrimary,
-                    )
-                    Text(
-                        text = dateText,
-                        style = if (isCompactPane) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodyLarge,
-                        color = CompanionColors.TextSecondary,
-                    )
-                }
+            AnimatedContent(
+                targetState = isSearchOpen,
+                transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(120)) },
+                label = "car_home_header",
+            ) { searching ->
+                if (!searching) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column {
+                            Text(
+                                text = timeText,
+                                style = MaterialTheme.typography.displaySmall.copy(
+                                    fontSize = if (isCompactPane) 28.sp else 36.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontFeatureSettings = "tnum",
+                                    letterSpacing = (-1.0).sp,
+                                ),
+                                color = CompanionColors.TextPrimary,
+                            )
+                            Text(
+                                text = dateText,
+                                style = if (isCompactPane) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodyLarge,
+                                color = CompanionColors.TextSecondary,
+                            )
+                        }
 
-                Row(
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .background(CompanionColors.CardTop.copy(alpha = 0.9f))
-                        .border(1.dp, CompanionColors.Hairline, CircleShape)
-                        .padding(3.dp),
-                    horizontalArrangement = Arrangement.spacedBy(3.dp),
-                ) {
-                    CarHomeTabPill(
-                        label = "Drive",
-                        compact = isCompactPane,
-                        selected = !showAllApps,
-                        onClick = { onToggleAllApps(false) },
-                    )
-                    CarHomeTabPill(
-                        label = if (isCompactPane) "All" else "All Apps",
-                        compact = isCompactPane,
-                        selected = showAllApps,
-                        onClick = { onToggleAllApps(true) },
-                    )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            // Calm frosted Magnifying Glass button — 1 tap to search all installed apps
+                            Surface(
+                                modifier = Modifier.size(if (isCompactPane) 40.dp else 44.dp),
+                                shape = CircleShape,
+                                color = CompanionColors.CardTop.copy(alpha = 0.92f),
+                                border = BorderStroke(1.dp, CompanionColors.Hairline),
+                                onClick = onOpenSearch,
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = CompanionIcons.Search,
+                                        contentDescription = "Search apps",
+                                        tint = CompanionColors.TextPrimary,
+                                        modifier = Modifier.size(if (isCompactPane) 18.dp else 20.dp),
+                                    )
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(CompanionColors.CardTop.copy(alpha = 0.9f))
+                                    .border(1.dp, CompanionColors.Hairline, CircleShape)
+                                    .padding(3.dp),
+                                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                            ) {
+                                CarHomeTabPill(
+                                    label = "Drive",
+                                    compact = isCompactPane,
+                                    selected = !showAllApps,
+                                    onClick = { onToggleAllApps(false) },
+                                )
+                                CarHomeTabPill(
+                                    label = if (isCompactPane) "All" else "All Apps",
+                                    compact = isCompactPane,
+                                    selected = showAllApps,
+                                    onClick = { onToggleAllApps(true) },
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    // Clean, generous automotive search bar with instant clear/exit
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(54.dp),
+                        shape = RoundedCornerShape(18.dp),
+                        color = CompanionColors.CardTop,
+                        border = BorderStroke(1.5.dp, CompanionColors.Accent.copy(alpha = 0.72f)),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(start = 16.dp, end = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                imageVector = CompanionIcons.Search,
+                                contentDescription = null,
+                                tint = CompanionColors.Accent,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Spacer(Modifier.width(12.dp))
+                            Box(
+                                modifier = Modifier.weight(1f),
+                                contentAlignment = Alignment.CenterStart,
+                            ) {
+                                if (searchQuery.isEmpty()) {
+                                    Text(
+                                        text = "Search all apps…",
+                                        style = MaterialTheme.typography.titleMedium.copy(fontSize = 16.sp),
+                                        color = CompanionColors.TextTertiary,
+                                        maxLines = 1,
+                                    )
+                                }
+                                BasicTextField(
+                                    value = searchQuery,
+                                    onValueChange = onSearchQueryChange,
+                                    singleLine = true,
+                                    textStyle = MaterialTheme.typography.titleMedium.copy(
+                                        fontSize = 16.sp,
+                                        color = CompanionColors.TextPrimary,
+                                    ),
+                                    cursorBrush = SolidColor(CompanionColors.Accent),
+                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                                    keyboardActions = KeyboardActions(
+                                        onSearch = {
+                                            if (displayedApps.size == 1) {
+                                                keyboardController?.hide()
+                                                onLaunchApp(displayedApps.first())
+                                            } else {
+                                                keyboardController?.hide()
+                                            }
+                                        },
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .focusRequester(searchFocusRequester),
+                                )
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Surface(
+                                modifier = Modifier.size(38.dp),
+                                shape = CircleShape,
+                                color = Color.White.copy(alpha = 0.08f),
+                                onClick = {
+                                    if (searchQuery.isNotEmpty()) {
+                                        onSearchQueryChange("")
+                                    } else {
+                                        keyboardController?.hide()
+                                        onCloseSearch()
+                                    }
+                                },
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = CompanionIcons.Close,
+                                        contentDescription = if (searchQuery.isNotEmpty()) "Clear search" else "Close search",
+                                        tint = CompanionColors.TextPrimary,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -425,14 +599,25 @@ private fun GlassCarHomeScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
+                val sectionLabel = when {
+                    isSearchOpen && trimmedQuery.isNotEmpty() ->
+                        if (displayedApps.size == 1) "1 MATCH" else "${displayedApps.size} MATCHES"
+                    isSearchOpen -> "ALL APPS (${allApps.size})"
+                    showAllApps -> "ALL APPS (${allApps.size})"
+                    else -> "FAVORITES"
+                }
                 Text(
-                    text = if (showAllApps) "ALL APPS (${allApps.size})" else "FAVORITES",
+                    text = sectionLabel,
                     style = MaterialTheme.typography.labelMedium,
-                    color = CompanionColors.TextTertiary,
+                    color = if (isSearchOpen && trimmedQuery.isNotEmpty()) CompanionColors.Accent else CompanionColors.TextTertiary,
                 )
                 if (!isCompactPane) {
                     Text(
-                        text = if (showAllApps) "Hold any app to pin" else "Hold to unpin",
+                        text = when {
+                            isSearchOpen -> "Tap to open · Hold to pin"
+                            showAllApps -> "Hold any app to pin"
+                            else -> "Hold to unpin"
+                        },
                         style = MaterialTheme.typography.labelMedium,
                         color = CompanionColors.TextTertiary,
                     )
@@ -441,27 +626,57 @@ private fun GlassCarHomeScreen(
 
             Spacer(Modifier.height(12.dp))
 
-            LazyVerticalGrid(
-                columns = GridCells.Fixed(columns),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-                contentPadding = PaddingValues(bottom = 16.dp),
-                horizontalArrangement = Arrangement.spacedBy(if (isCompactPane) 10.dp else 14.dp),
-                verticalArrangement = Arrangement.spacedBy(if (isCompactPane) 10.dp else 14.dp),
-            ) {
-                items(
-                    items = displayedApps,
-                    key = { it.packageName },
-                ) { app ->
-                    CarAppTile(
-                        app = app,
-                        compact = isCompactPane,
-                        isPinned = app.packageName in pinnedPackageSet,
-                        showPinBadge = showAllApps,
-                        onClick = { onLaunchApp(app) },
-                        onLongClick = { onTogglePin(app) },
-                    )
+            if (isSearchOpen && displayedApps.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = CompanionIcons.Search,
+                            contentDescription = null,
+                            tint = CompanionColors.TextTertiary,
+                            modifier = Modifier.size(34.dp),
+                        )
+                        Text(
+                            text = "No apps matching \"$trimmedQuery\"",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = CompanionColors.TextSecondary,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
+                }
+            } else {
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(columns),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    contentPadding = PaddingValues(bottom = 16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(if (isCompactPane) 10.dp else 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(if (isCompactPane) 10.dp else 14.dp),
+                ) {
+                    items(
+                        items = displayedApps,
+                        key = { it.packageName },
+                    ) { app ->
+                        CarAppTile(
+                            app = app,
+                            compact = isCompactPane,
+                            isPinned = app.packageName in pinnedPackageSet,
+                            showPinBadge = showAllApps || isSearchOpen,
+                            onClick = {
+                                keyboardController?.hide()
+                                onLaunchApp(app)
+                            },
+                            onLongClick = { onTogglePin(app) },
+                        )
+                    }
                 }
             }
         }
@@ -593,6 +808,26 @@ private fun CarAppTile(
             )
         }
     }
+}
+
+private fun filterAndRankApps(allApps: List<CarAppEntry>, rawQuery: String): List<CarAppEntry> {
+    val q = rawQuery.trim().lowercase(Locale.getDefault())
+    if (q.isEmpty()) return allApps
+    return allApps
+        .mapNotNull { entry ->
+            val labelLower = entry.label.lowercase(Locale.getDefault())
+            val rank = when {
+                labelLower == q -> 0
+                labelLower.startsWith(q) -> 1
+                labelLower.split(' ', '-', '_').any { it.startsWith(q) } -> 2
+                labelLower.contains(q) -> 3
+                entry.packageName.lowercase(Locale.getDefault()).contains(q) -> 4
+                else -> return@mapNotNull null
+            }
+            rank to entry
+        }
+        .sortedWith(compareBy<Pair<Int, CarAppEntry>> { it.first }.thenBy { it.second.label.lowercase(Locale.getDefault()) })
+        .map { it.second }
 }
 
 private fun formatTime(): String =

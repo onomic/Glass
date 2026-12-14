@@ -171,6 +171,7 @@ class ControlServer(
 
         socket.tcpNoDelay = true
         socket.keepAlive = true
+        runCatching { socket.trafficClass = 0xB8 } // DSCP EF: prioritize control, touch & heartbeats
         socket.soTimeout = GlassConstants.HEARTBEAT_TIMEOUT_MS.toInt()
 
         val peerIp = socket.inetAddress?.hostAddress ?: "Unknown"

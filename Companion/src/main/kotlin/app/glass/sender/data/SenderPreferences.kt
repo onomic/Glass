@@ -25,6 +25,7 @@ data class SenderSettings(
     val carDisplayDpi: Int = GlassConstants.DEFAULT_CAR_DISPLAY_DPI,
     val pinnedPackages: List<String> = emptyList(),
     val hasCustomizedPins: Boolean = false,
+    val geminiApiKey: String = "",
 )
 
 class SenderPreferences(context: Context) {
@@ -81,6 +82,12 @@ class SenderPreferences(context: Context) {
         setPinnedPackages(updated)
     }
 
+    fun setGeminiApiKey(apiKey: String) {
+        val cleaned = apiKey.trim()
+        prefs.edit().putString(KEY_GEMINI_API_KEY, cleaned).apply()
+        _settings.value = _settings.value.copy(geminiApiKey = cleaned)
+    }
+
     private fun load(): SenderSettings {
         val modeName = prefs.getString(KEY_DISPLAY_MODE, DisplayMode.CAR_DISPLAY.name)
         val mode = DisplayMode.entries.firstOrNull { it.name == modeName } ?: DisplayMode.CAR_DISPLAY
@@ -94,6 +101,7 @@ class SenderPreferences(context: Context) {
             carDisplayDpi = prefs.getInt(KEY_CAR_DPI, GlassConstants.DEFAULT_CAR_DISPLAY_DPI),
             pinnedPackages = pins,
             hasCustomizedPins = prefs.getBoolean(KEY_HAS_CUSTOM_PINS, false),
+            geminiApiKey = prefs.getString(KEY_GEMINI_API_KEY, "").orEmpty().trim(),
         )
     }
 
@@ -106,5 +114,6 @@ class SenderPreferences(context: Context) {
         private const val KEY_CAR_DPI = "car_display_dpi"
         private const val KEY_PINNED_PACKAGES = "pinned_packages"
         private const val KEY_HAS_CUSTOM_PINS = "has_customized_pins"
+        private const val KEY_GEMINI_API_KEY = "gemini_api_key"
     }
 }

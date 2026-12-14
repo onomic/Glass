@@ -3,6 +3,7 @@ package app.glass.receiver.video
 import android.media.MediaCodec
 import android.media.MediaFormat
 import android.os.Build
+import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
@@ -10,6 +11,9 @@ import app.glass.protocol.VideoMeta
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.ArrayDeque
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 data class VideoTelemetry(
     val videoWidth: Int = 0,
@@ -22,18 +26,33 @@ data class VideoTelemetry(
 )
 
 /**
- * Hardware H.264 (video/avc) MediaCodec decoder rendering directly to a SurfaceView Surface.
+ * Hardware H.264 (video/avc) MediaCodec decoder rendering directly to a Surface / TextureView,
+ * decoupled from the TCP socket reader via a dedicated `URGENT_DISPLAY` worker thread.
  *
- * Designed for Unisoc UIS7862 (Android 10/11) resilience:
+ * Designed for Unisoc UIS7862 (Android 10/11) & Pixel Tablet smoothness:
+ * - Decoupled decode queue prevents transient MediaCodec stalls from back-pressuring TCP reads
+ *   and causing Sender queue overflows / periodic YouTube stutter.
  * - Never feeds delta frames before the first IDR keyframe after configure/flush (no green frames).
+ * - Reuses a single `MediaCodec.BufferInfo` (zero per-frame allocations).
  * - Cleanly releases MediaCodec in `detachSurface()` / `onStop()` so SurfaceFlinger BufferQueue never stalls.
- * - Reconfigures seamlessly on mid-session fold/unfold/rotation `VIDEO_META` dimension changes.
- * - Self-heals on transient `CodecException` by recreating the decoder and requesting a fresh IDR.
  */
 class H264SurfaceDecoder(
     private val onRequestKeyframe: () -> Unit,
 ) {
-    private val lock = Any()
+    private data class EncodedFrame(
+        val isKeyFrame: Boolean,
+        val ptsUs: Long,
+        val data: ByteArray,
+    )
+
+    private val codecLock = Any()
+    private val queueLock = ReentrantLock()
+    private val queueNotEmpty = queueLock.newCondition()
+    private val frameQueue = ArrayDeque<EncodedFrame>(MAX_QUEUED_FRAMES + 2)
+
+    @Volatile
+    private var workerRunning = false
+    private var workerThread: Thread? = null
 
     private var activeSurface: Surface? = null
     private var codec: MediaCodec? = null
@@ -48,26 +67,32 @@ class H264SurfaceDecoder(
     private var statsWindowStartMs: Long = SystemClock.elapsedRealtime()
     private var decodedFramesInWindow: Int = 0
     private var receivedBytesInWindow: Long = 0L
+    private val reusableBufferInfo = MediaCodec.BufferInfo()
 
     private val _telemetry = MutableStateFlow(VideoTelemetry())
     val telemetry: StateFlow<VideoTelemetry> = _telemetry.asStateFlow()
 
     fun attachSurface(surface: Surface) {
         var shouldRequestKeyframe = false
-        synchronized(lock) {
+        synchronized(codecLock) {
             if (activeSurface === surface && codec != null) {
+                ensureWorkerStartedLocked()
                 return
             }
+            clearFrameQueue()
             releaseCodecLocked()
             activeSurface = surface
             _telemetry.value = _telemetry.value.copy(surfaceAttached = surface.isValid)
 
-            if (surface.isValid && cachedCsd != null && currentMeta != null) {
-                configureCodecLocked()
-                shouldRequestKeyframe = true
-            } else if (surface.isValid) {
-                awaitingKeyFrame = true
-                shouldRequestKeyframe = true
+            if (surface.isValid) {
+                ensureWorkerStartedLocked()
+                if (cachedCsd != null && currentMeta != null) {
+                    configureCodecLocked()
+                    shouldRequestKeyframe = true
+                } else {
+                    awaitingKeyFrame = true
+                    shouldRequestKeyframe = true
+                }
             }
         }
         if (shouldRequestKeyframe) {
@@ -76,10 +101,12 @@ class H264SurfaceDecoder(
     }
 
     /**
-     * Releases the hardware decoder immediately when SurfaceView is destroyed or Activity stops.
+     * Releases the hardware decoder immediately when Surface is destroyed or Activity stops.
      */
     fun detachSurface() {
-        synchronized(lock) {
+        stopWorker()
+        synchronized(codecLock) {
+            clearFrameQueue()
             releaseCodecLocked()
             activeSurface = null
             awaitingKeyFrame = true
@@ -95,7 +122,8 @@ class H264SurfaceDecoder(
      * Resets stream buffers and telemetry on disconnect or stop without discarding a live Surface.
      */
     fun resetStream() {
-        synchronized(lock) {
+        synchronized(codecLock) {
+            clearFrameQueue()
             releaseCodecLocked()
             cachedCsd = null
             currentMeta = null
@@ -107,10 +135,11 @@ class H264SurfaceDecoder(
     }
 
     /**
-     * Forces a clean flush + keyframe request (used by the Refresh Video button and onStart resume).
+     * Forces a clean flush + keyframe request (used by Refresh Video and onStart resume).
      */
     fun flushAndRequestSync() {
-        synchronized(lock) {
+        synchronized(codecLock) {
+            clearFrameQueue()
             val activeCodec = codec
             if (activeCodec != null) {
                 runCatching { activeCodec.flush() }.onFailure {
@@ -126,7 +155,7 @@ class H264SurfaceDecoder(
     }
 
     fun onVideoMeta(meta: VideoMeta) {
-        synchronized(lock) {
+        synchronized(codecLock) {
             val prev = currentMeta
             currentMeta = meta
             _telemetry.value = _telemetry.value.copy(
@@ -137,6 +166,7 @@ class H264SurfaceDecoder(
 
             if (prev != null && (prev.width != meta.width || prev.height != meta.height)) {
                 Log.i(TAG, "Stream geometry changed ${prev.width}x${prev.height} -> ${meta.width}x${meta.height}")
+                clearFrameQueue()
                 releaseCodecLocked()
                 cachedCsd = null
                 awaitingKeyFrame = true
@@ -149,7 +179,7 @@ class H264SurfaceDecoder(
     fun onCodecConfig(csd: ByteArray) {
         if (csd.isEmpty()) return
         var requestIdr = false
-        synchronized(lock) {
+        synchronized(codecLock) {
             val sameCsd = cachedCsd?.contentEquals(csd) == true
             cachedCsd = csd.copyOf()
 
@@ -159,6 +189,7 @@ class H264SurfaceDecoder(
                 (meta != null && (configuredWidth != meta.width || configuredHeight != meta.height))
 
             if (needsReconfigure && activeSurface?.isValid == true) {
+                clearFrameQueue()
                 releaseCodecLocked()
                 configureCodecLocked()
                 requestIdr = true
@@ -169,12 +200,99 @@ class H264SurfaceDecoder(
         }
     }
 
+    /**
+     * Non-blocking handoff from `VideoClient` TCP reader thread into the dedicated decode thread.
+     */
     fun onEncodedFrame(isKeyFrame: Boolean, ptsUs: Long, data: ByteArray) {
         if (data.isEmpty()) return
+        if (activeSurface == null) return
         var needKeyframe = false
 
-        synchronized(lock) {
-            receivedBytesInWindow += data.size
+        queueLock.withLock {
+            if (isKeyFrame) {
+                // Fresh IDR replaces any older queued backlog immediately for minimum latency
+                frameQueue.clear()
+                frameQueue.addLast(EncodedFrame(true, ptsUs, data))
+                queueNotEmpty.signal()
+            } else {
+                if (frameQueue.size >= MAX_QUEUED_FRAMES) {
+                    // Queue is full: clear stale deltas and await next clean IDR instead of breaking P-chain
+                    frameQueue.clear()
+                    synchronized(codecLock) {
+                        awaitingKeyFrame = true
+                    }
+                    needKeyframe = true
+                } else {
+                    frameQueue.addLast(EncodedFrame(false, ptsUs, data))
+                    queueNotEmpty.signal()
+                }
+            }
+        }
+
+        if (needKeyframe) {
+            requestKeyframeThrottled(force = false)
+        }
+    }
+
+    private fun ensureWorkerStartedLocked() {
+        if (workerRunning && workerThread?.isAlive == true) return
+        workerRunning = true
+        val thread = Thread(
+            { decodeLoop() },
+            "GlassH264Decoder",
+        ).apply {
+            isDaemon = true
+            start()
+        }
+        workerThread = thread
+    }
+
+    private fun stopWorker() {
+        workerRunning = false
+        queueLock.withLock {
+            frameQueue.clear()
+            queueNotEmpty.signalAll()
+        }
+        val thread = workerThread
+        workerThread = null
+        if (thread != null && thread !== Thread.currentThread()) {
+            runCatching { thread.join(350L) }
+        }
+    }
+
+    private fun clearFrameQueue() {
+        queueLock.withLock {
+            frameQueue.clear()
+        }
+    }
+
+    private fun decodeLoop() {
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) }
+        while (workerRunning) {
+            val frame = takeNextFrame() ?: continue
+            processFrame(frame)
+        }
+    }
+
+    private fun takeNextFrame(): EncodedFrame? {
+        queueLock.withLock {
+            while (workerRunning && frameQueue.isEmpty()) {
+                try {
+                    queueNotEmpty.awaitNanos(WAIT_SLICE_NANOS)
+                } catch (_: InterruptedException) {
+                    return null
+                }
+            }
+            if (!workerRunning || frameQueue.isEmpty()) return null
+            return frameQueue.removeFirst()
+        }
+    }
+
+    private fun processFrame(frame: EncodedFrame) {
+        var needKeyframe = false
+
+        synchronized(codecLock) {
+            receivedBytesInWindow += frame.data.size
             val surface = activeSurface
             if (surface == null || !surface.isValid) {
                 return
@@ -194,16 +312,15 @@ class H264SurfaceDecoder(
                 return
             }
 
-            if (awaitingKeyFrame && !isKeyFrame) {
+            if (awaitingKeyFrame && !frame.isKeyFrame) {
                 needKeyframe = true
             } else {
-                if (isKeyFrame) {
+                if (frame.isKeyFrame) {
                     awaitingKeyFrame = false
                 }
-                val flags = if (isKeyFrame) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-                val ok = feedAndDrainLocked(activeCodec, data, ptsUs, flags)
+                val flags = if (frame.isKeyFrame) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                val ok = feedAndDrainLocked(activeCodec, frame.data, frame.ptsUs, flags)
                 if (!ok) {
-                    // Self-heal decoder on CodecException / stalled pipeline
                     releaseCodecLocked()
                     awaitingKeyFrame = true
                     if (cachedCsd != null && activeSurface?.isValid == true) {
@@ -236,7 +353,6 @@ class H264SurfaceDecoder(
             configuredHeight = height
             awaitingKeyFrame = true
 
-            // Immediately submit cached SPS/PPS CSD buffer.
             cachedCsd?.let { csd ->
                 feedCsdBufferLocked(decoder, csd)
             }
@@ -310,17 +426,15 @@ class H264SurfaceDecoder(
                 }
             }
 
-            val info = MediaCodec.BufferInfo()
             while (true) {
-                val outIdx = decoder.dequeueOutputBuffer(info, 0L)
+                val outIdx = decoder.dequeueOutputBuffer(reusableBufferInfo, 0L)
                 when {
                     outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> break
                     outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                        val fmt = decoder.outputFormat
-                        Log.d(TAG, "Decoder output format changed: $fmt")
+                        Log.d(TAG, "Decoder output format changed: ${decoder.outputFormat}")
                     }
                     outIdx >= 0 -> {
-                        val shouldRender = info.size > 0
+                        val shouldRender = reusableBufferInfo.size > 0
                         decoder.releaseOutputBuffer(outIdx, shouldRender)
                         if (shouldRender) {
                             recordRenderedFrameLocked()
@@ -383,9 +497,11 @@ class H264SurfaceDecoder(
         private const val TAG = "GlassH264Decoder"
         private const val DEFAULT_WIDTH = 768
         private const val DEFAULT_HEIGHT = 1280
+        private const val MAX_QUEUED_FRAMES = 8
+        private const val WAIT_SLICE_NANOS = 100_000_000L
         private const val INPUT_TIMEOUT_US = 15_000L
         private const val CSD_INPUT_TIMEOUT_US = 50_000L
         private const val STATS_WINDOW_MS = 1_000L
-        private const val KEYFRAME_REQUEST_COOLDOWN_MS = 1_200L
+        private const val KEYFRAME_REQUEST_COOLDOWN_MS = 1_500L
     }
 }

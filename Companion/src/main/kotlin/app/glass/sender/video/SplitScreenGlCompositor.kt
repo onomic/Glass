@@ -38,10 +38,23 @@ enum class VisualPane {
 class SplitScreenGlCompositor(
     private val encoderSurface: Surface,
     initialSpec: SplitLayoutSpec,
+    initialTargetFps: Int = 30,
 ) {
     private val glThread = HandlerThread("glass-gl-compositor").apply { start() }
     private val glHandler = Handler(glThread.looper)
     private val released = AtomicBoolean(false)
+
+    @Volatile
+    private var targetFps: Int = initialTargetFps.coerceIn(15, 60)
+
+    private var lastSwapTimeNs: Long = 0L
+    private var renderScheduled: Boolean = false
+    private val scheduledRenderRunnable = Runnable {
+        renderScheduled = false
+        if (!released.get()) {
+            renderFrameLocked()
+        }
+    }
 
     private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
     private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
@@ -98,6 +111,10 @@ class SplitScreenGlCompositor(
     fun surfaceForSlot(slot: Int): Surface? =
         if (slot in 0 until SLOT_COUNT) slotSurfaces[slot] else null
 
+    fun setTargetFps(fps: Int) {
+        targetFps = fps.coerceIn(15, 60)
+    }
+
     fun start(): Array<Surface> {
         val latch = CountDownLatch(1)
         var initError: Throwable? = null
@@ -120,7 +137,7 @@ class SplitScreenGlCompositor(
                         setOnFrameAvailableListener({
                             slotDirty[slot] = true
                             slotHasFrame[slot] = true
-                            renderFrameLocked()
+                            schedulePacedRenderLocked()
                         }, glHandler)
                     }
                     slotTextures[slot] = st
@@ -209,6 +226,8 @@ class SplitScreenGlCompositor(
         val latch = CountDownLatch(1)
         glHandler.post {
             try {
+                glHandler.removeCallbacks(scheduledRenderRunnable)
+                renderScheduled = false
                 for (slot in 0 until SLOT_COUNT) {
                     slotTextures[slot]?.setOnFrameAvailableListener(null)
                     runCatching { slotSurfaces[slot]?.release() }
@@ -305,8 +324,32 @@ class SplitScreenGlCompositor(
         }
     }
 
+    /**
+     * Coalesces multi-display `onFrameAvailable` bursts (e.g., 60 Hz Maps + 60 Hz YouTube PiP = 120 Hz)
+     * to the configured [targetFps] so the hardware H.264 encoder is never flooded above its bitrate budget.
+     */
+    private fun schedulePacedRenderLocked() {
+        if (released.get() || renderScheduled) return
+        val nowNs = System.nanoTime()
+        // Allow a 1.5 ms scheduling slack so 30/60 Hz vsync jitter never halves effective frame rate
+        val minIntervalNs = (1_000_000_000L / targetFps.coerceIn(15, 60)) - 1_500_000L
+        val elapsedNs = nowNs - lastSwapTimeNs
+        if (lastSwapTimeNs == 0L || elapsedNs >= minIntervalNs) {
+            renderFrameLocked()
+        } else {
+            val delayMs = ((minIntervalNs - elapsedNs) / 1_000_000L).coerceAtLeast(1L)
+            renderScheduled = true
+            glHandler.postDelayed(scheduledRenderRunnable, delayMs)
+        }
+    }
+
     private fun renderFrameLocked() {
         if (released.get() || eglDisplay == EGL14.EGL_NO_DISPLAY) return
+        if (renderScheduled) {
+            glHandler.removeCallbacks(scheduledRenderRunnable)
+            renderScheduled = false
+        }
+        lastSwapTimeNs = System.nanoTime()
 
         for (slot in 0 until SLOT_COUNT) {
             if (slotDirty[slot]) {

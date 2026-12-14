@@ -338,6 +338,7 @@ class AudioServer(
         runCatching {
             socket.tcpNoDelay = true
             socket.keepAlive = true
+            socket.trafficClass = 0xB8 // DSCP EF: prioritize car audio over bulk video
             socket.sendBufferSize = SEND_BUFFER_BYTES
         }
         activeClientSocket = socket

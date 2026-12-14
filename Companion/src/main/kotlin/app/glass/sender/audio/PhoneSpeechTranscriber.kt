@@ -100,6 +100,23 @@ class PhoneSpeechTranscriber(
             startPipeWriter(pipeWrite, targetKey)
         }
 
+        // Wait briefly for the first live Car Mic PCM chunk from TCP 52704 before launching SpeechRecognizer
+        // so Google's recognizer doesn't immediately time out on an empty pipe during TCP handshake!
+        scope.launch(Dispatchers.IO) {
+            if (usePipe) {
+                var waitedMs = 0L
+                while (active.get() && pcmQueue.isEmpty() && waitedMs < 1_500L) {
+                    delay(40L)
+                    waitedMs += 40L
+                }
+            }
+            if (!active.get()) {
+                runCatching { pipeRead?.close() }
+                return@launch
+            }
+            launchRecognizerOnMain(targetKey, sampleRate, channels, usePipe, pipeRead)
+        }
+
         // Safety cap so a hung recognizer never leaves the driver stuck in Listening
         timeoutJob = scope.launch(Dispatchers.IO) {
             delay(MAX_SESSION_DURATION_MS)
@@ -112,7 +129,16 @@ class PhoneSpeechTranscriber(
                 }
             }
         }
+        return true
+    }
 
+    private fun launchRecognizerOnMain(
+        targetKey: String,
+        sampleRate: Int,
+        channels: Int,
+        usePipe: Boolean,
+        pipeRead: ParcelFileDescriptor?,
+    ) {
         mainHandler.post {
             if (!active.get()) {
                 runCatching { pipeRead?.close() }
@@ -202,7 +228,6 @@ class PhoneSpeechTranscriber(
                 cleanupResources()
             }
         }
-        return true
     }
 
     fun feedPcm(pcm16Le: ByteArray) {

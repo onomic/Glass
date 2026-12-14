@@ -222,6 +222,25 @@ object CompanionIcons {
         }
     }
 
+    val Search: ImageVector by lazy {
+        strokeIcon("Search") {
+            moveTo(10.5f, 3.5f)
+            arcTo(7f, 7f, 0f, true, false, 10.5f, 17.5f)
+            arcTo(7f, 7f, 0f, true, false, 10.5f, 3.5f)
+            moveTo(15.8f, 15.8f)
+            lineTo(20.5f, 20.5f)
+        }
+    }
+
+    val Close: ImageVector by lazy {
+        strokeIcon("Close") {
+            moveTo(6f, 6f)
+            lineTo(18f, 18f)
+            moveTo(18f, 6f)
+            lineTo(6f, 18f)
+        }
+    }
+
     private fun strokeIcon(
         name: String,
         block: PathBuilder.() -> Unit,

@@ -211,6 +211,14 @@ class MainActivity : ComponentActivity() {
                     onSelectCarDpi = { dpi ->
                         hostManager.setCarDisplayDpi(dpi)
                     },
+                    onSaveGeminiApiKey = { key ->
+                        hostManager.setGeminiApiKey(key)
+                    },
+                    onTestGeminiApiKey = { key, onResult ->
+                        hostManager.testGeminiApiKey(key) { ok, msg ->
+                            runOnUiThread { onResult(ok, msg) }
+                        }
+                    },
                     onStartSession = { startSelectedSession(hostState.settings.displayMode) },
                     onStopSession = { stopAllSessions() },
                     onConfigureShizuku = { handleShizukuAction(hostState.shizukuStatus) },

@@ -64,6 +64,9 @@ class VideoServer(
     private var lastOverflowSyncMs: Long = 0L
 
     @Volatile
+    private var awaitingRecoveryKeyFrame: Boolean = false
+
+    @Volatile
     private var serverSocket: ServerSocket? = null
 
     @Volatile
@@ -152,6 +155,7 @@ class VideoServer(
 
                 is VideoPacket.KeyFrame -> {
                     latestKeyFrame = packet
+                    awaitingRecoveryKeyFrame = false
                     if (activeClientSocket == null) return
                     val iter = queue.iterator()
                     while (iter.hasNext()) {
@@ -165,11 +169,17 @@ class VideoServer(
 
                 is VideoPacket.DeltaFrame -> {
                     if (activeClientSocket == null) return
+                    // Never break the H.264 P-frame reference chain by evicting a middle delta frame:
+                    // if we overflowed, drop incoming deltas cleanly until the requested IDR arrives.
+                    if (awaitingRecoveryKeyFrame) {
+                        totalDroppedFrames++
+                        return
+                    }
                     if (queue.size >= MAX_QUEUED_FRAMES) {
-                        val removedOld = removeOldestDeltaLocked()
+                        awaitingRecoveryKeyFrame = true
                         totalDroppedFrames++
                         overflowed = true
-                        if (!removedOld) return
+                        return
                     }
                 }
             }
@@ -189,17 +199,6 @@ class VideoServer(
         }
     }
 
-    private fun removeOldestDeltaLocked(): Boolean {
-        val iter = queue.iterator()
-        while (iter.hasNext()) {
-            if (iter.next() is VideoPacket.DeltaFrame) {
-                iter.remove()
-                return true
-            }
-        }
-        return false
-    }
-
     private fun attachClient(socket: Socket) {
         closeActiveClient()
 
@@ -211,6 +210,7 @@ class VideoServer(
         activeClientSocket = socket
 
         queueLock.withLock {
+            awaitingRecoveryKeyFrame = false
             queue.clear()
             latestMeta?.let { queue.addLast(it) }
             latestCodecConfig?.let { queue.addLast(it) }
@@ -311,9 +311,9 @@ class VideoServer(
 
     companion object {
         private const val TAG = "GlassVideoServer"
-        private const val MAX_QUEUED_FRAMES = 14
-        private const val OVERFLOW_SYNC_COOLDOWN_MS = 600L
-        private const val SEND_BUFFER_BYTES = 512 * 1024
+        private const val MAX_QUEUED_FRAMES = 18
+        private const val OVERFLOW_SYNC_COOLDOWN_MS = 1_500L
+        private const val SEND_BUFFER_BYTES = 768 * 1024
         private const val OUTPUT_STREAM_BUF_BYTES = 64 * 1024
         private const val WAIT_SLICE_NANOS = 250_000_000L
         private const val STATS_WINDOW_MS = 1_000L

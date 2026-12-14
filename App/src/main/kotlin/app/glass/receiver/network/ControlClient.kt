@@ -59,6 +59,7 @@ class ControlClient(
         initialConfig: ControlPacket.SessionConfig,
         onConnected: (ConnectedSessionInfo) -> Unit,
         onSessionUpdated: (ConnectedSessionInfo) -> Unit,
+        onHeartbeatRtt: (Long) -> Unit = {},
         onMediaState: (ControlPacket.MediaState) -> Unit = {},
         onDockApps: (ControlPacket.DockApps) -> Unit = {},
         onCarNotification: (ControlPacket.CarNotification) -> Unit = {},
@@ -72,6 +73,7 @@ class ControlClient(
             socket.connect(InetSocketAddress(hostIp, controlPort), CONNECT_TIMEOUT_MS)
             socket.tcpNoDelay = true
             socket.keepAlive = true
+            runCatching { socket.trafficClass = 0xB8 } // DSCP EF: keep touch & heartbeats ahead of bulk video
             socket.soTimeout = GlassConstants.HEARTBEAT_TIMEOUT_MS.toInt()
 
             activeSocket = socket
@@ -147,11 +149,7 @@ class ControlClient(
 
                             is ControlPacket.HeartbeatPong -> {
                                 val rtt = (now - packet.echoedTimestampMs).coerceIn(0L, 9_999L)
-                                session = session.copy(
-                                    rttMs = rtt,
-                                    heartbeatCount = session.heartbeatCount + 1,
-                                )
-                                onSessionUpdated(session)
+                                onHeartbeatRtt(rtt)
                             }
 
                             is ControlPacket.HeartbeatPing -> {

@@ -16,7 +16,6 @@ import android.media.AudioManager
 import android.media.AudioPlaybackConfiguration
 import android.media.AudioRecord
 import android.media.AudioRecordingConfiguration
-import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.os.Build
 import android.os.IBinder
@@ -33,7 +32,6 @@ import android.view.MotionEvent
 import android.view.Surface
 import androidx.annotation.Keep
 import androidx.annotation.RequiresApi
-import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.lang.reflect.Method
 import java.util.concurrent.atomic.AtomicBoolean
@@ -68,22 +66,15 @@ class GlassShellDisplayService : IGlassShellService.Stub {
     private var audioRecord: AudioRecord? = null
     private var audioPipe: ParcelFileDescriptor? = null
     private var audioThread: Thread? = null
-    private var playbackAudioPolicy: Any? = null
-
-    private val micLock = Any()
-    private val micRunning = AtomicBoolean(false)
-    private var micTrack: AudioTrack? = null
-    private var micPipe: ParcelFileDescriptor? = null
-    private var micThread: Thread? = null
-    private var micAudioPolicy: Any? = null
+    private var callMonitorThread: Thread? = null
+    private val inPhoneCallFlag = AtomicBoolean(false)
 
     private val pipLock = Any()
     private val suppressedPipPackages = LinkedHashSet<String>()
 
     private var linkedClientToken: IBinder? = null
     private val clientDeathRecipient = IBinder.DeathRecipient {
-        Log.w(TAG, "Client process died — releasing all Car VirtualDisplays, audio, mic, and PiP guards")
-        stopMicInjection()
+        Log.w(TAG, "Client process died — releasing all Car VirtualDisplays, audio, and PiP guards")
         stopAudioCapture()
         restoreAllSuppressedPip()
         synchronized(lock) {
@@ -550,8 +541,8 @@ class GlassShellDisplayService : IGlassShellService.Stub {
             return false
         }
 
-        val policyPair = buildCarAudioPolicyRecord(ctx, safeRate, safeChannels)
-        val record = policyPair?.first ?: buildRemoteSubmixRecord(ctx, safeRate, safeChannels)
+        // Proven zero-stutter REMOTE_SUBMIX capture (avoids AudioPolicy loopback A/V clock drift in YouTube)
+        val record = buildRemoteSubmixRecord(ctx, safeRate, safeChannels)
         if (record == null) {
             runCatching { writePipe.close() }
             return false
@@ -559,13 +550,34 @@ class GlassShellDisplayService : IGlassShellService.Stub {
         ensureAssistantAudioAudible()
 
         synchronized(audioLock) {
-            playbackAudioPolicy = policyPair?.second
             audioRecord = record
             audioPipe = writePipe
+            inPhoneCallFlag.set(false)
             audioRunning.set(true)
 
             val chunkBytes = (safeRate / 50) * safeChannels * 2 // 20 ms stereo 16-bit PCM = 3840 bytes @ 48 kHz
             val audioManager = ctx.getSystemService(AudioManager::class.java)
+
+            // Keep AudioManager.mode Binder checks strictly off the real-time audio read thread!
+            val callMonitor = Thread(
+                {
+                    while (audioRunning.get()) {
+                        val mode = runCatching { audioManager?.mode ?: AudioManager.MODE_NORMAL }
+                            .getOrDefault(AudioManager.MODE_NORMAL)
+                        inPhoneCallFlag.set(
+                            mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_RINGTONE,
+                        )
+                        try {
+                            Thread.sleep(CALL_MODE_POLL_MS)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
+                    }
+                },
+                "GlassCallModeMon",
+            ).apply { isDaemon = true }
+            callMonitorThread = callMonitor
+            callMonitor.start()
 
             val worker = Thread(
                 {
@@ -573,28 +585,21 @@ class GlassShellDisplayService : IGlassShellService.Stub {
                     val buffer = ByteArray(chunkBytes)
                     val silenceBuf = ByteArray(chunkBytes)
                     var pausedForCall = false
-                    var lastModeCheckMs = 0L
 
                     try {
                         record.startRecording()
                         FileOutputStream(writePipe.fileDescriptor).use { out ->
                             Log.i(TAG, "REMOTE_SUBMIX capture started (${safeRate}Hz, ${safeChannels}ch, chunk=${chunkBytes}B)")
                             while (audioRunning.get()) {
-                                val now = SystemClock.elapsedRealtime()
-                                if (audioManager != null && (now - lastModeCheckMs) >= CALL_MODE_POLL_MS) {
-                                    lastModeCheckMs = now
-                                    val mode = runCatching { audioManager.mode }.getOrDefault(AudioManager.MODE_NORMAL)
-                                    val inPhoneCall = mode == AudioManager.MODE_IN_CALL ||
-                                        mode == AudioManager.MODE_RINGTONE
-                                    if (inPhoneCall && !pausedForCall) {
-                                        pausedForCall = true
-                                        runCatching { record.stop() }
-                                        Log.i(TAG, "Paused REMOTE_SUBMIX capture during active phone call (mode=$mode)")
-                                    } else if (!inPhoneCall && pausedForCall) {
-                                        pausedForCall = false
-                                        runCatching { record.startRecording() }
-                                        Log.i(TAG, "Resumed REMOTE_SUBMIX capture after phone call")
-                                    }
+                                val inPhoneCall = inPhoneCallFlag.get()
+                                if (inPhoneCall && !pausedForCall) {
+                                    pausedForCall = true
+                                    runCatching { record.stop() }
+                                    Log.i(TAG, "Paused REMOTE_SUBMIX capture during active phone call")
+                                } else if (!inPhoneCall && pausedForCall) {
+                                    pausedForCall = false
+                                    runCatching { record.startRecording() }
+                                    Log.i(TAG, "Resumed REMOTE_SUBMIX capture after phone call")
                                 }
 
                                 if (pausedForCall) {
@@ -621,20 +626,12 @@ class GlassShellDisplayService : IGlassShellService.Stub {
                         runCatching { record.stop() }
                         runCatching { record.release() }
                         runCatching { writePipe.close() }
-                        val policyToUnreg = synchronized(audioLock) {
+                        synchronized(audioLock) {
                             if (audioRecord === record) audioRecord = null
                             if (audioPipe === writePipe) audioPipe = null
                             if (audioThread === Thread.currentThread()) audioThread = null
-                            val p = playbackAudioPolicy
-                            if (p === policyPair?.second) {
-                                playbackAudioPolicy = null
-                                p
-                            } else {
-                                null
-                            }
-                        }
-                        if (policyToUnreg != null) {
-                            unregisterAudioPolicyQuietly(policyToUnreg)
+                            callMonitorThread?.interrupt()
+                            callMonitorThread = null
                         }
                         Log.i(TAG, "Car audio capture stopped")
                     }
@@ -651,27 +648,25 @@ class GlassShellDisplayService : IGlassShellService.Stub {
         val rec: AudioRecord?
         val pipe: ParcelFileDescriptor?
         val thread: Thread?
-        val policy: Any?
+        val mon: Thread?
         synchronized(audioLock) {
             audioRunning.set(false)
             rec = audioRecord
             pipe = audioPipe
             thread = audioThread
-            policy = playbackAudioPolicy
+            mon = callMonitorThread
             audioRecord = null
             audioPipe = null
             audioThread = null
-            playbackAudioPolicy = null
+            callMonitorThread = null
         }
+        runCatching { mon?.interrupt() }
         runCatching { rec?.stop() }
         runCatching { pipe?.close() }
         if (thread != null && thread !== Thread.currentThread()) {
             runCatching { thread.join(300L) }
         }
         runCatching { rec?.release() }
-        if (policy != null) {
-            unregisterAudioPolicyQuietly(policy)
-        }
     }
 
     override fun startMicInjection(
@@ -679,110 +674,12 @@ class GlassShellDisplayService : IGlassShellService.Stub {
         sampleRate: Int,
         channels: Int,
     ): Boolean {
-        if (readPipe == null) {
-            Log.e(TAG, "startMicInjection called with null pipe")
-            return false
-        }
-        stopMicInjection()
-
-        val safeRate = sampleRate.coerceIn(8_000, 48_000)
-        val safeChannels = channels.coerceIn(1, 2)
-        val ctx = shellContext
-        if (ctx == null) {
-            Log.e(TAG, "startMicInjection failed: shellContext unavailable")
-            runCatching { readPipe.close() }
-            return false
-        }
-
-        val injected = buildMicInjectionTrack(ctx, safeRate, safeChannels)
-        if (injected == null) {
-            runCatching { readPipe.close() }
-            return false
-        }
-        val (track, policy) = injected
-
-        synchronized(micLock) {
-            micTrack = track
-            micAudioPolicy = policy
-            micPipe = readPipe
-            micRunning.set(true)
-
-            val chunkBytes = (safeRate / 50) * safeChannels * 2 // 20ms @ 16kHz mono = 640B
-            val worker = Thread(
-                {
-                    runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
-                    val buffer = ByteArray(chunkBytes)
-                    try {
-                        track.play()
-                        FileInputStream(readPipe.fileDescriptor).use { input ->
-                            Log.i(TAG, "Car Mic AudioPolicy injection started (${safeRate}Hz, ${safeChannels}ch)")
-                            while (micRunning.get()) {
-                                val read = input.read(buffer, 0, buffer.size)
-                                if (read <= 0) break
-                                val written = track.write(buffer, 0, read, AudioTrack.WRITE_BLOCKING)
-                                if (written < 0) {
-                                    Log.w(TAG, "Mic injector AudioTrack.write returned $written")
-                                    break
-                                }
-                            }
-                        }
-                    } catch (e: Exception) {
-                        if (micRunning.get()) {
-                            Log.w(TAG, "Car Mic injection loop ended: ${e.message}")
-                        }
-                    } finally {
-                        micRunning.set(false)
-                        runCatching { track.pause() }
-                        runCatching { track.flush() }
-                        runCatching { track.stop() }
-                        runCatching { track.release() }
-                        runCatching { readPipe.close() }
-                        unregisterAudioPolicyQuietly(policy)
-                        synchronized(micLock) {
-                            if (micTrack === track) micTrack = null
-                            if (micAudioPolicy === policy) micAudioPolicy = null
-                            if (micPipe === readPipe) micPipe = null
-                            if (micThread === Thread.currentThread()) micThread = null
-                        }
-                        Log.i(TAG, "Car Mic AudioPolicy injection stopped")
-                    }
-                },
-                "GlassShellMicInject",
-            )
-            micThread = worker
-            worker.start()
-        }
-        return true
+        // Unrooted Android 15/16 restricts MODIFY_AUDIO_ROUTING; Car Mic feeds Glass Voice directly.
+        runCatching { readPipe?.close() }
+        return false
     }
 
-    override fun stopMicInjection() {
-        val track: AudioTrack?
-        val pipe: ParcelFileDescriptor?
-        val thread: Thread?
-        val policy: Any?
-        synchronized(micLock) {
-            micRunning.set(false)
-            track = micTrack
-            pipe = micPipe
-            thread = micThread
-            policy = micAudioPolicy
-            micTrack = null
-            micPipe = null
-            micThread = null
-            micAudioPolicy = null
-        }
-        runCatching { pipe?.close() }
-        runCatching { track?.pause() }
-        runCatching { track?.flush() }
-        runCatching { track?.stop() }
-        if (thread != null && thread !== Thread.currentThread()) {
-            runCatching { thread.join(300L) }
-        }
-        runCatching { track?.release() }
-        if (policy != null) {
-            unregisterAudioPolicyQuietly(policy)
-        }
-    }
+    override fun stopMicInjection() = Unit
 
     @SuppressLint("PrivateApi")
     override fun getAssistantAudioState(): Int {
@@ -851,25 +748,20 @@ class GlassShellDisplayService : IGlassShellService.Stub {
 
     override fun setPipSuppressedForPackages(packages: Array<out String>?, suppress: Boolean): Boolean {
         if (packages.isNullOrEmpty()) return true
+        val cleaned = packages.map { it.trim() }.filter { it.matches(PACKAGE_NAME_REGEX) }.distinct()
+        if (cleaned.isEmpty()) return true
         val mode = if (suppress) "deny" else "allow"
-        var allOk = true
-        for (pkg in packages) {
-            val clean = pkg.trim()
-            if (clean.isEmpty()) continue
-            val ok = runAppOpsPip(clean, mode)
-            if (ok) {
-                synchronized(pipLock) {
-                    if (suppress) {
-                        suppressedPipPackages.add(clean)
-                    } else {
-                        suppressedPipPackages.remove(clean)
-                    }
+        val ok = runAppOpsPipBatch(cleaned, mode)
+        if (ok) {
+            synchronized(pipLock) {
+                if (suppress) {
+                    suppressedPipPackages.addAll(cleaned)
+                } else {
+                    suppressedPipPackages.removeAll(cleaned.toSet())
                 }
-            } else {
-                allOk = false
             }
         }
-        return allOk
+        return ok
     }
 
     @SuppressLint("PrivateApi")
@@ -911,7 +803,6 @@ class GlassShellDisplayService : IGlassShellService.Stub {
     }
 
     override fun destroy() {
-        stopMicInjection()
         stopAudioCapture()
         restoreAllSuppressedPip()
         synchronized(lock) {
@@ -924,215 +815,23 @@ class GlassShellDisplayService : IGlassShellService.Stub {
         exitProcess(0)
     }
 
-    /**
-     * Registers a privileged `AudioPolicy` (`MIX_TYPE_PLAYERS` + `ROUTE_FLAG_LOOP_BACK`) capturing
-     * Media, Navigation Guidance, and Assistant (`USAGE_ASSISTANT`) streams together so Gemini's
-     * spoken voice, Google Maps turn-by-turn, and Spotify ALL stream cleanly to the car speakers.
-     * Falls back seamlessly to standard `REMOTE_SUBMIX` if an OEM restricts `registerAudioPolicy`.
-     */
-    @SuppressLint("PrivateApi", "MissingPermission")
-    private fun buildCarAudioPolicyRecord(
-        baseContext: Context,
-        sampleRate: Int,
-        channels: Int,
-    ): Pair<AudioRecord, Any>? {
-        val wrappedCtx = ShellAudioContext(baseContext)
-        val am = wrappedCtx.getSystemService(AudioManager::class.java) ?: return null
-        return runCatching {
-            val ruleBuilderCls = Class.forName("android.media.audiopolicy.AudioMixingRule\$Builder")
-            val ruleCls = Class.forName("android.media.audiopolicy.AudioMixingRule")
-            val mixBuilderCls = Class.forName("android.media.audiopolicy.AudioMix\$Builder")
-            val mixCls = Class.forName("android.media.audiopolicy.AudioMix")
-            val policyBuilderCls = Class.forName("android.media.audiopolicy.AudioPolicy\$Builder")
-            val policyCls = Class.forName("android.media.audiopolicy.AudioPolicy")
-
-            val ruleBuilder = ruleBuilderCls.getConstructor().newInstance()
-            runCatching {
-                // MIX_ROLE_PLAYERS = 0
-                ruleBuilderCls.getMethod("setTargetMixRole", Int::class.javaPrimitiveType)
-                    .invoke(ruleBuilder, 0)
-            }
-            val addRuleMethod = ruleBuilderCls.getMethod(
-                "addRule",
-                AudioAttributes::class.java,
-                Int::class.javaPrimitiveType,
-            )
-            // RULE_MATCH_ATTRIBUTE_USAGE = 0x1
-            val usages = intArrayOf(
-                AudioAttributes.USAGE_MEDIA,
-                AudioAttributes.USAGE_GAME,
-                AudioAttributes.USAGE_UNKNOWN,
-                AudioAttributes.USAGE_ASSISTANT,
-                AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE,
-                AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY,
-                AudioAttributes.USAGE_ASSISTANCE_SONIFICATION,
-                AudioAttributes.USAGE_NOTIFICATION,
-            )
-            for (u in usages) {
-                val attr = AudioAttributes.Builder().setUsage(u).build()
-                addRuleMethod.invoke(ruleBuilder, attr, RULE_MATCH_ATTRIBUTE_USAGE)
-            }
-            val mixingRule = ruleBuilderCls.getMethod("build").invoke(ruleBuilder)
-
-            // AudioMix framework code expects output channel masks (AOSP b/194910301)
-            val channelMask = if (channels == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
-            val format = AudioFormat.Builder()
-                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                .setSampleRate(sampleRate)
-                .setChannelMask(channelMask)
-                .build()
-
-            val mixBuilder = mixBuilderCls.getConstructor(ruleCls).newInstance(mixingRule)
-            mixBuilderCls.getMethod("setFormat", AudioFormat::class.java).invoke(mixBuilder, format)
-            mixBuilderCls.getMethod("setRouteFlags", Int::class.javaPrimitiveType)
-                .invoke(mixBuilder, ROUTE_FLAG_LOOP_BACK)
-            val audioMix = mixBuilderCls.getMethod("build").invoke(mixBuilder)
-
-            val policyBuilder = policyBuilderCls.getConstructor(Context::class.java).newInstance(wrappedCtx)
-            policyBuilderCls.getMethod("addMix", mixCls).invoke(policyBuilder, audioMix)
-            val policy: Any = policyBuilderCls.getMethod("build").invoke(policyBuilder)
-                ?: throw IllegalStateException("AudioPolicy.build(playback) returned null")
-
-            val registerMethod = AudioManager::class.java.getMethod("registerAudioPolicy", policyCls)
-            val status = registerMethod.invoke(am, policy) as Int
-            if (status != 0) {
-                throw IllegalStateException("registerAudioPolicy(playback) returned $status")
-            }
-
-            val rec = policyCls.getMethod("createAudioRecordSink", mixCls).invoke(policy, audioMix) as? AudioRecord
-            if (rec == null || rec.state != AudioRecord.STATE_INITIALIZED) {
-                runCatching { rec?.release() }
-                unregisterAudioPolicyQuietly(policy)
-                throw IllegalStateException("createAudioRecordSink returned state=${rec?.state}")
-            }
-            Log.i(
-                TAG,
-                "Initialized AudioPolicy car audio capture (Media+Nav+Assistant, ${sampleRate}Hz ${channels}ch)",
-            )
-            rec to policy
-        }.onFailure {
-            Log.w(TAG, "AudioPolicy playback capture unavailable (${it.message}); falling back to REMOTE_SUBMIX")
-        }.getOrNull()
-    }
-
-    /**
-     * Registers an on-demand `AudioPolicy` (`MIX_TYPE_RECORDERS` / `MIX_ROLE_INJECTOR` +
-     * `ROUTE_FLAG_LOOP_BACK`) so PCM streamed from the car head unit's mic is injected cleanly
-     * into `VOICE_RECOGNITION` / `MIC` capture streams (Gemini, Maps voice search, apps).
-     */
-    @SuppressLint("PrivateApi", "MissingPermission")
-    private fun buildMicInjectionTrack(
-        baseContext: Context,
-        sampleRate: Int,
-        channels: Int,
-    ): Pair<AudioTrack, Any>? {
-        val wrappedCtx = ShellAudioContext(baseContext)
-        val am = wrappedCtx.getSystemService(AudioManager::class.java) ?: return null
-        return runCatching {
-            val ruleBuilderCls = Class.forName("android.media.audiopolicy.AudioMixingRule\$Builder")
-            val ruleCls = Class.forName("android.media.audiopolicy.AudioMixingRule")
-            val mixBuilderCls = Class.forName("android.media.audiopolicy.AudioMix\$Builder")
-            val mixCls = Class.forName("android.media.audiopolicy.AudioMix")
-            val policyBuilderCls = Class.forName("android.media.audiopolicy.AudioPolicy\$Builder")
-            val policyCls = Class.forName("android.media.audiopolicy.AudioPolicy")
-
-            val ruleBuilder = ruleBuilderCls.getConstructor().newInstance()
-            runCatching {
-                // MIX_ROLE_INJECTOR = 1 (Android 14+ explicit role)
-                ruleBuilderCls.getMethod("setTargetMixRole", Int::class.javaPrimitiveType)
-                    .invoke(ruleBuilder, 1)
-            }
-            val setInternalCapturePreset = AudioAttributes.Builder::class.java
-                .getMethod("setInternalCapturePreset", Int::class.javaPrimitiveType)
-            val addRuleMethod = ruleBuilderCls.getMethod(
-                "addRule",
-                AudioAttributes::class.java,
-                Int::class.javaPrimitiveType,
-            )
-            val sources = intArrayOf(
-                MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                MediaRecorder.AudioSource.MIC,
-                MediaRecorder.AudioSource.DEFAULT,
-                MediaRecorder.AudioSource.UNPROCESSED,
-            )
-            for (src in sources) {
-                val attrBuilder = AudioAttributes.Builder()
-                setInternalCapturePreset.invoke(attrBuilder, src)
-                val attr = attrBuilder.build()
-                addRuleMethod.invoke(ruleBuilder, attr, RULE_MATCH_ATTRIBUTE_CAPTURE_PRESET)
-            }
-            val mixingRule = ruleBuilderCls.getMethod("build").invoke(ruleBuilder)
-
-            val outMask = if (channels == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
-            val format = AudioFormat.Builder()
-                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                .setSampleRate(sampleRate)
-                .setChannelMask(outMask)
-                .build()
-
-            val mixBuilder = mixBuilderCls.getConstructor(ruleCls).newInstance(mixingRule)
-            mixBuilderCls.getMethod("setFormat", AudioFormat::class.java).invoke(mixBuilder, format)
-            mixBuilderCls.getMethod("setRouteFlags", Int::class.javaPrimitiveType)
-                .invoke(mixBuilder, ROUTE_FLAG_LOOP_BACK)
-            val audioMix = mixBuilderCls.getMethod("build").invoke(mixBuilder)
-
-            val policyBuilder = policyBuilderCls.getConstructor(Context::class.java).newInstance(wrappedCtx)
-            policyBuilderCls.getMethod("addMix", mixCls).invoke(policyBuilder, audioMix)
-            val policy: Any = policyBuilderCls.getMethod("build").invoke(policyBuilder)
-                ?: throw IllegalStateException("AudioPolicy.build(mic) returned null")
-
-            val registerMethod = AudioManager::class.java.getMethod("registerAudioPolicy", policyCls)
-            val status = registerMethod.invoke(am, policy) as Int
-            if (status != 0) {
-                throw IllegalStateException("registerAudioPolicy(mic) returned $status")
-            }
-
-            val track = policyCls.getMethod("createAudioTrackSource", mixCls).invoke(policy, audioMix) as? AudioTrack
-            if (track == null || track.state != AudioTrack.STATE_INITIALIZED) {
-                runCatching { track?.release() }
-                unregisterAudioPolicyQuietly(policy)
-                throw IllegalStateException("createAudioTrackSource returned state=${track?.state}")
-            }
-            Log.i(TAG, "Initialized AudioPolicy Car Mic injector (${sampleRate}Hz ${channels}ch)")
-            track to policy
-        }.onFailure {
-            Log.w(TAG, "AudioPolicy mic injection unavailable on this ROM: ${it.message}")
-        }.getOrNull()
-    }
-
-    @SuppressLint("PrivateApi")
-    private fun unregisterAudioPolicyQuietly(policy: Any) {
-        val ctx = shellContext ?: return
-        val am = ShellAudioContext(ctx).getSystemService(AudioManager::class.java) ?: return
-        runCatching {
-            val policyCls = Class.forName("android.media.audiopolicy.AudioPolicy")
-            val asyncMethod = runCatching {
-                AudioManager::class.java.getMethod("unregisterAudioPolicyAsync", policyCls)
-            }.getOrNull()
-            if (asyncMethod != null) {
-                asyncMethod.invoke(am, policy)
-            } else {
-                AudioManager::class.java.getMethod("unregisterAudioPolicy", policyCls).invoke(am, policy)
-            }
-        }
-    }
-
     private fun restoreAllSuppressedPip() {
         val toRestore = synchronized(pipLock) {
             val copy = suppressedPipPackages.toList()
             suppressedPipPackages.clear()
             copy
         }
-        for (pkg in toRestore) {
-            runAppOpsPip(pkg, "allow")
-        }
         if (toRestore.isNotEmpty()) {
+            runAppOpsPipBatch(toRestore, "allow")
             Log.i(TAG, "Restored system PiP appops for ${toRestore.size} packages")
         }
     }
 
-    private fun runAppOpsPip(packageName: String, mode: String): Boolean = runCatching {
-        val proc = ProcessBuilder("appops", "set", packageName, "PICTURE_IN_PICTURE", mode)
+    private fun runAppOpsPipBatch(packages: List<String>, mode: String): Boolean = runCatching {
+        val script = packages.joinToString("; ") { pkg ->
+            "appops set $pkg PICTURE_IN_PICTURE $mode 2>/dev/null || true"
+        }
+        val proc = ProcessBuilder("sh", "-c", script)
             .redirectErrorStream(true)
             .start()
         proc.waitFor() == 0
@@ -1293,10 +992,7 @@ class GlassShellDisplayService : IGlassShellService.Stub {
         private const val FLAG_TOUCH_FEEDBACK_DISABLED = 1 shl 13
         private const val DISPLAY_IME_POLICY_LOCAL = 0
         private const val TOUCH_WARN_THROTTLE_MS = 1_000L
-        private const val CALL_MODE_POLL_MS = 250L
-        private const val RULE_MATCH_ATTRIBUTE_USAGE = 0x1
-        private const val RULE_MATCH_ATTRIBUTE_CAPTURE_PRESET = 0x2
-        private const val ROUTE_FLAG_LOOP_BACK = 1 shl 1
+        private const val CALL_MODE_POLL_MS = 500L
         private const val AUDIO_SOURCE_HOTWORD = 1999
         private const val STREAM_ASSISTANT_HIDDEN = 11
         private const val PLAYER_STATE_STARTED = 2
@@ -1304,6 +1000,7 @@ class GlassShellDisplayService : IGlassShellService.Stub {
         private const val ASSISTANT_AUDIO_LISTENING = 1
         private const val ASSISTANT_AUDIO_SPEAKING = 3
         private const val GLASS_SENDER_PACKAGE = "app.glass.sender"
+        private val PACKAGE_NAME_REGEX = Regex("^[a-zA-Z0-9._]+$")
         private val ASSISTANT_PACKAGES = setOf(
             "com.google.android.googlequicksearchbox",
             "com.google.android.apps.bard",

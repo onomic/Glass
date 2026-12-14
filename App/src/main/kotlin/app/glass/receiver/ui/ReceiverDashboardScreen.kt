@@ -45,6 +45,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -78,12 +79,15 @@ import app.glass.receiver.network.ReceiverUiState
 import app.glass.receiver.ui.components.GlassPrimaryButton
 import app.glass.receiver.ui.components.GlassStatusPill
 import app.glass.receiver.ui.theme.GlassColors
+import kotlinx.coroutines.flow.StateFlow
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ReceiverDashboardScreen(
     uiState: ReceiverUiState,
+    carMicTelemetryFlow: StateFlow<CarMicTelemetry>,
+    linkRttMsFlow: StateFlow<Long?>,
     swcLearningTarget: SwcLearnTarget?,
     swcLastLearnedSummary: String?,
     onConnectClick: () -> Unit,
@@ -220,6 +224,7 @@ fun ReceiverDashboardScreen(
                     is ReceiverLinkState.Connected -> {
                         ConnectedHeroContent(
                             session = linkState.session,
+                            linkRttMsFlow = linkRttMsFlow,
                             feedbackMessage = uiState.lastFeedbackMessage,
                             onSendNavAction = onSendNavAction,
                             onRequestKeyframe = onRequestKeyframe,
@@ -292,12 +297,17 @@ fun ReceiverDashboardScreen(
         }
 
         // Flagship Automotive Notification Alert Card (visible even before stream starts)
+        val replyMicRms = if (uiState.voiceReplyState.isActive) {
+            carMicTelemetryFlow.collectAsState().value.rmsLevel
+        } else {
+            0f
+        }
         CarNotificationBanner(
             notification = uiState.activeNotification,
             privacyMode = uiState.settings.notificationPrivacyMode,
             durationSec = uiState.settings.notificationDurationSec,
             voiceReplyState = uiState.voiceReplyState,
-            micRmsLevel = uiState.carMicTelemetry.rmsLevel,
+            micRmsLevel = replyMicRms,
             voiceReplyAutoSendSec = uiState.settings.voiceReplyAutoSendSec,
             voiceReplyTtsReadback = uiState.settings.voiceReplyTtsReadback,
             onDismissLocal = onDismissNotificationLocal,
@@ -327,7 +337,8 @@ fun ReceiverDashboardScreen(
             carMicGain = uiState.settings.carMicGain,
             carMicUseVoiceRecSource = uiState.settings.carMicUseVoiceRecSource,
             carMicNoiseFilter = uiState.settings.carMicNoiseFilter,
-            carMicTelemetry = uiState.carMicTelemetry,
+            carMicTelemetryFlow = carMicTelemetryFlow,
+            wifiLinkSummary = uiState.gatewaySnapshot.transportLabel,
             onToggleCarMic = onToggleCarMic,
             onSetCarMicGain = onSetCarMicGain,
             onToggleCarMicVoiceRecSource = onToggleCarMicVoiceRecSource,
@@ -508,10 +519,12 @@ private fun StandbyHeroContent(
 @Composable
 private fun ConnectedHeroContent(
     session: ConnectedSessionInfo,
+    linkRttMsFlow: StateFlow<Long?>,
     feedbackMessage: String?,
     onSendNavAction: (NavAction) -> Unit,
     onRequestKeyframe: () -> Unit,
 ) {
+    val rttMs by linkRttMsFlow.collectAsState()
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -570,7 +583,7 @@ private fun ConnectedHeroContent(
         ) {
             TelemetryBadge(
                 icon = GlassIcons.Bolt,
-                label = session.rttMs?.let { "$it ms ping" } ?: "Measuring…",
+                label = rttMs?.let { "$it ms ping" } ?: "Measuring…",
                 tint = GlassColors.Ready,
             )
             TelemetryBadge(
@@ -826,7 +839,8 @@ internal fun ReceiverSettingsSheet(
     carMicGain: Float,
     carMicUseVoiceRecSource: Boolean,
     carMicNoiseFilter: Boolean,
-    carMicTelemetry: CarMicTelemetry,
+    carMicTelemetryFlow: StateFlow<CarMicTelemetry>,
+    wifiLinkSummary: String = "",
     onToggleCarMic: (Boolean) -> Unit,
     onSetCarMicGain: (Float) -> Unit,
     onToggleCarMicVoiceRecSource: (Boolean) -> Unit,
@@ -1034,7 +1048,8 @@ internal fun ReceiverSettingsSheet(
                         )
                         HorizontalDivider(color = GlassColors.Hairline)
 
-                        // Live 16-segment VU Meter + Cabin Test Buttons
+                        // Live 16-segment VU Meter + Cabin Test Buttons (collects locally!)
+                        val carMicTelemetry by carMicTelemetryFlow.collectAsState()
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1359,13 +1374,33 @@ internal fun ReceiverSettingsSheet(
                 }
             }
 
-            // Video quality cards
+            // Video quality cards + live Wi-Fi Band badge
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    text = "STREAM QUALITY",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = GlassColors.TextTertiary,
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "STREAM QUALITY",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = GlassColors.TextTertiary,
+                    )
+                    if (wifiLinkSummary.isNotBlank()) {
+                        Surface(
+                            shape = CircleShape,
+                            color = GlassColors.AccentSoft,
+                            border = BorderStroke(1.dp, GlassColors.Accent.copy(alpha = 0.45f)),
+                        ) {
+                            Text(
+                                text = wifiLinkSummary,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = GlassColors.Accent,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+                }
                 QualityPreset.entries.forEach { preset ->
                     val selected = preset == selectedPreset
                     Surface(

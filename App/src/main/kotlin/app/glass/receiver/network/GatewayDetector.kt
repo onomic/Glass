@@ -15,6 +15,8 @@ data class NetworkGatewaySnapshot(
     val gatewayIp: String? = null,
     val localIp: String? = null,
     val transportLabel: String = "No network",
+    val wifiBandLabel: String = "",
+    val wifiLinkMbps: Int = 0,
     val broadcastAddresses: List<InetAddress> = emptyList(),
 )
 
@@ -60,15 +62,21 @@ class GatewayDetector(context: Context) {
                 val gatewayIp = extractDefaultIpv4Gateway(lp)
                 val localIp = extractLocalIpv4(lp)
                 if (gatewayIp != null || localIp != null) {
+                    val isWifi = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+                    val (bandLabel, linkMbps) = if (isWifi) readWifiBandAndSpeed() else ("" to 0)
                     val label = when {
                         caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true -> "USB Tethering"
-                        caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true -> "Hotspot / Wi-Fi"
+                        isWifi && bandLabel.isNotEmpty() && linkMbps > 0 -> "Wi-Fi · $bandLabel (${linkMbps} Mbps)"
+                        isWifi && bandLabel.isNotEmpty() -> "Wi-Fi · $bandLabel"
+                        isWifi -> "Hotspot / Wi-Fi"
                         else -> "Local Network"
                     }
                     return NetworkGatewaySnapshot(
                         gatewayIp = gatewayIp ?: fallbackWifiDhcpGateway(),
                         localIp = localIp,
                         transportLabel = label,
+                        wifiBandLabel = bandLabel,
+                        wifiLinkMbps = linkMbps,
                         broadcastAddresses = broadcasts,
                     )
                 }
@@ -133,6 +141,20 @@ class GatewayDetector(context: Context) {
             }
         }
         return null
+    }
+
+    @Suppress("DEPRECATION")
+    private fun readWifiBandAndSpeed(): Pair<String, Int> {
+        val info = runCatching { wifiManager?.connectionInfo }.getOrNull() ?: return "" to 0
+        val freq = runCatching { info.frequency }.getOrDefault(0)
+        val linkSpeed = runCatching { info.linkSpeed }.getOrDefault(0).coerceAtLeast(0)
+        val band = when {
+            freq in 2400..2500 -> "2.4 GHz"
+            freq in 4900..5900 -> "5 GHz"
+            freq in 5925..7125 -> "6 GHz"
+            else -> ""
+        }
+        return band to linkSpeed
     }
 
     @Suppress("DEPRECATION")

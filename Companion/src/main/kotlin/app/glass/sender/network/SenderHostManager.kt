@@ -18,6 +18,7 @@ import app.glass.protocol.VideoPacket
 import app.glass.sender.audio.AudioServer
 import app.glass.sender.audio.AudioServerStats
 import app.glass.sender.audio.CarMicServer
+import app.glass.sender.audio.GeminiVoiceClient
 import app.glass.sender.audio.VoiceAssistantCoordinator
 import app.glass.sender.carhome.GlassCarDisplayService
 import app.glass.sender.data.DisplayMode
@@ -128,6 +129,22 @@ class SenderHostManager(context: Context) {
             shizukuController = shizukuController,
             mediaDockBridge = mediaDockBridge,
             carMicServer = carMicServer,
+            apiKeyProvider = { preferences.settings.value.geminiApiKey },
+            primaryDisplayIdProvider = { mirrorSession?.primaryCarDisplayId() ?: -1 },
+            onLaunchApp = { pane, pkg ->
+                mirrorSession?.launchPackageInPane(pane, pkg)
+            },
+            onApplyLayoutMode = { mode ->
+                val updated = activeLayoutConfig.copy(layoutMode = mode)
+                activeLayoutConfig = updated
+                mirrorSession?.applyLayoutConfig(updated)
+            },
+            onSwapPanes = {
+                mirrorSession?.swapPanes()
+            },
+            onPipCommand = { cmd ->
+                mirrorSession?.handlePipCommand(cmd)
+            },
             sendControlPacket = { packet -> controlServer.sendPacket(packet) },
         )
     }
@@ -406,7 +423,10 @@ class SenderHostManager(context: Context) {
         networkPollJob = scope.launch {
             while (isActive) {
                 delay(NETWORK_POLL_INTERVAL_MS)
-                refreshNetwork()
+                // Skip redundant network interface scans while actively streaming to a connected head unit
+                if (controlServer.state.value !is ControlServerState.Connected) {
+                    refreshNetwork()
+                }
             }
         }
         controlServer.start()
@@ -464,6 +484,20 @@ class SenderHostManager(context: Context) {
     fun setCarDisplayDpi(dpi: Int) {
         preferences.setCarDisplayDpi(dpi)
         mirrorSession?.applyCarDisplayDpi(dpi)
+    }
+
+    fun setGeminiApiKey(apiKey: String) {
+        preferences.setGeminiApiKey(apiKey)
+    }
+
+    fun testGeminiApiKey(apiKey: String, onResult: (Boolean, String) -> Unit) {
+        scope.launch(Dispatchers.IO) {
+            val res = GeminiVoiceClient.testApiKey(apiKey)
+            res.fold(
+                onSuccess = { msg -> onResult(true, msg) },
+                onFailure = { err -> onResult(false, err.message ?: "Connection failed") },
+            )
+        }
     }
 
     fun startCarDisplaySession() {

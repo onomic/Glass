@@ -188,9 +188,12 @@ class MainActivity : ComponentActivity() {
                 if (connected != null && uiState.isVideoStreaming) {
                     ReceiverVideoScreen(
                         session = connected.session,
-                        telemetry = uiState.videoTelemetry,
-                        audioTelemetry = uiState.audioTelemetry,
-                        carMicTelemetry = uiState.carMicTelemetry,
+                        videoGeometry = uiState.videoGeometry,
+                        videoTelemetryFlow = connectionManager.videoTelemetryFlow,
+                        audioTelemetryFlow = connectionManager.audioTelemetryFlow,
+                        carMicTelemetryFlow = connectionManager.carMicTelemetryFlow,
+                        linkRttMsFlow = connectionManager.linkRttMsFlow,
+                        wifiBandLabel = uiState.gatewaySnapshot.wifiBandLabel,
                         showStatsHud = uiState.settings.showStatsHud,
                         taskbarPosition = uiState.settings.taskbarPosition,
                         carLayoutMode = uiState.settings.carLayoutMode,
@@ -329,7 +332,8 @@ class MainActivity : ComponentActivity() {
                             carMicGain = uiState.settings.carMicGain,
                             carMicUseVoiceRecSource = uiState.settings.carMicUseVoiceRecSource,
                             carMicNoiseFilter = uiState.settings.carMicNoiseFilter,
-                            carMicTelemetry = uiState.carMicTelemetry,
+                            carMicTelemetryFlow = connectionManager.carMicTelemetryFlow,
+                            wifiLinkSummary = uiState.gatewaySnapshot.transportLabel,
                             onToggleCarMic = toggleCarMicWithPermission,
                             onSetCarMicGain = { connectionManager.setCarMicGain(it) },
                             onToggleCarMicVoiceRecSource = { connectionManager.setCarMicUseVoiceRecSource(it) },
@@ -377,6 +381,8 @@ class MainActivity : ComponentActivity() {
                 } else {
                     ReceiverDashboardScreen(
                         uiState = uiState,
+                        carMicTelemetryFlow = connectionManager.carMicTelemetryFlow,
+                        linkRttMsFlow = connectionManager.linkRttMsFlow,
                         swcLearningTarget = swcLearningTarget,
                         swcLastLearnedSummary = swcLastLearnedSummary,
                         onConnectClick = { connectionManager.connectNow() },
