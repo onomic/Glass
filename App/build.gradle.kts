@@ -1,9 +1,19 @@
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import java.util.Properties
 
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
 }
+
+val localProps = Properties().apply {
+    val f = rootProject.file("local.properties")
+    if (f.exists()) f.inputStream().use { load(it) }
+}
+
+val releaseStoreFilePath = localProps.getProperty("glass.release.storeFile")
+val hasReleaseKeystore = !releaseStoreFilePath.isNullOrBlank() &&
+    rootProject.file(releaseStoreFilePath).exists()
 
 android {
     namespace = "app.glass.receiver"
@@ -15,8 +25,8 @@ android {
         // whose real underlying SDK is often Android 10 (API 29) even when Settings reports 11+.
         minSdk = 26
         targetSdk = 34
-        versionCode = 4
-        versionName = "0.4.0"
+        versionCode = 12
+        versionName = "0.6.6"
     }
 
     signingConfigs {
@@ -24,11 +34,27 @@ android {
             enableV1Signing = true
             enableV2Signing = true
         }
+        if (hasReleaseKeystore) {
+            create("release") {
+                storeFile = rootProject.file(releaseStoreFilePath!!)
+                storePassword = localProps.getProperty("glass.release.storePassword")
+                keyAlias = localProps.getProperty("glass.release.keyAlias")
+                keyPassword = localProps.getProperty("glass.release.keyPassword")
+                enableV1Signing = true
+                enableV2Signing = true
+            }
+        }
     }
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            signingConfig = if (hasReleaseKeystore) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",

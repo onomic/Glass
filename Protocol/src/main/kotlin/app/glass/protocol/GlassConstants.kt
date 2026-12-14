@@ -19,22 +19,32 @@ object GlassConstants {
     const val CONTROL_HEADER_SIZE: Int = 5
 
     const val MAX_VIDEO_PAYLOAD_BYTES: Int = 8 * 1024 * 1024 // 8 MB safety cap
-    const val MAX_CONTROL_PAYLOAD_BYTES: Int = 4 * 1024       // 4 KB safety cap
+    const val MAX_CONTROL_PAYLOAD_BYTES: Int = 128 * 1024    // 128 KB cap (album art + dock icons + future alerts)
     const val MAX_DISCOVERY_PACKET_BYTES: Int = 512
     const val MAX_DEVICE_NAME_BYTES: Int = 128
+    const val MAX_MEDIA_TEXT_BYTES: Int = 256
+    const val MAX_MEDIA_ARTWORK_BYTES: Int = 48 * 1024
+    const val MAX_DOCK_APPS: Int = 4
+    const val MAX_DOCK_ICON_BYTES: Int = 16 * 1024
+    const val MAX_NOTIFICATION_TEXT_BYTES: Int = 512
+    const val MAX_NOTIFICATION_ICON_BYTES: Int = 24 * 1024
+    const val MAX_SMART_REPLIES: Int = 4
 
     const val HEARTBEAT_INTERVAL_MS: Long = 2_000L
     const val HEARTBEAT_TIMEOUT_MS: Long = 5_000L
-    const val TOUCH_MOVE_THROTTLE_MS: Long = 16L // ~60 Hz
+    const val TOUCH_MOVE_THROTTLE_MS: Long = 8L // ~120 Hz for fluid fling & scroll tracking
 
     const val DEFAULT_CAR_VIEWPORT_WIDTH: Int = 768
     const val DEFAULT_CAR_VIEWPORT_HEIGHT: Int = 820
     const val DEFAULT_CAR_DISPLAY_DPI: Int = 220
+    const val DEFAULT_CAR_CARD_INSET_PX: Int = 8
+    const val DEFAULT_SPLIT_GUTTER_PX: Int = 12
+    const val DEFAULT_CARD_CORNER_RADIUS_PX: Int = 22
 }
 
 /**
- * Shared automotive video presets optimized for the FYT UIS7862 hardware H.264 decoder
- * (max 768px width, even-aligned macroblock dimensions).
+ * Shared automotive video presets tuned for local phone hotspot bandwidth and the
+ * FYT UIS7862 hardware H.264 decoder (max 768px width, even-aligned macroblock dimensions).
  */
 enum class QualityPreset(
     val displayName: String,
@@ -46,27 +56,27 @@ enum class QualityPreset(
 ) {
     SMOOTH(
         displayName = "Smooth",
-        subtitle = "540p · 30 fps · Low bandwidth",
+        subtitle = "540p · 30 fps · 3 Mbps",
         maxWidth = 540,
         maxHeight = 960,
         targetFps = 30,
-        bitrateBps = 2_200_000,
+        bitrateBps = 3_000_000,
     ),
     BALANCED(
         displayName = "Balanced",
-        subtitle = "720p · 30 fps · Recommended",
+        subtitle = "768p · 30 fps · 6 Mbps · Recommended",
         maxWidth = 768,
         maxHeight = 1280,
         targetFps = 30,
-        bitrateBps = 3_500_000,
+        bitrateBps = 6_000_000,
     ),
     SHARP(
         displayName = "Sharp",
-        subtitle = "768p · 60 fps · High clarity",
+        subtitle = "768p · 60 fps · 9 Mbps · Ultra crisp",
         maxWidth = 768,
         maxHeight = 1440,
         targetFps = 60,
-        bitrateBps = 5_500_000,
+        bitrateBps = 9_000_000,
     );
 
     fun toSessionConfig(): ControlPacket.SessionConfig = ControlPacket.SessionConfig(

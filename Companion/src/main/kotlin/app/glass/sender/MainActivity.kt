@@ -24,6 +24,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -41,6 +42,7 @@ import app.glass.sender.ui.SenderDashboardScreen
 import app.glass.sender.ui.SenderReadinessState
 import app.glass.sender.ui.theme.GlassSenderTheme
 import app.glass.sender.video.GlassMirrorService
+import kotlinx.coroutines.delay
 
 class MainActivity : ComponentActivity() {
 
@@ -55,7 +57,6 @@ class MainActivity : ComponentActivity() {
             onPermissionUpdated?.invoke()
         }
 
-    // Fresh per-session MediaProjection consent for Phone Mirror Mode (Android 14-16 compliant).
     private val mediaProjectionLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
             val data = result.data
@@ -77,16 +78,19 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val serviceConnected by GlassAccessibilityService.isConnected.collectAsState()
+            val notifListenerConnected by app.glass.sender.media.GlassNotificationListenerService.isConnected.collectAsState()
             val hostState by hostManager.uiState.collectAsState()
             var readiness by remember { mutableStateOf(queryReadiness()) }
             var blackoutActive by rememberSaveable { mutableStateOf(false) }
+            var autoBlackoutDismissedForSession by rememberSaveable { mutableStateOf(false) }
+            var blackoutCountdownSec by remember { mutableIntStateOf(0) }
             val lifecycleOwner = LocalLifecycleOwner.current
 
-            // Keep screen awake ONLY in Phone Mirror Mode or when Dash Blackout is active.
-            // In Car Display Mode, your phone screen can stay completely off!
-            val keepScreenOn = blackoutActive ||
-                (hostState.streamState == StreamState.STREAMING && hostState.activeSessionMode == DisplayMode.PHONE_MIRROR)
+            val isStreaming = hostState.streamState == StreamState.STREAMING
 
+            // CRITICAL Android 15/16 fix: keep OS awake during BOTH Car Display and Mirror sessions
+            // so Android 16 DisplayManager never sleeps and blanks out the virtual display stream.
+            val keepScreenOn = isStreaming || blackoutActive
             LaunchedEffect(keepScreenOn, blackoutActive) {
                 if (keepScreenOn) {
                     window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -94,8 +98,43 @@ class MainActivity : ComponentActivity() {
                     window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 }
                 val attrs = window.attributes
-                attrs.screenBrightness = if (blackoutActive) 0.01f else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                attrs.screenBrightness = if (blackoutActive) {
+                    0.01f
+                } else {
+                    WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                }
                 window.attributes = attrs
+            }
+
+            // Reset session blackout dismissal when stream stops
+            LaunchedEffect(isStreaming) {
+                if (!isStreaming) {
+                    autoBlackoutDismissedForSession = false
+                    blackoutCountdownSec = 0
+                    if (blackoutActive) {
+                        blackoutActive = false
+                    }
+                }
+            }
+
+            // Optional Auto Dash Blackout (10s after Car Display starts, saves AMOLED battery & prevents glare)
+            val shouldAutoBlackout = isStreaming &&
+                hostState.activeSessionMode == DisplayMode.CAR_DISPLAY &&
+                hostState.settings.autoDashBlackout &&
+                !blackoutActive &&
+                !autoBlackoutDismissedForSession
+
+            LaunchedEffect(shouldAutoBlackout) {
+                if (!shouldAutoBlackout) {
+                    blackoutCountdownSec = 0
+                    return@LaunchedEffect
+                }
+                for (sec in AUTO_BLACKOUT_DELAY_SEC downTo 1) {
+                    blackoutCountdownSec = sec
+                    delay(1_000L)
+                }
+                blackoutCountdownSec = 0
+                blackoutActive = true
             }
 
             DisposableEffect(lifecycleOwner) {
@@ -103,6 +142,7 @@ class MainActivity : ComponentActivity() {
                     readiness = queryReadiness()
                     hostManager.refreshNetwork()
                     hostManager.shizukuController.refreshStatus()
+                    hostManager.mediaDockBridge.rebindActiveSessions()
                 }
                 onPermissionUpdated = refresh
                 val observer = LifecycleEventObserver { _, event ->
@@ -119,6 +159,7 @@ class MainActivity : ComponentActivity() {
 
             val effectiveReadiness = readiness.copy(
                 accessibilityEnabled = serviceConnected || readiness.accessibilityEnabled,
+                notificationListenerEnabled = notifListenerConnected || readiness.notificationListenerEnabled,
                 networkAvailable = hostState.networkSnapshot.hasLocalNetwork,
                 networkLabel = hostState.networkSnapshot.summaryLabel,
             )
@@ -128,12 +169,28 @@ class MainActivity : ComponentActivity() {
                     readiness = effectiveReadiness,
                     hostState = hostState,
                     blackoutActive = blackoutActive,
-                    onBlackoutChange = { blackoutActive = it },
+                    blackoutCountdownSec = blackoutCountdownSec,
+                    onBlackoutChange = { active ->
+                        blackoutActive = active
+                        if (!active) {
+                            autoBlackoutDismissedForSession = true
+                        }
+                    },
+                    onCancelAutoBlackout = {
+                        autoBlackoutDismissedForSession = true
+                        blackoutCountdownSec = 0
+                    },
                     onSelectDisplayMode = { mode ->
                         hostManager.setDisplayMode(mode)
                     },
                     onToggleAutoStart = { enabled ->
                         hostManager.setAutoStartOnConnect(enabled)
+                    },
+                    onToggleAutoBlackout = { enabled ->
+                        hostManager.setAutoDashBlackout(enabled)
+                        if (enabled) {
+                            autoBlackoutDismissedForSession = false
+                        }
                     },
                     onSelectCarDpi = { dpi ->
                         hostManager.setCarDisplayDpi(dpi)
@@ -143,6 +200,9 @@ class MainActivity : ComponentActivity() {
                     onConfigureShizuku = { handleShizukuAction(hostState.shizukuStatus) },
                     onOpenAccessibilitySettings = {
                         startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                    },
+                    onOpenNotificationListenerSettings = {
+                        startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
                     },
                     onRequestNotifications = {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -197,7 +257,7 @@ class MainActivity : ComponentActivity() {
             ShizukuStatus.PERMISSION_REQUIRED -> hostManager.shizukuController.requestPermission()
             ShizukuStatus.NOT_RUNNING, ShizukuStatus.READY, ShizukuStatus.BOUND -> openShizukuApp()
             ShizukuStatus.NOT_INSTALLED -> {
-                Toast.makeText(this, "Install Shizuku for native 768×820 Car Display Mode", Toast.LENGTH_LONG).show()
+                Toast.makeText(this, "Install Shizuku for native Car Display Mode", Toast.LENGTH_LONG).show()
             }
         }
     }
@@ -241,6 +301,7 @@ class MainActivity : ComponentActivity() {
 
         return SenderReadinessState(
             accessibilityEnabled = isAccessibilityServiceEnabled(),
+            notificationListenerEnabled = hostManager.mediaDockBridge.isNotificationAccessEnabled(),
             notificationsGranted = notificationsGranted,
             batteryUnrestricted = batteryUnrestricted,
         )
@@ -271,5 +332,9 @@ class MainActivity : ComponentActivity() {
             val parsed = ComponentName.unflattenFromString(entry)
             parsed == targetComponent
         }
+    }
+
+    companion object {
+        private const val AUTO_BLACKOUT_DELAY_SEC = 10
     }
 }

@@ -20,6 +20,7 @@ enum class DisplayMode(val title: String, val subtitle: String) {
 data class SenderSettings(
     val displayMode: DisplayMode = DisplayMode.CAR_DISPLAY,
     val autoStartOnConnect: Boolean = false,
+    val autoDashBlackout: Boolean = true,
     val carDisplayDpi: Int = GlassConstants.DEFAULT_CAR_DISPLAY_DPI,
     val pinnedPackages: List<String> = emptyList(),
     val hasCustomizedPins: Boolean = false,
@@ -40,6 +41,11 @@ class SenderPreferences(context: Context) {
     fun setAutoStartOnConnect(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_AUTO_START, enabled).apply()
         _settings.value = _settings.value.copy(autoStartOnConnect = enabled)
+    }
+
+    fun setAutoDashBlackout(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_BLACKOUT, enabled).apply()
+        _settings.value = _settings.value.copy(autoDashBlackout = enabled)
     }
 
     fun setCarDisplayDpi(dpi: Int) {
@@ -77,6 +83,7 @@ class SenderPreferences(context: Context) {
         return SenderSettings(
             displayMode = mode,
             autoStartOnConnect = prefs.getBoolean(KEY_AUTO_START, false),
+            autoDashBlackout = prefs.getBoolean(KEY_AUTO_BLACKOUT, true),
             carDisplayDpi = prefs.getInt(KEY_CAR_DPI, GlassConstants.DEFAULT_CAR_DISPLAY_DPI),
             pinnedPackages = pins,
             hasCustomizedPins = prefs.getBoolean(KEY_HAS_CUSTOM_PINS, false),
@@ -87,6 +94,7 @@ class SenderPreferences(context: Context) {
         private const val PREFS_NAME = "glass_sender_prefs"
         private const val KEY_DISPLAY_MODE = "display_mode"
         private const val KEY_AUTO_START = "auto_start_on_connect"
+        private const val KEY_AUTO_BLACKOUT = "auto_dash_blackout"
         private const val KEY_CAR_DPI = "car_display_dpi"
         private const val KEY_PINNED_PACKAGES = "pinned_packages"
         private const val KEY_HAS_CUSTOM_PINS = "has_customized_pins"

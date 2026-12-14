@@ -5,14 +5,21 @@ import android.net.ConnectivityManager
 import android.os.Build
 import android.util.Log
 import android.view.Surface
+import app.glass.protocol.CarLayoutMode
 import app.glass.protocol.ControlPacket
+import app.glass.protocol.DockAppEntry
 import app.glass.protocol.GlassConstants
+import app.glass.protocol.MediaAction
 import app.glass.protocol.NavAction
+import app.glass.protocol.NotificationActionType
 import app.glass.protocol.QualityPreset
 import app.glass.protocol.StreamState
+import app.glass.protocol.TargetPane
+import app.glass.protocol.TouchAction
 import app.glass.protocol.VideoRect
 import app.glass.receiver.data.ReceiverPreferences
 import app.glass.receiver.data.ReceiverSettings
+import app.glass.receiver.data.TaskbarPosition
 import app.glass.receiver.video.H264SurfaceDecoder
 import app.glass.receiver.video.VideoClient
 import app.glass.receiver.video.VideoTelemetry
@@ -45,6 +52,11 @@ data class ReceiverUiState(
     val gatewaySnapshot: NetworkGatewaySnapshot = NetworkGatewaySnapshot(),
     val discoveredSenders: List<DiscoveredSender> = emptyList(),
     val videoTelemetry: VideoTelemetry = VideoTelemetry(),
+    val mediaState: ControlPacket.MediaState = ControlPacket.MediaState(),
+    val dockApps: List<DockAppEntry> = emptyList(),
+    val activeNotification: ControlPacket.CarNotification? = null,
+    val recentNotifications: List<ControlPacket.CarNotification> = emptyList(),
+    val unreadNotificationCount: Int = 0,
     val lastFeedbackMessage: String? = null,
 ) {
     val isVideoStreaming: Boolean
@@ -72,12 +84,23 @@ class ReceiverConnectionManager(context: Context) {
 
     private val _gatewaySnapshot = MutableStateFlow(gatewayDetector.detect())
     private val _linkState = MutableStateFlow<ReceiverLinkState>(ReceiverLinkState.Idle)
+    private val _mediaState = MutableStateFlow(ControlPacket.MediaState())
+    private val _dockApps = MutableStateFlow<List<DockAppEntry>>(emptyList())
+    private val _activeNotification = MutableStateFlow<ControlPacket.CarNotification?>(null)
+    private val _recentNotifications = MutableStateFlow<List<ControlPacket.CarNotification>>(emptyList())
+    private val _unreadNotificationKeys = MutableStateFlow<Set<String>>(emptySet())
     private val _feedbackMessage = MutableStateFlow<String?>(null)
     private val _uiVisible = MutableStateFlow(true)
 
     @Volatile
     var activeVideoRect: VideoRect? = null
         private set
+
+    @Volatile
+    private var reportedViewportWidth: Int = GlassConstants.DEFAULT_CAR_VIEWPORT_WIDTH
+
+    @Volatile
+    private var reportedViewportHeight: Int = GlassConstants.DEFAULT_CAR_VIEWPORT_HEIGHT
 
     private val discoveryClient = ReceiverDiscoveryClient(
         context = appContext,
@@ -106,11 +129,11 @@ class ReceiverConnectionManager(context: Context) {
     )
     val uiState: StateFlow<ReceiverUiState> = _uiState.asStateFlow()
 
-    // Strict FIFO touch queue so DOWN -> MOVE -> UP packets never reorder across coroutines.
-    private val touchOutboundChannel = Channel<ControlPacket.TouchEvent>(
-        capacity = 128,
-        onBufferOverflow = BufferOverflow.DROP_OLDEST,
-    )
+    // Lossless FIFO touch queue: coalesces queued MOVE events for the same pointerId under
+    // congestion, while NEVER dropping DOWN, UP, or CANCEL packets (prevents phantom fingers).
+    private val touchQueueLock = Any()
+    private val touchQueue = ArrayDeque<ControlPacket.TouchEvent>(64)
+    private val touchWakeChannel = Channel<Unit>(capacity = Channel.CONFLATED)
 
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var connectionLoopJob: Job? = null
@@ -132,16 +155,33 @@ class ReceiverConnectionManager(context: Context) {
                 _gatewaySnapshot,
                 discoveryClient.discoveredSenders,
                 videoDecoder.telemetry,
+                _mediaState,
+                _dockApps,
+                _activeNotification,
+                _recentNotifications,
+                _unreadNotificationKeys,
                 _feedbackMessage,
             ) { values ->
                 @Suppress("UNCHECKED_CAST")
+                val discovered = values[3] as List<DiscoveredSender>
+                @Suppress("UNCHECKED_CAST")
+                val dockApps = values[6] as List<DockAppEntry>
+                @Suppress("UNCHECKED_CAST")
+                val recent = values[8] as List<ControlPacket.CarNotification>
+                @Suppress("UNCHECKED_CAST")
+                val unreadKeys = values[9] as Set<String>
                 ReceiverUiState(
                     linkState = values[0] as ReceiverLinkState,
                     settings = values[1] as ReceiverSettings,
                     gatewaySnapshot = values[2] as NetworkGatewaySnapshot,
-                    discoveredSenders = values[3] as List<DiscoveredSender>,
+                    discoveredSenders = discovered,
                     videoTelemetry = values[4] as VideoTelemetry,
-                    lastFeedbackMessage = values[5] as String?,
+                    mediaState = values[5] as ControlPacket.MediaState,
+                    dockApps = dockApps,
+                    activeNotification = values[7] as ControlPacket.CarNotification?,
+                    recentNotifications = recent,
+                    unreadNotificationCount = recent.count { it.key in unreadKeys },
+                    lastFeedbackMessage = values[10] as String?,
                 )
             }.collect { combined ->
                 _uiState.value = combined
@@ -174,10 +214,15 @@ class ReceiverConnectionManager(context: Context) {
             }
         }
 
-        // Dedicated FIFO writer for outbound touch packets.
+        // Dedicated FIFO writer for outbound touch packets (lossless DOWN/UP/CANCEL).
         scope.launch(Dispatchers.IO) {
-            for (touchPacket in touchOutboundChannel) {
-                controlClient.send(touchPacket)
+            for (_signal in touchWakeChannel) {
+                while (isActive) {
+                    val nextPacket = synchronized(touchQueueLock) {
+                        if (touchQueue.isEmpty()) null else touchQueue.removeFirst()
+                    } ?: break
+                    controlClient.send(nextPacket)
+                }
             }
         }
     }
@@ -273,6 +318,10 @@ class ReceiverConnectionManager(context: Context) {
         videoDecoder.resetStream()
         controlClient.closeCurrent()
         _linkState.value = ReceiverLinkState.Idle
+        _mediaState.value = ControlPacket.MediaState()
+        _activeNotification.value = null
+        _recentNotifications.value = emptyList()
+        _unreadNotificationKeys.value = emptySet()
         _feedbackMessage.value = null
     }
 
@@ -294,6 +343,245 @@ class ReceiverConnectionManager(context: Context) {
         }
     }
 
+    fun setTaskbarPosition(position: TaskbarPosition) {
+        preferences.setTaskbarPosition(position)
+    }
+
+    fun setSwcVoiceKeyCode(keyCode: Int) {
+        preferences.setSwcVoiceKeyCode(keyCode)
+    }
+
+    fun setSwcPlayPauseKeyCode(keyCode: Int) {
+        preferences.setSwcPlayPauseKeyCode(keyCode)
+    }
+
+    fun setSwcForwardSkipKeys(enabled: Boolean) {
+        preferences.setSwcForwardSkipKeys(enabled)
+    }
+
+    fun setShowNotifications(enabled: Boolean) {
+        preferences.setShowNotifications(enabled)
+        if (!enabled) {
+            _activeNotification.value = null
+            _recentNotifications.value = emptyList()
+            _unreadNotificationKeys.value = emptySet()
+        }
+    }
+
+    fun setNotificationPrivacyMode(enabled: Boolean) {
+        preferences.setNotificationPrivacyMode(enabled)
+    }
+
+    fun setNotificationDurationSec(seconds: Int) {
+        preferences.setNotificationDurationSec(seconds)
+    }
+
+    fun markRecentNotificationsRead() {
+        _unreadNotificationKeys.value = emptySet()
+    }
+
+    fun clearAllRecentNotifications(cancelOnPhone: Boolean) {
+        val snapshot = _recentNotifications.value
+        _activeNotification.value = null
+        _recentNotifications.value = emptyList()
+        _unreadNotificationKeys.value = emptySet()
+        if (cancelOnPhone && snapshot.isNotEmpty()) {
+            scope.launch {
+                snapshot.forEach { notif ->
+                    controlClient.send(
+                        ControlPacket.NotificationAction(
+                            notificationKey = notif.key,
+                            action = NotificationActionType.DISMISS,
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun dismissNotification(cancelOnPhone: Boolean) {
+        val current = _activeNotification.value
+        _activeNotification.value = null
+        if (cancelOnPhone && current != null) {
+            removeNotificationFromHistory(current.key)
+            scope.launch {
+                controlClient.send(
+                    ControlPacket.NotificationAction(
+                        notificationKey = current.key,
+                        action = NotificationActionType.DISMISS,
+                    )
+                )
+            }
+        }
+    }
+
+    fun dismissNotificationByKey(notificationKey: String, cancelOnPhone: Boolean) {
+        if (_activeNotification.value?.key == notificationKey) {
+            _activeNotification.value = null
+        }
+        removeNotificationFromHistory(notificationKey)
+        if (cancelOnPhone) {
+            scope.launch {
+                controlClient.send(
+                    ControlPacket.NotificationAction(
+                        notificationKey = notificationKey,
+                        action = NotificationActionType.DISMISS,
+                    )
+                )
+            }
+        }
+    }
+
+    fun replyToNotification(notificationKey: String, replyText: String) {
+        val trimmed = replyText.trim()
+        if (trimmed.isEmpty()) return
+        if (_activeNotification.value?.key == notificationKey) {
+            _activeNotification.value = null
+        }
+        removeNotificationFromHistory(notificationKey)
+        scope.launch {
+            controlClient.send(
+                ControlPacket.NotificationAction(
+                    notificationKey = notificationKey,
+                    action = NotificationActionType.REPLY,
+                    replyText = trimmed,
+                )
+            )
+        }
+    }
+
+    fun openNotificationInSplit(notification: ControlPacket.CarNotification) {
+        if (_activeNotification.value?.key == notification.key) {
+            _activeNotification.value = null
+        }
+        removeNotificationFromHistory(notification.key)
+        scope.launch {
+            val currentMode = preferences.settings.value.carLayoutMode
+            if (!currentMode.isSplit) {
+                val autoMode = CarLayoutMode.SPLIT_60_40
+                preferences.setCarLayoutMode(autoMode)
+                controlClient.send(
+                    ControlPacket.LayoutConfig(
+                        layoutMode = autoMode,
+                        viewportWidth = reportedViewportWidth,
+                        viewportHeight = reportedViewportHeight,
+                    )
+                )
+            }
+            controlClient.send(
+                ControlPacket.NotificationAction(
+                    notificationKey = notification.key,
+                    action = NotificationActionType.OPEN_IN_SPLIT,
+                )
+            )
+        }
+    }
+
+    private fun recordIncomingNotification(notif: ControlPacket.CarNotification) {
+        _activeNotification.value = notif
+        val filtered = _recentNotifications.value.filterNot { it.key == notif.key }
+        val updated = (listOf(notif) + filtered).take(MAX_RECENT_NOTIFICATIONS)
+        _recentNotifications.value = updated
+        val validKeys = updated.map { it.key }.toSet()
+        _unreadNotificationKeys.value = (_unreadNotificationKeys.value + notif.key).intersect(validKeys)
+    }
+
+    private fun removeNotificationFromHistory(key: String) {
+        _recentNotifications.value = _recentNotifications.value.filterNot { it.key == key }
+        _unreadNotificationKeys.value = _unreadNotificationKeys.value - key
+    }
+
+    fun setCarLayoutMode(mode: CarLayoutMode) {
+        preferences.setCarLayoutMode(mode)
+        sendCurrentLayoutConfig()
+    }
+
+    fun cycleCarLayoutMode() {
+        val next = preferences.settings.value.carLayoutMode.next()
+        setCarLayoutMode(next)
+    }
+
+    fun flipSplitOrientation() {
+        val flipped = preferences.settings.value.carLayoutMode.flipOrientation()
+        setCarLayoutMode(flipped)
+    }
+
+    fun expandPaneToFull(isSecondaryPane: Boolean) {
+        scope.launch {
+            if (isSecondaryPane) {
+                controlClient.send(ControlPacket.SwapPanes)
+            }
+            preferences.setCarLayoutMode(CarLayoutMode.FULL)
+            controlClient.send(
+                ControlPacket.LayoutConfig(
+                    layoutMode = CarLayoutMode.FULL,
+                    viewportWidth = reportedViewportWidth,
+                    viewportHeight = reportedViewportHeight,
+                )
+            )
+        }
+    }
+
+    fun swapSplitPanes() {
+        scope.launch {
+            controlClient.send(ControlPacket.SwapPanes)
+        }
+    }
+
+    fun sendMediaCommand(action: MediaAction) {
+        scope.launch {
+            controlClient.send(ControlPacket.MediaCommand(action))
+        }
+    }
+
+    fun triggerVoiceAssistant() {
+        scope.launch {
+            controlClient.send(ControlPacket.TriggerAssistant)
+        }
+    }
+
+    fun launchAppInPane(targetPane: TargetPane, packageName: String) {
+        scope.launch {
+            val currentMode = preferences.settings.value.carLayoutMode
+            val needsAutoSplit = (targetPane == TargetPane.SECONDARY || targetPane == TargetPane.HOME_SECONDARY) &&
+                !currentMode.isSplit
+            if (needsAutoSplit) {
+                val autoMode = CarLayoutMode.SPLIT_60_40
+                preferences.setCarLayoutMode(autoMode)
+                controlClient.send(
+                    ControlPacket.LayoutConfig(
+                        layoutMode = autoMode,
+                        viewportWidth = reportedViewportWidth,
+                        viewportHeight = reportedViewportHeight,
+                    )
+                )
+            }
+            controlClient.send(ControlPacket.LaunchApp(targetPane = targetPane, packageName = packageName))
+        }
+    }
+
+    fun updateCarViewportSize(widthPx: Int, heightPx: Int) {
+        val evenW = (widthPx and 1.inv()).coerceAtLeast(320)
+        val evenH = (heightPx and 1.inv()).coerceAtLeast(320)
+        if (evenW == reportedViewportWidth && evenH == reportedViewportHeight) return
+        reportedViewportWidth = evenW
+        reportedViewportHeight = evenH
+        sendCurrentLayoutConfig()
+    }
+
+    private fun sendCurrentLayoutConfig() {
+        val mode = preferences.settings.value.carLayoutMode
+        scope.launch {
+            controlClient.send(
+                ControlPacket.LayoutConfig(
+                    layoutMode = mode,
+                    viewportWidth = reportedViewportWidth,
+                    viewportHeight = reportedViewportHeight,
+                )
+            )
+        }
+    }
+
     fun setManualIp(ip: String) {
         preferences.setManualIp(ip)
         pinnedTarget = null
@@ -304,7 +592,28 @@ class ReceiverConnectionManager(context: Context) {
     }
 
     fun sendTouchEvent(event: ControlPacket.TouchEvent) {
-        touchOutboundChannel.trySend(event)
+        synchronized(touchQueueLock) {
+            if (event.action == TouchAction.MOVE) {
+                // Coalesce stale queued MOVE for the same pointer to keep drag latency minimal.
+                for (i in touchQueue.size - 1 downTo 0) {
+                    val existing = touchQueue[i]
+                    if (existing.pointerId == event.pointerId) {
+                        if (existing.action == TouchAction.MOVE) {
+                            touchQueue[i] = event
+                            touchWakeChannel.trySend(Unit)
+                            return
+                        }
+                        break
+                    }
+                }
+            }
+            // Safety cap: if disconnected for a long period, purge old MOVEs first, never latest UP/CANCEL.
+            if (touchQueue.size >= MAX_TOUCH_QUEUE_SIZE) {
+                touchQueue.clear()
+            }
+            touchQueue.addLast(event)
+        }
+        touchWakeChannel.trySend(Unit)
     }
 
     fun sendNavAction(action: NavAction) {
@@ -374,9 +683,27 @@ class ReceiverConnectionManager(context: Context) {
                                 backoffMs = INITIAL_BACKOFF_MS
                                 preferences.setLastConnectedHost(target.hostIp)
                                 _linkState.value = ReceiverLinkState.Connected(info)
+                                sendCurrentLayoutConfig()
                             },
                             onSessionUpdated = { updated ->
                                 _linkState.value = ReceiverLinkState.Connected(updated)
+                            },
+                            onMediaState = { media ->
+                                _mediaState.value = media
+                            },
+                            onDockApps = { dock ->
+                                _dockApps.value = dock.apps
+                            },
+                            onCarNotification = { notif ->
+                                if (preferences.settings.value.showNotifications) {
+                                    recordIncomingNotification(notif)
+                                }
+                            },
+                            onCarNotificationDismiss = { dismiss ->
+                                if (_activeNotification.value?.key == dismiss.key) {
+                                    _activeNotification.value = null
+                                }
+                                removeNotificationFromHistory(dismiss.key)
                             },
                         )
                     } catch (e: CancellationException) {
@@ -387,6 +714,7 @@ class ReceiverConnectionManager(context: Context) {
 
                     if (connectedAny) {
                         pinnedTarget = null
+                        _activeNotification.value = null
                         break
                     }
                 }
@@ -496,5 +824,7 @@ class ReceiverConnectionManager(context: Context) {
         private const val INITIAL_BACKOFF_MS = 1_000L
         private const val BACKOFF_STEP_MS = 1_000L
         private const val MAX_BACKOFF_MS = 3_000L
+        private const val MAX_TOUCH_QUEUE_SIZE = 256
+        private const val MAX_RECENT_NOTIFICATIONS = 10
     }
 }

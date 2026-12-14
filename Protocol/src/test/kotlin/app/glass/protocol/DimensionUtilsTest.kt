@@ -66,4 +66,38 @@ class DimensionUtilsTest {
         assertEquals(0, smooth.width % 2)
         assertEquals(0, smooth.height % 2)
     }
+
+    @Test
+    fun computesHorizontalAndVerticalRoundedSplitSpecs() {
+        val full = DimensionUtils.computeSplitLayoutSpec(768, 740, CarLayoutMode.FULL)
+        assertTrue(!full.isSplit)
+        assertEquals(8, full.primaryRect.x)
+        assertEquals(8, full.primaryRect.y)
+        assertEquals(752, full.primaryRect.width)
+        assertEquals(724, full.primaryRect.height)
+
+        val split50 = DimensionUtils.computeSplitLayoutSpec(768, 740, CarLayoutMode.SPLIT_50_50)
+        assertTrue(split50.isSplit && !split50.isVerticalSplit)
+        val s50Sec = split50.secondaryRect!!
+        assertEquals(0, split50.primaryRect.width % 2)
+        assertEquals(0, s50Sec.width % 2)
+        assertEquals(752, split50.primaryRect.width + split50.gutterPx + s50Sec.width)
+        assertEquals(split50.primaryRect.right + split50.gutterPx, s50Sec.x)
+
+        val split60 = DimensionUtils.computeSplitLayoutSpec(768, 740, CarLayoutMode.SPLIT_60_40)
+        val s60Sec = split60.secondaryRect!!
+        assertTrue(split60.primaryRect.width > s60Sec.width)
+        assertEquals(752, split60.primaryRect.width + split60.gutterPx + s60Sec.width)
+
+        val stack60 = DimensionUtils.computeSplitLayoutSpec(768, 740, CarLayoutMode.STACK_60_40)
+        assertTrue(stack60.isSplit && stack60.isVerticalSplit)
+        val stSec = stack60.secondaryRect!!
+        assertEquals(752, stack60.primaryRect.width)
+        assertEquals(752, stSec.width)
+        assertEquals(0, stack60.primaryRect.height % 2)
+        assertEquals(0, stSec.height % 2)
+        assertTrue(stack60.primaryRect.height > stSec.height)
+        assertEquals(724, stack60.primaryRect.height + stack60.gutterPx + stSec.height)
+        assertEquals(stack60.primaryRect.bottom + stack60.gutterPx, stSec.y)
+    }
 }

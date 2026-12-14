@@ -11,6 +11,7 @@ import android.graphics.drawable.Drawable
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.core.Spring
@@ -26,6 +27,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -36,7 +38,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
@@ -89,11 +90,11 @@ data class CarAppEntry(
 )
 
 /**
- * Native 768x820 automotive Home Launcher displayed inside the Shizuku Car VirtualDisplay.
+ * Native automotive Home Launcher displayed inside the Shizuku Car VirtualDisplay.
  *
- * Designed with flagship automotive ergonomics: obsidian OLED canvas, crisp tabular clock,
- * large glass-framed app tiles, smart default driving favorites, long-press pin/unpin,
- * and an instant All Apps drawer that launches any installed app directly onto the car display.
+ * - Blocks Back from closing Car Home so the virtual display never drops to an empty black void.
+ * - Adapts cleanly between Full Screen (3 columns) and Split Panes (2 columns).
+ * - Launches any tapped app directly onto the exact virtual displayId where this pane lives.
  */
 class GlassCarHomeActivity : ComponentActivity() {
 
@@ -103,6 +104,7 @@ class GlassCarHomeActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        registerInstance(this)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
@@ -113,6 +115,13 @@ class GlassCarHomeActivity : ComponentActivity() {
             val settings by hostManager.preferences.settings.collectAsState()
             var installedApps by remember { mutableStateOf<List<CarAppEntry>>(emptyList()) }
             var showAllApps by rememberSaveable { mutableStateOf(false) }
+
+            // Never let Back close Car Home onto an empty black virtual display!
+            BackHandler(enabled = true) {
+                if (showAllApps) {
+                    showAllApps = false
+                }
+            }
 
             LaunchedEffect(Unit) {
                 installedApps = withContext(Dispatchers.IO) {
@@ -150,6 +159,11 @@ class GlassCarHomeActivity : ComponentActivity() {
         }
     }
 
+    override fun onDestroy() {
+        unregisterInstance(this)
+        super.onDestroy()
+    }
+
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
@@ -165,14 +179,14 @@ class GlassCarHomeActivity : ComponentActivity() {
     }
 
     private fun launchAppOnThisDisplay(entry: CarAppEntry) {
+        val currentDisplayId = display?.displayId ?: 0
         val launchedViaShell = hostManager.launchAppOnCarDisplay(
             packageName = entry.packageName,
             className = entry.activityClassName,
+            targetDisplayId = currentDisplayId,
         )
         if (launchedViaShell) return
 
-        // Direct ActivityOptions fallback targeting this Activity's current displayId.
-        val currentDisplayId = display?.displayId ?: 0
         runCatching {
             val intent = Intent(Intent.ACTION_MAIN).apply {
                 component = ComponentName(entry.packageName, entry.activityClassName)
@@ -203,7 +217,7 @@ class GlassCarHomeActivity : ComponentActivity() {
                 val activityInfo = info.activityInfo ?: return@mapNotNull null
                 val pkg = activityInfo.packageName ?: return@mapNotNull null
                 if (pkg == packageName) return@mapNotNull null
-                val label = info.loadLabel(pm)?.toString()?.trim().orEmpty().ifBlank { pkg }
+                val label = info.loadLabel(pm).toString().trim().ifBlank { pkg }
                 val iconBitmap = runCatching {
                     drawableToImageBitmap(info.loadIcon(pm), ICON_RENDER_PX)
                 }.getOrNull()
@@ -237,19 +251,66 @@ class GlassCarHomeActivity : ComponentActivity() {
     companion object {
         private const val ICON_RENDER_PX = 128
 
+        private val instanceLock = Any()
+        private val activeInstances = mutableListOf<java.lang.ref.WeakReference<GlassCarHomeActivity>>()
+
+        private fun registerInstance(activity: GlassCarHomeActivity) {
+            val targetDisplayId = activity.display?.displayId ?: -1
+            val stale = mutableListOf<GlassCarHomeActivity>()
+            synchronized(instanceLock) {
+                val iter = activeInstances.iterator()
+                while (iter.hasNext()) {
+                    val existing = iter.next().get()
+                    if (existing == null || existing.isFinishing || existing.isDestroyed) {
+                        iter.remove()
+                    } else if (existing !== activity && targetDisplayId > 0 && existing.display?.displayId == targetDisplayId) {
+                        stale.add(existing)
+                        iter.remove()
+                    }
+                }
+                activeInstances.add(java.lang.ref.WeakReference(activity))
+            }
+            stale.forEach { old ->
+                runCatching { old.finishAndRemoveTask() }
+            }
+        }
+
+        private fun unregisterInstance(activity: GlassCarHomeActivity) {
+            synchronized(instanceLock) {
+                activeInstances.removeAll { ref ->
+                    val existing = ref.get()
+                    existing == null || existing === activity
+                }
+            }
+        }
+
+        fun finishAllInstances() {
+            val snapshot = synchronized(instanceLock) {
+                val list = activeInstances.mapNotNull { it.get() }
+                activeInstances.clear()
+                list
+            }
+            if (snapshot.isEmpty()) return
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                snapshot.forEach { act ->
+                    runCatching { act.finishAndRemoveTask() }
+                }
+            }
+        }
+
         private val PREFERRED_DRIVING_PACKAGES = listOf(
-            "com.google.android.apps.maps",       // Google Maps
-            "com.waze",                           // Waze
-            "com.spotify.music",                  // Spotify
-            "com.google.android.apps.youtube.music", // YouTube Music
-            "com.google.android.youtube",         // YouTube
-            "com.apple.android.music",            // Apple Music
-            "com.audible.application",            // Audible
-            "com.google.android.dialer",          // Phone
-            "com.oneplus.dialer",                 // OnePlus Phone
-            "com.google.android.apps.messaging",  // Google Messages
-            "com.android.chrome",                 // Chrome
-            "com.android.settings",               // Settings
+            "com.google.android.apps.maps",
+            "com.waze",
+            "com.spotify.music",
+            "com.google.android.apps.youtube.music",
+            "com.google.android.youtube",
+            "com.apple.android.music",
+            "com.audible.application",
+            "com.google.android.dialer",
+            "com.oneplus.dialer",
+            "com.google.android.apps.messaging",
+            "com.android.chrome",
+            "com.android.settings",
         )
     }
 }
@@ -277,12 +338,21 @@ private fun GlassCarHomeScreen(
 
     val displayedApps = if (showAllApps) allApps else pinnedApps
 
-    Box(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(CompanionColors.Canvas),
     ) {
-        // Subtle horizon illumination
+        val isCompactPane = maxWidth < 410.dp
+        val isShortStackedPane = maxHeight < 420.dp && maxWidth >= 460.dp
+        val columns = when {
+            isCompactPane -> 2
+            isShortStackedPane -> 4
+            else -> 3
+        }
+        val hPad = if (isCompactPane) 14.dp else 20.dp
+        val vPad = if (isShortStackedPane) 12.dp else 18.dp
+
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -300,9 +370,8 @@ private fun GlassCarHomeScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 22.dp, vertical = 20.dp),
+                .padding(horizontal = hPad, vertical = vPad),
         ) {
-            // Cockpit Clock + Mode Pill Header
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -312,7 +381,7 @@ private fun GlassCarHomeScreen(
                     Text(
                         text = timeText,
                         style = MaterialTheme.typography.displaySmall.copy(
-                            fontSize = 36.sp,
+                            fontSize = if (isCompactPane) 28.sp else 36.sp,
                             fontWeight = FontWeight.SemiBold,
                             fontFeatureSettings = "tnum",
                             letterSpacing = (-1.0).sp,
@@ -321,34 +390,35 @@ private fun GlassCarHomeScreen(
                     )
                     Text(
                         text = dateText,
-                        style = MaterialTheme.typography.bodyLarge,
+                        style = if (isCompactPane) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodyLarge,
                         color = CompanionColors.TextSecondary,
                     )
                 }
 
-                // Segmented Favorites / All Apps pill
                 Row(
                     modifier = Modifier
                         .clip(CircleShape)
                         .background(CompanionColors.CardTop.copy(alpha = 0.9f))
                         .border(1.dp, CompanionColors.Hairline, CircleShape)
-                        .padding(4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        .padding(3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
                     CarHomeTabPill(
                         label = "Drive",
+                        compact = isCompactPane,
                         selected = !showAllApps,
                         onClick = { onToggleAllApps(false) },
                     )
                     CarHomeTabPill(
-                        label = "All Apps",
+                        label = if (isCompactPane) "All" else "All Apps",
+                        compact = isCompactPane,
                         selected = showAllApps,
                         onClick = { onToggleAllApps(true) },
                     )
                 }
             }
 
-            Spacer(Modifier.height(14.dp))
+            Spacer(Modifier.height(12.dp))
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -360,24 +430,25 @@ private fun GlassCarHomeScreen(
                     style = MaterialTheme.typography.labelMedium,
                     color = CompanionColors.TextTertiary,
                 )
-                Text(
-                    text = if (showAllApps) "Hold any app to pin" else "Hold to unpin",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = CompanionColors.TextTertiary,
-                )
+                if (!isCompactPane) {
+                    Text(
+                        text = if (showAllApps) "Hold any app to pin" else "Hold to unpin",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = CompanionColors.TextTertiary,
+                    )
+                }
             }
 
-            Spacer(Modifier.height(14.dp))
+            Spacer(Modifier.height(12.dp))
 
-            // 3-column automotive app tile grid
             LazyVerticalGrid(
-                columns = GridCells.Fixed(3),
+                columns = GridCells.Fixed(columns),
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
                 contentPadding = PaddingValues(bottom = 16.dp),
-                horizontalArrangement = Arrangement.spacedBy(14.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
+                horizontalArrangement = Arrangement.spacedBy(if (isCompactPane) 10.dp else 14.dp),
+                verticalArrangement = Arrangement.spacedBy(if (isCompactPane) 10.dp else 14.dp),
             ) {
                 items(
                     items = displayedApps,
@@ -385,6 +456,7 @@ private fun GlassCarHomeScreen(
                 ) { app ->
                     CarAppTile(
                         app = app,
+                        compact = isCompactPane,
                         isPinned = app.packageName in pinnedPackageSet,
                         showPinBadge = showAllApps,
                         onClick = { onLaunchApp(app) },
@@ -399,6 +471,7 @@ private fun GlassCarHomeScreen(
 @Composable
 private fun CarHomeTabPill(
     label: String,
+    compact: Boolean,
     selected: Boolean,
     onClick: () -> Unit,
 ) {
@@ -410,9 +483,12 @@ private fun CarHomeTabPill(
     ) {
         Text(
             text = label,
-            style = MaterialTheme.typography.labelLarge,
+            style = if (compact) MaterialTheme.typography.labelMedium else MaterialTheme.typography.labelLarge,
             color = if (selected) CompanionColors.TextPrimary else CompanionColors.TextSecondary,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+            modifier = Modifier.padding(
+                horizontal = if (compact) 12.dp else 16.dp,
+                vertical = if (compact) 8.dp else 10.dp,
+            ),
         )
     }
 }
@@ -421,6 +497,7 @@ private fun CarHomeTabPill(
 @Composable
 private fun CarAppTile(
     app: CarAppEntry,
+    compact: Boolean,
     isPinned: Boolean,
     showPinBadge: Boolean,
     onClick: () -> Unit,
@@ -439,7 +516,7 @@ private fun CarAppTile(
             .scale(scale)
             .fillMaxWidth()
             .aspectRatio(0.95f)
-            .clip(RoundedCornerShape(24.dp))
+            .clip(RoundedCornerShape(if (compact) 20.dp else 24.dp))
             .background(
                 Brush.verticalGradient(
                     colors = listOf(CompanionColors.CardTop, CompanionColors.CardBottom),
@@ -452,7 +529,7 @@ private fun CarAppTile(
                 } else {
                     CompanionColors.Hairline
                 },
-                shape = RoundedCornerShape(24.dp),
+                shape = RoundedCornerShape(if (compact) 20.dp else 24.dp),
             )
             .combinedClickable(
                 interactionSource = interactionSource,
@@ -460,13 +537,13 @@ private fun CarAppTile(
                 onClick = onClick,
                 onLongClick = onLongClick,
             )
-            .padding(12.dp),
+            .padding(if (compact) 10.dp else 12.dp),
     ) {
         if (showPinBadge && isPinned) {
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
-                    .size(9.dp)
+                    .size(8.dp)
                     .clip(CircleShape)
                     .background(CompanionColors.Accent),
             )
@@ -477,20 +554,21 @@ private fun CarAppTile(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
         ) {
+            val iconSize = if (compact) 50.dp else 58.dp
             if (app.icon != null) {
                 Image(
                     bitmap = app.icon,
                     contentDescription = app.label,
                     contentScale = ContentScale.Fit,
                     modifier = Modifier
-                        .size(58.dp)
-                        .clip(RoundedCornerShape(16.dp)),
+                        .size(iconSize)
+                        .clip(RoundedCornerShape(14.dp)),
                 )
             } else {
                 Box(
                     modifier = Modifier
-                        .size(58.dp)
-                        .clip(RoundedCornerShape(16.dp))
+                        .size(iconSize)
+                        .clip(RoundedCornerShape(14.dp))
                         .background(CompanionColors.AccentSoft),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -498,16 +576,16 @@ private fun CarAppTile(
                         imageVector = CompanionIcons.DirectionsCar,
                         contentDescription = null,
                         tint = CompanionColors.Accent,
-                        modifier = Modifier.size(28.dp),
+                        modifier = Modifier.size(26.dp),
                     )
                 }
             }
 
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(8.dp))
 
             Text(
                 text = app.label,
-                style = MaterialTheme.typography.titleMedium.copy(fontSize = 14.sp),
+                style = MaterialTheme.typography.titleMedium.copy(fontSize = if (compact) 13.sp else 14.sp),
                 color = CompanionColors.TextPrimary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,

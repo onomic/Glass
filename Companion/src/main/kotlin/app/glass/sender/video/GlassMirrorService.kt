@@ -27,6 +27,7 @@ import app.glass.protocol.DimensionUtils
 import app.glass.protocol.NavAction
 import app.glass.protocol.QualityPreset
 import app.glass.protocol.StreamState
+import app.glass.protocol.TargetPane
 import app.glass.sender.GlassSenderApplication
 import app.glass.sender.MainActivity
 import app.glass.sender.R
@@ -457,10 +458,13 @@ interface MirrorSessionController {
     val activeDisplayMode: DisplayMode
     fun requestSyncFrame()
     fun applySessionConfig(config: ControlPacket.SessionConfig)
+    fun applyLayoutConfig(config: ControlPacket.LayoutConfig) {}
+    fun swapPanes() {}
     fun applyCarDisplayDpi(dpi: Int) {}
     fun onTouchEvent(event: ControlPacket.TouchEvent)
     fun onNavCommand(action: NavAction)
     fun onClientDisconnected() {}
-    fun launchAppOnCarDisplay(packageName: String, className: String): Boolean = false
+    fun launchAppOnCarDisplay(packageName: String, className: String, targetDisplayId: Int): Boolean = false
+    fun launchPackageInPane(targetPane: TargetPane, packageName: String) {}
     fun stopMirroring()
 }

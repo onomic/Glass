@@ -4,9 +4,11 @@ import android.util.Log
 import app.glass.protocol.ControlFraming
 import app.glass.protocol.ControlPacket
 import app.glass.protocol.GlassConstants
+import app.glass.protocol.MediaAction
 import app.glass.protocol.NavAction
 import app.glass.protocol.PeerRole
 import app.glass.protocol.StreamState
+import app.glass.protocol.TargetPane
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -41,8 +43,14 @@ sealed interface ControlServerState {
 
 interface ControlServerListener {
     fun onSessionConfig(config: ControlPacket.SessionConfig) {}
+    fun onLayoutConfig(config: ControlPacket.LayoutConfig) {}
+    fun onSwapPanes() {}
     fun onRequestKeyframe() {}
     fun onNavCommand(action: NavAction) {}
+    fun onMediaCommand(action: MediaAction) {}
+    fun onTriggerAssistant() {}
+    fun onLaunchApp(targetPane: TargetPane, packageName: String) {}
+    fun onNotificationAction(action: ControlPacket.NotificationAction) {}
     fun onTouchEvent(event: ControlPacket.TouchEvent) {}
     fun onClientConnected(peerName: String, peerIp: String) {}
     fun onClientDisconnected() {}
@@ -58,6 +66,7 @@ class ControlServer(
     private val deviceNameProvider: () -> String,
     private val streamStateProvider: () -> StreamState,
     private val accessibilityEnabledProvider: () -> Boolean,
+    private val lastTouchInjectOkProvider: () -> Boolean = { true },
     private val listener: ControlServerListener = object : ControlServerListener {},
     private val port: Int = GlassConstants.DEFAULT_CONTROL_PORT,
 ) {
@@ -127,11 +136,13 @@ class ControlServer(
     suspend fun pushSenderStatus(
         streamState: StreamState = streamStateProvider(),
         accessibilityEnabled: Boolean = accessibilityEnabledProvider(),
+        lastTouchInjectOk: Boolean = lastTouchInjectOkProvider(),
     ) {
         sendPacket(
             ControlPacket.SenderStatus(
                 streamState = streamState,
                 accessibilityEnabled = accessibilityEnabled,
+                lastTouchInjectOk = lastTouchInjectOk,
             )
         )
     }
@@ -177,6 +188,7 @@ class ControlServer(
                     ControlPacket.SenderStatus(
                         streamState = streamStateProvider(),
                         accessibilityEnabled = accessibilityEnabledProvider(),
+                        lastTouchInjectOk = lastTouchInjectOkProvider(),
                     )
                 )
 
@@ -185,7 +197,7 @@ class ControlServer(
                     peerIp = peerIp,
                 )
                 _state.value = connectedState
-                listener.onClientConnected(connectedState.peerName, peerIp)
+                safeNotify("onClientConnected") { listener.onClientConnected(connectedState.peerName, peerIp) }
 
                 while (isActive && !socket.isClosed) {
                     val packet = ControlFraming.read(input) ?: break
@@ -198,7 +210,7 @@ class ControlServer(
                             val name = packet.deviceName.ifBlank { "Car Display" }
                             connectedState = connectedState.copy(peerName = name)
                             _state.value = connectedState
-                            listener.onClientConnected(name, peerIp)
+                            safeNotify("onClientConnected") { listener.onClientConnected(name, peerIp) }
                         }
 
                         is ControlPacket.HeartbeatPing -> {
@@ -217,7 +229,23 @@ class ControlServer(
                                 lastControlSummary = "Quality: ${packet.maxWidth}x${packet.maxHeight} @ ${packet.targetFps}fps",
                             )
                             _state.value = connectedState
-                            listener.onSessionConfig(packet)
+                            safeNotify("onSessionConfig") { listener.onSessionConfig(packet) }
+                        }
+
+                        is ControlPacket.LayoutConfig -> {
+                            connectedState = connectedState.copy(
+                                lastControlSummary = "Layout: ${packet.layoutMode.shortLabel} (${packet.viewportWidth}×${packet.viewportHeight})",
+                            )
+                            _state.value = connectedState
+                            safeNotify("onLayoutConfig") { listener.onLayoutConfig(packet) }
+                        }
+
+                        ControlPacket.SwapPanes -> {
+                            connectedState = connectedState.copy(
+                                lastControlSummary = "Swapped split panes",
+                            )
+                            _state.value = connectedState
+                            safeNotify("onSwapPanes") { listener.onSwapPanes() }
                         }
 
                         ControlPacket.RequestKeyframe -> {
@@ -225,7 +253,7 @@ class ControlServer(
                                 lastControlSummary = "Keyframe requested",
                             )
                             _state.value = connectedState
-                            listener.onRequestKeyframe()
+                            safeNotify("onRequestKeyframe") { listener.onRequestKeyframe() }
                         }
 
                         is ControlPacket.NavCommand -> {
@@ -233,14 +261,50 @@ class ControlServer(
                                 lastControlSummary = "Nav: ${packet.action.name}",
                             )
                             _state.value = connectedState
-                            listener.onNavCommand(packet.action)
+                            safeNotify("onNavCommand") { listener.onNavCommand(packet.action) }
+                        }
+
+                        is ControlPacket.MediaCommand -> {
+                            connectedState = connectedState.copy(
+                                lastControlSummary = "Media: ${packet.action.name}",
+                            )
+                            _state.value = connectedState
+                            safeNotify("onMediaCommand") { listener.onMediaCommand(packet.action) }
+                        }
+
+                        ControlPacket.TriggerAssistant -> {
+                            connectedState = connectedState.copy(
+                                lastControlSummary = "Voice Assistant",
+                            )
+                            _state.value = connectedState
+                            safeNotify("onTriggerAssistant") { listener.onTriggerAssistant() }
+                        }
+
+                        is ControlPacket.LaunchApp -> {
+                            connectedState = connectedState.copy(
+                                lastControlSummary = "Launch: ${packet.packageName.ifBlank { packet.targetPane.name }}",
+                            )
+                            _state.value = connectedState
+                            safeNotify("onLaunchApp") { listener.onLaunchApp(packet.targetPane, packet.packageName) }
+                        }
+
+                        is ControlPacket.NotificationAction -> {
+                            connectedState = connectedState.copy(
+                                lastControlSummary = "Notification: ${packet.action.name}",
+                            )
+                            _state.value = connectedState
+                            safeNotify("onNotificationAction") { listener.onNotificationAction(packet) }
                         }
 
                         is ControlPacket.TouchEvent -> {
-                            listener.onTouchEvent(packet)
+                            safeNotify("onTouchEvent") { listener.onTouchEvent(packet) }
                         }
 
-                        is ControlPacket.SenderStatus -> Unit
+                        is ControlPacket.SenderStatus,
+                        is ControlPacket.MediaState,
+                        is ControlPacket.DockApps,
+                        is ControlPacket.CarNotification,
+                        is ControlPacket.CarNotificationDismiss -> Unit
                     }
                 }
             } catch (e: SocketTimeoutException) {
@@ -256,10 +320,18 @@ class ControlServer(
                     if (serverSocket?.isClosed == false) {
                         _state.value = ControlServerState.Listening
                     }
-                    listener.onClientDisconnected()
+                    safeNotify("onClientDisconnected") { listener.onClientDisconnected() }
                 }
                 runCatching { socket.close() }
             }
+        }
+    }
+
+    private inline fun safeNotify(label: String, block: () -> Unit) {
+        try {
+            block()
+        } catch (e: Exception) {
+            Log.e(TAG, "ControlServer listener error during $label: ${e.message}", e)
         }
     }
 

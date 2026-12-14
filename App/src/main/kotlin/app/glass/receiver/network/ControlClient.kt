@@ -33,6 +33,7 @@ data class ConnectedSessionInfo(
     val heartbeatCount: Int = 0,
     val senderStreamState: StreamState = StreamState.IDLE,
     val senderAccessibilityEnabled: Boolean = false,
+    val senderLastTouchInjectOk: Boolean = true,
 )
 
 /**
@@ -57,6 +58,10 @@ class ControlClient(
         initialConfig: ControlPacket.SessionConfig,
         onConnected: (ConnectedSessionInfo) -> Unit,
         onSessionUpdated: (ConnectedSessionInfo) -> Unit,
+        onMediaState: (ControlPacket.MediaState) -> Unit = {},
+        onDockApps: (ControlPacket.DockApps) -> Unit = {},
+        onCarNotification: (ControlPacket.CarNotification) -> Unit = {},
+        onCarNotificationDismiss: (ControlPacket.CarNotificationDismiss) -> Unit = {},
     ) = withContext(Dispatchers.IO) {
         val socket = Socket()
         try {
@@ -130,6 +135,7 @@ class ControlClient(
                                 session = session.copy(
                                     senderStreamState = packet.streamState,
                                     senderAccessibilityEnabled = packet.accessibilityEnabled,
+                                    senderLastTouchInjectOk = packet.lastTouchInjectOk,
                                 )
                                 onSessionUpdated(session)
                             }
@@ -145,6 +151,22 @@ class ControlClient(
 
                             is ControlPacket.HeartbeatPing -> {
                                 send(ControlPacket.HeartbeatPong(packet.timestampMs))
+                            }
+
+                            is ControlPacket.MediaState -> {
+                                onMediaState(packet)
+                            }
+
+                            is ControlPacket.DockApps -> {
+                                onDockApps(packet)
+                            }
+
+                            is ControlPacket.CarNotification -> {
+                                onCarNotification(packet)
+                            }
+
+                            is ControlPacket.CarNotificationDismiss -> {
+                                onCarNotificationDismiss(packet)
                             }
 
                             else -> Unit

@@ -35,9 +35,8 @@ data class VideoServerStats(
 /**
  * Unidirectional TCP Video Server (port 52701, tcpNoDelay = true).
  *
- * Uses a bounded lock-protected frame queue so the MediaCodec drain thread never blocks on
- * transient Wi-Fi jitter. When congestion occurs, stale delta frames are dropped and a fresh
- * IDR sync frame is requested to keep latency low.
+ * Caches `VIDEO_META`, `CODEC_CONFIG` (SPS/PPS), and the latest `KEY_FRAME` (IDR) so a
+ * newly attached or reconnected Receiver gets an immediate picture even on a static screen.
  */
 class VideoServer(
     private val scope: CoroutineScope,
@@ -57,6 +56,12 @@ class VideoServer(
 
     @Volatile
     private var latestCodecConfig: VideoPacket.CodecConfig? = null
+
+    @Volatile
+    private var latestKeyFrame: VideoPacket.KeyFrame? = null
+
+    @Volatile
+    private var lastOverflowSyncMs: Long = 0L
 
     @Volatile
     private var serverSocket: ServerSocket? = null
@@ -116,21 +121,16 @@ class VideoServer(
         clearCachedStreamState()
     }
 
-    /**
-     * Clears cached CSD / Meta when mirroring stops so a future session starts clean.
-     */
     fun clearCachedStreamState() {
         latestMeta = null
         latestCodecConfig = null
+        latestKeyFrame = null
         queueLock.withLock {
             queue.clear()
         }
         _stats.value = VideoServerStats(clientConnected = activeClientSocket != null)
     }
 
-    /**
-     * Non-blocking enqueue called from the H.264 encoder drain thread.
-     */
     fun publish(packet: VideoPacket) {
         var overflowed = false
         queueLock.withLock {
@@ -138,7 +138,7 @@ class VideoServer(
                 is VideoPacket.Meta -> {
                     latestMeta = packet
                     latestCodecConfig = null
-                    // Drop any queued frames belonging to the previous resolution.
+                    latestKeyFrame = null
                     queue.clear()
                     _stats.value = _stats.value.copy(
                         encodedWidth = packet.meta.width,
@@ -151,8 +151,8 @@ class VideoServer(
                 }
 
                 is VideoPacket.KeyFrame -> {
+                    latestKeyFrame = packet
                     if (activeClientSocket == null) return
-                    // Keep Meta/CodecConfig, purge stale older video frames ahead of a fresh IDR.
                     val iter = queue.iterator()
                     while (iter.hasNext()) {
                         val queued = iter.next()
@@ -166,7 +166,6 @@ class VideoServer(
                 is VideoPacket.DeltaFrame -> {
                     if (activeClientSocket == null) return
                     if (queue.size >= MAX_QUEUED_FRAMES) {
-                        // Drop oldest queued DeltaFrame first; if none, drop this delta to cap latency.
                         val removedOld = removeOldestDeltaLocked()
                         totalDroppedFrames++
                         overflowed = true
@@ -182,7 +181,11 @@ class VideoServer(
         }
 
         if (overflowed) {
-            onQueueOverflow()
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastOverflowSyncMs >= OVERFLOW_SYNC_COOLDOWN_MS) {
+                lastOverflowSyncMs = now
+                onQueueOverflow()
+            }
         }
     }
 
@@ -211,6 +214,7 @@ class VideoServer(
             queue.clear()
             latestMeta?.let { queue.addLast(it) }
             latestCodecConfig?.let { queue.addLast(it) }
+            latestKeyFrame?.let { queue.addLast(it) }
             queueNotEmpty.signalAll()
         }
 
@@ -223,7 +227,6 @@ class VideoServer(
             encodedHeight = latestMeta?.meta?.height ?: _stats.value.encodedHeight,
         )
 
-        // Ask encoder for an immediate IDR sync frame for the newly attached Receiver.
         onClientAttached()
 
         writerJob = scope.launch(Dispatchers.IO) {
@@ -308,7 +311,8 @@ class VideoServer(
 
     companion object {
         private const val TAG = "GlassVideoServer"
-        private const val MAX_QUEUED_FRAMES = 10
+        private const val MAX_QUEUED_FRAMES = 14
+        private const val OVERFLOW_SYNC_COOLDOWN_MS = 600L
         private const val SEND_BUFFER_BYTES = 512 * 1024
         private const val OUTPUT_STREAM_BUF_BYTES = 64 * 1024
         private const val WAIT_SLICE_NANOS = 250_000_000L
