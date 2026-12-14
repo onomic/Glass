@@ -51,6 +51,7 @@ interface ControlServerListener {
     fun onTriggerAssistant() {}
     fun onCancelAssistant() {}
     fun onVoiceSessionControl(control: ControlPacket.VoiceSessionControl) {}
+    fun onSpeakText(packet: ControlPacket.SpeakText) {}
     fun onPipCommand(command: ControlPacket.PipCommand) {}
     fun onLaunchApp(targetPane: TargetPane, packageName: String) {}
     fun onNotificationAction(action: ControlPacket.NotificationAction) {}
@@ -304,6 +305,14 @@ class ControlServer(
                             safeNotify("onVoiceSessionControl") { listener.onVoiceSessionControl(packet) }
                         }
 
+                        is ControlPacket.SpeakText -> {
+                            connectedState = connectedState.copy(
+                                lastControlSummary = if (packet.text.isBlank()) "Voice: Stop" else "Voice: Speaking",
+                            )
+                            _state.value = connectedState
+                            safeNotify("onSpeakText") { listener.onSpeakText(packet) }
+                        }
+
                         is ControlPacket.PipCommand -> {
                             connectedState = connectedState.copy(
                                 lastControlSummary = "PiP: ${packet.action.name}",
@@ -339,7 +348,8 @@ class ControlServer(
                         is ControlPacket.CarNotificationDismiss,
                         is ControlPacket.AssistantState,
                         is ControlPacket.VoiceTranscript,
-                        is ControlPacket.PipState -> Unit
+                        is ControlPacket.PipState,
+                        is ControlPacket.SpeakState -> Unit
                     }
                 }
             } catch (e: SocketTimeoutException) {

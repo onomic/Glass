@@ -2,8 +2,11 @@ package app.glass.receiver.ui
 
 import android.content.Context
 import android.graphics.BitmapFactory
+import android.media.AudioAttributes
+import android.os.Bundle
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.speech.tts.Voice
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
@@ -105,6 +108,10 @@ fun CarNotificationBanner(
     micRmsLevel: Float = 0f,
     voiceReplyAutoSendSec: Int = DEFAULT_VOICE_REPLY_AUTO_SEND_SEC,
     voiceReplyTtsReadback: Boolean = true,
+    usePhoneVoice: Boolean = false,
+    phoneSpeakState: ControlPacket.SpeakState = ControlPacket.SpeakState(),
+    onRequestPhoneSpeak: (requestId: String, text: String, duckMedia: Boolean) -> Unit = { _, _, _ -> },
+    onStopPhoneSpeak: () -> Unit = {},
     onDismissLocal: () -> Unit,
     onDismissOnPhone: () -> Unit,
     onReply: (notificationKey: String, replyText: String) -> Unit,
@@ -117,13 +124,13 @@ fun CarNotificationBanner(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
-    var isSpeaking by remember { mutableStateOf(false) }
+    var isLocalSpeaking by remember { mutableStateOf(false) }
     val latestOnTtsSpeaking by rememberUpdatedState(onTtsSpeakingChanged)
     val ttsSpeaker = remember(context) {
         CarTtsSpeaker(
             context = context.applicationContext,
             onSpeakingChanged = { speaking ->
-                isSpeaking = speaking
+                isLocalSpeaking = speaking
                 latestOnTtsSpeaking(speaking)
             },
         )
@@ -145,6 +152,20 @@ fun CarNotificationBanner(
     var holdingOpen by remember(notification?.key, notification?.timestampMs) { mutableStateOf(false) }
     var privacyRevealed by remember(notification?.key, notification?.timestampMs) { mutableStateOf(false) }
     val progress = remember(notification?.key, notification?.timestampMs) { Animatable(1f) }
+
+    val listenReqId = notification?.let { "notif:${it.key}" }
+    val isPhoneListening = usePhoneVoice &&
+        listenReqId != null &&
+        phoneSpeakState.speaking &&
+        phoneSpeakState.requestId == listenReqId
+    val isSpeaking = if (usePhoneVoice) isPhoneListening else isLocalSpeaking
+
+    val stopBannerSpeech: () -> Unit = {
+        ttsSpeaker.stop()
+        if (usePhoneVoice && phoneSpeakState.speaking) {
+            onStopPhoneSpeak()
+        }
+    }
 
     val voiceActiveForThisCard = notification != null &&
         voiceReplyState.isActive &&
@@ -224,7 +245,7 @@ fun CarNotificationBanner(
                                 totalDragX += dragAmount.x
                                 totalDragY += dragAmount.y
                                 if (totalDragY < -54f || totalDragX < -95f) {
-                                    ttsSpeaker.stop()
+                                    stopBannerSpeech()
                                     onDismissLocal()
                                 }
                             },
@@ -353,7 +374,7 @@ fun CarNotificationBanner(
                                 color = Color.White.copy(alpha = 0.09f),
                                 border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
                                 onClick = {
-                                    ttsSpeaker.stop()
+                                    stopBannerSpeech()
                                     if (isVoiceActiveHere) {
                                         onCancelVoiceReply()
                                     } else {
@@ -419,23 +440,26 @@ fun CarNotificationBanner(
                             micRmsLevel = micRmsLevel,
                             autoSendSec = voiceReplyAutoSendSec,
                             ttsReadbackEnabled = voiceReplyTtsReadback,
+                            usePhoneVoice = usePhoneVoice,
+                            phoneSpeakState = phoneSpeakState,
+                            onRequestPhoneSpeak = onRequestPhoneSpeak,
                             ttsSpeaker = ttsSpeaker,
-                            isTtsSpeaking = isSpeaking,
+                            isTtsSpeaking = isLocalSpeaking,
                             onDoneSpeaking = { onFinishVoiceReplySpeaking(current.key) },
                             onSendNow = { text ->
-                                ttsSpeaker.stop()
+                                stopBannerSpeech()
                                 onConfirmVoiceReplySend(current.key, text)
                             },
                             onRedo = {
-                                ttsSpeaker.stop()
+                                stopBannerSpeech()
                                 onStartVoiceReply(current.key)
                             },
                             onCancel = {
-                                ttsSpeaker.stop()
+                                stopBannerSpeech()
                                 onCancelVoiceReply()
                             },
                             onQuickReplyFallback = { reply ->
-                                ttsSpeaker.stop()
+                                stopBannerSpeech()
                                 onCancelVoiceReply()
                                 onReply(current.key, reply)
                             },
@@ -457,7 +481,13 @@ fun CarNotificationBanner(
                                 onClick = {
                                     holdingOpen = true
                                     if (isSpeaking) {
-                                        ttsSpeaker.stop()
+                                        stopBannerSpeech()
+                                    } else if (usePhoneVoice) {
+                                        onRequestPhoneSpeak(
+                                            "notif:${current.key}",
+                                            buildSpokenNotificationText(current),
+                                            true,
+                                        )
                                     } else {
                                         ttsSpeaker.speak(buildSpokenNotificationText(current))
                                     }
@@ -474,7 +504,7 @@ fun CarNotificationBanner(
                                     onClick = {
                                         holdingOpen = true
                                         privacyRevealed = true
-                                        ttsSpeaker.stop()
+                                        stopBannerSpeech()
                                         onStartVoiceReply(current.key)
                                     },
                                     modifier = Modifier.weight(1.30f),
@@ -487,7 +517,7 @@ fun CarNotificationBanner(
                                 active = false,
                                 accent = false,
                                 onClick = {
-                                    ttsSpeaker.stop()
+                                    stopBannerSpeech()
                                     onOpenInSplit(current)
                                 },
                                 modifier = Modifier.weight(0.90f),
@@ -500,7 +530,7 @@ fun CarNotificationBanner(
                                     active = false,
                                     accent = false,
                                     onClick = {
-                                        ttsSpeaker.stop()
+                                        stopBannerSpeech()
                                         onDismissOnPhone()
                                     },
                                     modifier = Modifier.weight(0.85f),
@@ -523,7 +553,7 @@ fun CarNotificationBanner(
                                     QuickReplyChip(
                                         text = reply,
                                         onClick = {
-                                            ttsSpeaker.stop()
+                                            stopBannerSpeech()
                                             onReply(current.key, reply)
                                         },
                                     )
@@ -534,7 +564,7 @@ fun CarNotificationBanner(
                                     color = Color.White.copy(alpha = 0.06f),
                                     border = BorderStroke(1.dp, GlassColors.Hairline),
                                     onClick = {
-                                        ttsSpeaker.stop()
+                                        stopBannerSpeech()
                                         onDismissOnPhone()
                                     },
                                 ) {
@@ -595,6 +625,9 @@ private fun NotificationVoiceReplyDock(
     micRmsLevel: Float,
     autoSendSec: Int,
     ttsReadbackEnabled: Boolean,
+    usePhoneVoice: Boolean,
+    phoneSpeakState: ControlPacket.SpeakState,
+    onRequestPhoneSpeak: (requestId: String, text: String, duckMedia: Boolean) -> Unit,
     ttsSpeaker: CarTtsSpeaker,
     isTtsSpeaking: Boolean,
     onDoneSpeaking: () -> Unit,
@@ -605,7 +638,14 @@ private fun NotificationVoiceReplyDock(
 ) {
     val autoSendProgress = remember(voiceReplyState.stage, voiceReplyState.transcript) { Animatable(1f) }
     var readbackFinished by remember(voiceReplyState.stage, voiceReplyState.transcript) { mutableStateOf(!ttsReadbackEnabled) }
-    val latestIsTtsSpeaking by rememberUpdatedState(isTtsSpeaking)
+    val readbackReqId = "reply:${notification.key}"
+    val isPhoneReadingThis = usePhoneVoice &&
+        phoneSpeakState.speaking &&
+        phoneSpeakState.requestId == readbackReqId
+    val isReadbackActive = if (usePhoneVoice) isPhoneReadingThis else isTtsSpeaking
+    val latestIsReadbackActive by rememberUpdatedState(isReadbackActive)
+    val latestUsePhoneVoice by rememberUpdatedState(usePhoneVoice)
+    val latestOnRequestPhoneSpeak by rememberUpdatedState(onRequestPhoneSpeak)
     val latestOnSendNow by rememberUpdatedState(onSendNow)
 
     // Trigger TTS readback once on entering VERIFY and wait until speech completes before starting countdown
@@ -616,21 +656,37 @@ private fun NotificationVoiceReplyDock(
         }
         if (ttsReadbackEnabled && voiceReplyState.transcript.isNotBlank()) {
             readbackFinished = false
-            ttsSpeaker.speak("Sending: ${voiceReplyState.transcript}")
-            // Wait up to 900ms for TTS engine to start speaking (handles cold TTS init on head units)
-            var waitStartMs = 0L
-            while (!latestIsTtsSpeaking && waitStartMs < 900L) {
-                delay(60L)
-                waitStartMs += 60L
-            }
-            // If TTS started, wait patiently until it finishes speaking (capped at 15s safety bound)
-            var speakElapsedMs = 0L
-            while (latestIsTtsSpeaking && speakElapsedMs < 15_000L) {
-                delay(80L)
-                speakElapsedMs += 80L
+            val readbackPhrase = "Sending: ${voiceReplyState.transcript}"
+            if (latestUsePhoneVoice) {
+                latestOnRequestPhoneSpeak(readbackReqId, readbackPhrase, false)
+                // Wait briefly for optimistic/phone SpeakState to reflect active synthesis & playback
+                var waitStartMs = 0L
+                while (!latestIsReadbackActive && waitStartMs < 1_500L) {
+                    delay(50L)
+                    waitStartMs += 50L
+                }
+                // Wait patiently until Gemini 3.8 TTS finishes speaking through car speakers (22s safety cap)
+                var speakElapsedMs = 0L
+                while (latestIsReadbackActive && speakElapsedMs < 22_000L) {
+                    delay(80L)
+                    speakElapsedMs += 80L
+                }
+            } else {
+                ttsSpeaker.speak(readbackPhrase)
+                // Wait up to 900ms for local TTS engine to start speaking
+                var waitStartMs = 0L
+                while (!latestIsReadbackActive && waitStartMs < 900L) {
+                    delay(60L)
+                    waitStartMs += 60L
+                }
+                var speakElapsedMs = 0L
+                while (latestIsReadbackActive && speakElapsedMs < 15_000L) {
+                    delay(80L)
+                    speakElapsedMs += 80L
+                }
             }
             // Tiny breath after readback so the driver hears the silence before countdown begins
-            delay(180L)
+            delay(200L)
             readbackFinished = true
         } else {
             readbackFinished = true
@@ -984,6 +1040,10 @@ fun CarNotificationDrawerOverlay(
     micRmsLevel: Float = 0f,
     voiceReplyAutoSendSec: Int = DEFAULT_VOICE_REPLY_AUTO_SEND_SEC,
     voiceReplyTtsReadback: Boolean = true,
+    usePhoneVoice: Boolean = false,
+    phoneSpeakState: ControlPacket.SpeakState = ControlPacket.SpeakState(),
+    onRequestPhoneSpeak: (requestId: String, text: String, duckMedia: Boolean) -> Unit = { _, _, _ -> },
+    onStopPhoneSpeak: () -> Unit = {},
     onDismiss: () -> Unit,
     onClearAll: () -> Unit,
     onDismissSingleOnPhone: (String) -> Unit,
@@ -1008,6 +1068,14 @@ fun CarNotificationDrawerOverlay(
                 latestOnTtsSpeaking(speaking)
             },
         )
+    }
+
+    val stopDrawerSpeech: () -> Unit = {
+        ttsSpeaker.stop()
+        speakingKey = null
+        if (usePhoneVoice && phoneSpeakState.speaking) {
+            onStopPhoneSpeak()
+        }
     }
 
     DisposableEffect(ttsSpeaker) {
@@ -1036,7 +1104,7 @@ fun CarNotificationDrawerOverlay(
                 .fillMaxSize()
                 .background(Color.Black.copy(alpha = 0.72f))
                 .clickable(onClick = {
-                    ttsSpeaker.stop()
+                    stopDrawerSpeech()
                     onDismiss()
                 })
                 // Respect FYT right-edge touch dead-zone
@@ -1114,7 +1182,7 @@ fun CarNotificationDrawerOverlay(
                                     color = Color.White.copy(alpha = 0.08f),
                                     border = BorderStroke(1.dp, GlassColors.Hairline),
                                     onClick = {
-                                        ttsSpeaker.stop()
+                                        stopDrawerSpeech()
                                         onClearAll()
                                     },
                                 ) {
@@ -1136,7 +1204,7 @@ fun CarNotificationDrawerOverlay(
                                 shape = CircleShape,
                                 color = Color.White.copy(alpha = 0.09f),
                                 onClick = {
-                                    ttsSpeaker.stop()
+                                    stopDrawerSpeech()
                                     onDismiss()
                                 },
                             ) {
@@ -1198,18 +1266,37 @@ fun CarNotificationDrawerOverlay(
                                 items = notifications,
                                 key = { it.key },
                             ) { item ->
+                                val drawerReqId = "drawer:${item.key}"
+                                val isItemListening = if (usePhoneVoice) {
+                                    phoneSpeakState.speaking && phoneSpeakState.requestId == drawerReqId
+                                } else {
+                                    speakingKey == item.key
+                                }
                                 RecentAlertCard(
                                     notification = item,
                                     privacyMode = privacyMode,
-                                    isSpeaking = speakingKey == item.key,
+                                    isSpeaking = isItemListening,
                                     voiceReplyState = voiceReplyState,
                                     micRmsLevel = micRmsLevel,
                                     autoSendSec = voiceReplyAutoSendSec,
                                     ttsReadbackEnabled = voiceReplyTtsReadback,
+                                    usePhoneVoice = usePhoneVoice,
+                                    phoneSpeakState = phoneSpeakState,
+                                    onRequestPhoneSpeak = onRequestPhoneSpeak,
                                     ttsSpeaker = ttsSpeaker,
                                     isAnyTtsSpeaking = isTtsSpeaking,
                                     onToggleListen = {
-                                        if (speakingKey == item.key) {
+                                        if (usePhoneVoice) {
+                                            if (isItemListening) {
+                                                onStopPhoneSpeak()
+                                            } else {
+                                                onRequestPhoneSpeak(
+                                                    drawerReqId,
+                                                    buildSpokenNotificationText(item),
+                                                    true,
+                                                )
+                                            }
+                                        } else if (speakingKey == item.key) {
                                             ttsSpeaker.stop()
                                             speakingKey = null
                                         } else {
@@ -1218,34 +1305,30 @@ fun CarNotificationDrawerOverlay(
                                         }
                                     },
                                     onReply = { replyText ->
-                                        ttsSpeaker.stop()
-                                        speakingKey = null
+                                        stopDrawerSpeech()
                                         onReply(item.key, replyText)
                                     },
                                     onStartVoiceReply = {
-                                        ttsSpeaker.stop()
-                                        speakingKey = null
+                                        stopDrawerSpeech()
                                         onStartVoiceReply(item.key)
                                     },
                                     onDoneSpeaking = { onFinishVoiceReplySpeaking(item.key) },
                                     onConfirmVoiceSend = { text ->
-                                        ttsSpeaker.stop()
+                                        stopDrawerSpeech()
                                         onConfirmVoiceReplySend(item.key, text)
                                     },
                                     onCancelVoiceReply = {
-                                        ttsSpeaker.stop()
+                                        stopDrawerSpeech()
                                         onCancelVoiceReply()
                                     },
                                     onOpenInSplit = {
-                                        ttsSpeaker.stop()
-                                        speakingKey = null
+                                        stopDrawerSpeech()
                                         onDismiss()
                                         onOpenInSplit(item)
                                     },
                                     onClearOnPhone = {
-                                        if (speakingKey == item.key) {
-                                            ttsSpeaker.stop()
-                                            speakingKey = null
+                                        if (isItemListening) {
+                                            stopDrawerSpeech()
                                         }
                                         if (voiceReplyState.activeKey == item.key) {
                                             onCancelVoiceReply()
@@ -1271,6 +1354,9 @@ private fun RecentAlertCard(
     micRmsLevel: Float,
     autoSendSec: Int,
     ttsReadbackEnabled: Boolean,
+    usePhoneVoice: Boolean,
+    phoneSpeakState: ControlPacket.SpeakState,
+    onRequestPhoneSpeak: (requestId: String, text: String, duckMedia: Boolean) -> Unit,
     ttsSpeaker: CarTtsSpeaker,
     isAnyTtsSpeaking: Boolean,
     onToggleListen: () -> Unit,
@@ -1451,6 +1537,9 @@ private fun RecentAlertCard(
                     micRmsLevel = micRmsLevel,
                     autoSendSec = autoSendSec,
                     ttsReadbackEnabled = ttsReadbackEnabled,
+                    usePhoneVoice = usePhoneVoice,
+                    phoneSpeakState = phoneSpeakState,
+                    onRequestPhoneSpeak = onRequestPhoneSpeak,
                     ttsSpeaker = ttsSpeaker,
                     isTtsSpeaking = isAnyTtsSpeaking,
                     onDoneSpeaking = onDoneSpeaking,
@@ -1665,7 +1754,15 @@ private class CarTtsSpeaker(
                 if (released) return@TextToSpeech
                 if (status == TextToSpeech.SUCCESS) {
                     val active = tts ?: return@TextToSpeech
-                    runCatching { active.language = Locale.getDefault() }
+                    configureBestLocalVoice(active)
+                    runCatching {
+                        active.setAudioAttributes(
+                            AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_MEDIA)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                .build()
+                        )
+                    }
                     active.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                         override fun onStart(utteranceId: String?) {
                             onSpeakingChanged(true)
@@ -1714,10 +1811,36 @@ private class CarTtsSpeaker(
         onSpeakingChanged(false)
     }
 
+    private fun configureBestLocalVoice(engine: TextToSpeech) {
+        val locale = Locale.getDefault()
+        runCatching { engine.language = locale }
+        runCatching {
+            val matching = engine.voices.orEmpty().filter { v ->
+                v.locale.language.equals(locale.language, ignoreCase = true) &&
+                    (v.features?.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED) != true)
+            }
+            val best = matching.maxWithOrNull(
+                compareBy<Voice>(
+                    { it.locale.country.equals(locale.country, ignoreCase = true) },
+                    { it.quality >= Voice.QUALITY_VERY_HIGH },
+                    { it.quality },
+                    { it.name.contains("-network", ignoreCase = true) },
+                    { it.name.contains("-x-", ignoreCase = true) },
+                )
+            )
+            if (best != null) {
+                engine.voice = best
+            }
+        }
+    }
+
     private fun speakNow(engine: TextToSpeech, text: String) {
         val utteranceId = UUID.randomUUID().toString()
+        val params = Bundle().apply {
+            putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
+        }
         val result = runCatching {
-            engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+            engine.speak(text, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
         }.getOrDefault(TextToSpeech.ERROR)
         if (result == TextToSpeech.SUCCESS) {
             onSpeakingChanged(true)

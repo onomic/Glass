@@ -26,6 +26,8 @@ data class SenderSettings(
     val pinnedPackages: List<String> = emptyList(),
     val hasCustomizedPins: Boolean = false,
     val geminiApiKey: String = "",
+    val geminiVoiceName: String = "Kore",
+    val useGeminiTts: Boolean = true,
 )
 
 class SenderPreferences(context: Context) {
@@ -88,6 +90,17 @@ class SenderPreferences(context: Context) {
         _settings.value = _settings.value.copy(geminiApiKey = cleaned)
     }
 
+    fun setGeminiVoiceName(voiceName: String) {
+        val cleaned = voiceName.trim().ifEmpty { "Kore" }
+        prefs.edit().putString(KEY_GEMINI_VOICE_NAME, cleaned).apply()
+        _settings.value = _settings.value.copy(geminiVoiceName = cleaned)
+    }
+
+    fun setUseGeminiTts(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_USE_GEMINI_TTS, enabled).apply()
+        _settings.value = _settings.value.copy(useGeminiTts = enabled)
+    }
+
     private fun load(): SenderSettings {
         val modeName = prefs.getString(KEY_DISPLAY_MODE, DisplayMode.CAR_DISPLAY.name)
         val mode = DisplayMode.entries.firstOrNull { it.name == modeName } ?: DisplayMode.CAR_DISPLAY
@@ -102,6 +115,8 @@ class SenderPreferences(context: Context) {
             pinnedPackages = pins,
             hasCustomizedPins = prefs.getBoolean(KEY_HAS_CUSTOM_PINS, false),
             geminiApiKey = prefs.getString(KEY_GEMINI_API_KEY, "").orEmpty().trim(),
+            geminiVoiceName = prefs.getString(KEY_GEMINI_VOICE_NAME, "Kore").orEmpty().trim().ifEmpty { "Kore" },
+            useGeminiTts = prefs.getBoolean(KEY_USE_GEMINI_TTS, true),
         )
     }
 
@@ -115,5 +130,7 @@ class SenderPreferences(context: Context) {
         private const val KEY_PINNED_PACKAGES = "pinned_packages"
         private const val KEY_HAS_CUSTOM_PINS = "has_customized_pins"
         private const val KEY_GEMINI_API_KEY = "gemini_api_key"
+        private const val KEY_GEMINI_VOICE_NAME = "gemini_voice_name"
+        private const val KEY_USE_GEMINI_TTS = "use_gemini_tts"
     }
 }

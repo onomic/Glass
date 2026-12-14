@@ -136,6 +136,7 @@ class MainActivity : ComponentActivity() {
                     }
                     showNotificationDrawer -> {
                         connectionManager.cancelVoiceReply(silent = true)
+                        connectionManager.stopPhoneSpeak()
                         showNotificationDrawer = false
                     }
                     showCommandOverlay -> showCommandOverlay = false
@@ -209,6 +210,12 @@ class MainActivity : ComponentActivity() {
                         notificationDurationSec = uiState.settings.notificationDurationSec,
                         voiceReplyAutoSendSec = uiState.settings.voiceReplyAutoSendSec,
                         voiceReplyTtsReadback = uiState.settings.voiceReplyTtsReadback,
+                        usePhoneVoice = uiState.canUsePhoneVoice,
+                        phoneSpeakState = uiState.phoneSpeakState,
+                        onRequestPhoneSpeak = { id, text, duck ->
+                            connectionManager.requestPhoneSpeak(id, text, duck)
+                        },
+                        onStopPhoneSpeak = { connectionManager.stopPhoneSpeak() },
                         notificationDrawerVisible = showNotificationDrawer,
                         onOpenNotificationDrawer = {
                             val nextOpen = !showNotificationDrawer
@@ -217,11 +224,13 @@ class MainActivity : ComponentActivity() {
                                 connectionManager.markRecentNotificationsRead()
                             } else {
                                 connectionManager.cancelVoiceReply(silent = true)
+                                connectionManager.stopPhoneSpeak()
                             }
                             showNotificationDrawer = nextOpen
                         },
                         onDismissNotificationDrawer = {
                             connectionManager.cancelVoiceReply(silent = true)
+                            connectionManager.stopPhoneSpeak()
                             showNotificationDrawer = false
                         },
                         onClearAllNotifications = {
@@ -417,6 +426,10 @@ class MainActivity : ComponentActivity() {
                         onCancelVoiceReply = { connectionManager.cancelVoiceReply() },
                         onOpenNotificationInSplit = { notif -> connectionManager.openNotificationInSplit(notif) },
                         onTtsSpeakingChanged = { speaking -> connectionManager.setNotificationTtsSpeaking(speaking) },
+                        onRequestPhoneSpeak = { id, text, duck ->
+                            connectionManager.requestPhoneSpeak(id, text, duck)
+                        },
+                        onStopPhoneSpeak = { connectionManager.stopPhoneSpeak() },
                         onSelectPreset = { connectionManager.setQualityPreset(it) },
                         onSelectTaskbarPosition = { connectionManager.setTaskbarPosition(it) },
                         onSelectCarLayoutMode = { connectionManager.setCarLayoutMode(it) },

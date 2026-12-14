@@ -96,6 +96,7 @@ data class ReceiverUiState(
     val assistantState: ControlPacket.AssistantState = ControlPacket.AssistantState(),
     val voiceReplyState: VoiceReplyUiState = VoiceReplyUiState(),
     val pipState: ControlPacket.PipState = ControlPacket.PipState(),
+    val phoneSpeakState: ControlPacket.SpeakState = ControlPacket.SpeakState(),
     val dockApps: List<DockAppEntry> = emptyList(),
     val activeNotification: ControlPacket.CarNotification? = null,
     val recentNotifications: List<ControlPacket.CarNotification> = emptyList(),
@@ -104,7 +105,18 @@ data class ReceiverUiState(
 ) {
     val isVideoStreaming: Boolean
         get() = (linkState as? ReceiverLinkState.Connected)?.session?.senderStreamState == StreamState.STREAMING
+
+    val canUsePhoneVoice: Boolean
+        get() = settings.wifiAudioEnabled &&
+            (linkState as? ReceiverLinkState.Connected)?.session?.senderAudioStreaming == true
 }
+
+private data class VoiceAndPipSlice(
+    val assistant: ControlPacket.AssistantState,
+    val voiceReply: VoiceReplyUiState,
+    val pip: ControlPacket.PipState,
+    val phoneSpeak: ControlPacket.SpeakState,
+)
 
 private data class ConnectionTarget(
     val hostIp: String,
@@ -131,6 +143,7 @@ class ReceiverConnectionManager(context: Context) {
     private val _assistantState = MutableStateFlow(ControlPacket.AssistantState())
     private val _voiceReplyState = MutableStateFlow(VoiceReplyUiState())
     private val _pipState = MutableStateFlow(ControlPacket.PipState())
+    private val _phoneSpeakState = MutableStateFlow(ControlPacket.SpeakState())
     private val _dockApps = MutableStateFlow<List<DockAppEntry>>(emptyList())
     private val _activeNotification = MutableStateFlow<ControlPacket.CarNotification?>(null)
     private val _recentNotifications = MutableStateFlow<List<ControlPacket.CarNotification>>(emptyList())
@@ -221,8 +234,9 @@ class ReceiverConnectionManager(context: Context) {
                 _assistantState,
                 _voiceReplyState,
                 _pipState,
-            ) { assist, reply, pip ->
-                Triple(assist, reply, pip)
+                _phoneSpeakState,
+            ) { assist, reply, pip, speak ->
+                VoiceAndPipSlice(assist, reply, pip, speak)
             }
             combine(
                 _linkState,
@@ -246,8 +260,7 @@ class ReceiverConnectionManager(context: Context) {
                 val recent = values[8] as List<ControlPacket.CarNotification>
                 @Suppress("UNCHECKED_CAST")
                 val unreadKeys = values[9] as Set<String>
-                @Suppress("UNCHECKED_CAST")
-                val extra = values[11] as Triple<ControlPacket.AssistantState, VoiceReplyUiState, ControlPacket.PipState>
+                val extra = values[11] as VoiceAndPipSlice
                 ReceiverUiState(
                     linkState = values[0] as ReceiverLinkState,
                     settings = values[1] as ReceiverSettings,
@@ -255,9 +268,10 @@ class ReceiverConnectionManager(context: Context) {
                     discoveredSenders = discovered,
                     videoGeometry = values[4] as VideoGeometryState,
                     mediaState = values[5] as ControlPacket.MediaState,
-                    assistantState = extra.first,
-                    voiceReplyState = extra.second,
-                    pipState = extra.third,
+                    assistantState = extra.assistant,
+                    voiceReplyState = extra.voiceReply,
+                    pipState = extra.pip,
+                    phoneSpeakState = extra.phoneSpeak,
                     dockApps = dockApps,
                     activeNotification = values[7] as ControlPacket.CarNotification?,
                     recentNotifications = recent,
@@ -427,6 +441,7 @@ class ReceiverConnectionManager(context: Context) {
         _assistantState.value = ControlPacket.AssistantState()
         _voiceReplyState.value = VoiceReplyUiState()
         _pipState.value = ControlPacket.PipState()
+        _phoneSpeakState.value = ControlPacket.SpeakState()
         _activeNotification.value = null
         _recentNotifications.value = emptyList()
         _unreadNotificationKeys.value = emptySet()
@@ -450,6 +465,37 @@ class ReceiverConnectionManager(context: Context) {
 
     fun setNotificationTtsSpeaking(speaking: Boolean) {
         audioPlayer.setTtsDucking(speaking)
+    }
+
+    fun requestPhoneSpeak(requestId: String, text: String, duckMedia: Boolean) {
+        val clean = text.trim()
+        if (clean.isEmpty()) {
+            stopPhoneSpeak()
+            return
+        }
+        _phoneSpeakState.value = ControlPacket.SpeakState(requestId = requestId, speaking = true)
+        scope.launch {
+            val ok = controlClient.send(
+                ControlPacket.SpeakText(
+                    requestId = requestId,
+                    text = clean,
+                    duckMedia = duckMedia,
+                )
+            )
+            if (!ok && _phoneSpeakState.value.requestId == requestId) {
+                _phoneSpeakState.value = ControlPacket.SpeakState()
+            }
+        }
+    }
+
+    fun stopPhoneSpeak() {
+        val wasSpeaking = _phoneSpeakState.value.speaking
+        _phoneSpeakState.value = ControlPacket.SpeakState()
+        if (wasSpeaking) {
+            scope.launch {
+                controlClient.send(ControlPacket.SpeakText(requestId = "", text = "", duckMedia = false))
+            }
+        }
     }
 
     fun setQualityPreset(preset: QualityPreset) {
@@ -786,6 +832,7 @@ class ReceiverConnectionManager(context: Context) {
 
         voiceSentResetJob?.cancel()
         micStartDelayJob?.cancel()
+        stopPhoneSpeak()
         if (_assistantState.value.phase.isActive) {
             cancelVoiceAssistant()
         }
@@ -841,6 +888,7 @@ class ReceiverConnectionManager(context: Context) {
     fun confirmVoiceReplySend(notificationKey: String, replyText: String) {
         val trimmed = replyText.trim()
         if (trimmed.isEmpty()) return
+        stopPhoneSpeak()
         micStartDelayJob?.cancel()
         carMicStreamer.stop()
         audioPlayer.setVoiceMuted(false)
@@ -883,6 +931,7 @@ class ReceiverConnectionManager(context: Context) {
 
     fun cancelVoiceReply(silent: Boolean = false) {
         val wasActive = _voiceReplyState.value.isActive
+        stopPhoneSpeak()
         micStartDelayJob?.cancel()
         voiceSentResetJob?.cancel()
         carMicStreamer.stop()
@@ -1017,6 +1066,7 @@ class ReceiverConnectionManager(context: Context) {
         audioPlayer.setVoiceMuted(false)
         _assistantState.value = ControlPacket.AssistantState()
         _voiceReplyState.value = VoiceReplyUiState()
+        _phoneSpeakState.value = ControlPacket.SpeakState()
     }
 
     fun launchAppInPane(targetPane: TargetPane, packageName: String) {
@@ -1200,6 +1250,16 @@ class ReceiverConnectionManager(context: Context) {
                             onPipState = { pip ->
                                 _pipState.value = pip
                             },
+                            onSpeakState = { speak ->
+                                if (speak.speaking) {
+                                    _phoneSpeakState.value = speak
+                                } else {
+                                    val cur = _phoneSpeakState.value
+                                    if (speak.requestId.isBlank() || cur.requestId == speak.requestId) {
+                                        _phoneSpeakState.value = ControlPacket.SpeakState()
+                                    }
+                                }
+                            },
                         )
                     } catch (e: CancellationException) {
                         throw e
@@ -1210,6 +1270,7 @@ class ReceiverConnectionManager(context: Context) {
                     if (connectedAny) {
                         pinnedTarget = null
                         _activeNotification.value = null
+                        _phoneSpeakState.value = ControlPacket.SpeakState()
                         break
                     }
                 }

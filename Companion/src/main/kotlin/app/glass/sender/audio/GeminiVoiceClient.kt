@@ -27,16 +27,40 @@ data class GlassVoiceCommandResult(
     val spokenReply: String,
 )
 
+enum class GlassGeminiVoice(
+    val voiceName: String,
+    val label: String,
+    val styleHint: String,
+) {
+    KORE("Kore", "Kore", "Warm & clear"),
+    AOEDE("Aoede", "Aoede", "Natural & friendly"),
+    PUCK("Puck", "Puck", "Upbeat & lively"),
+    CHARON("Charon", "Charon", "Deep & calm"),
+    FENRIR("Fenrir", "Fenrir", "Crisp & confident"),
+    LEDA("Leda", "Leda", "Soft & smooth");
+
+    companion object {
+        fun fromName(name: String?): GlassGeminiVoice =
+            entries.firstOrNull { it.voiceName.equals(name?.trim(), ignoreCase = true) } ?: KORE
+    }
+}
+
+data class SynthesizedAudio(
+    val pcm16Le: ByteArray,
+    val sampleRate: Int,
+    val channels: Int,
+    val modelUsed: String,
+)
+
 /**
- * Lightweight zero-dependency REST client for **Gemini 3.x Flash** native audio understanding.
+ * Lightweight zero-dependency REST client for **Gemini 3.x Flash** native audio understanding
+ * AND **Gemini 3.8 Flash TTS** natural human speech synthesis.
  *
- * Uses a smart free-tier model waterfall:
- * 1. `gemini-3.6-flash` (top free full-intelligence Flash model, native audio, 250k TPM)
- * 2. `gemini-3.5-flash-lite` (highest free daily quota fallback — 500–1,500 RPD, 15 RPM, 250k TPM)
- * 3. `gemini-flash-latest` / `gemini-flash-lite-latest` (future-proof rolling aliases)
+ * Uses smart free-tier model waterfalls:
+ * - Understanding / Transcription: `gemini-3.6-flash` → `gemini-3.5-flash-lite` → `gemini-flash-latest`
+ * - Human Speech Synthesis (TTS): `gemini-3.8-flash-tts` → `gemini-3.8-flash-lite-tts` → `gemini-2.5-flash-preview-tts`
  *
- * Automatically falls back cleanly on `429 RESOURCE_EXHAUSTED` or model deprecation/unavailability,
- * and uses Gemini 3.x `thinkingConfig.thinkingLevel = "minimal"` for sub-second car responses.
+ * Automatically falls back cleanly on `429 RESOURCE_EXHAUSTED` or model deprecation/unavailability.
  */
 object GeminiVoiceClient {
 
@@ -48,8 +72,14 @@ object GeminiVoiceClient {
         "gemini-flash-latest",
         "gemini-flash-lite-latest",
     )
+    private val TTS_MODEL_WATERFALL = listOf(
+        "gemini-3.8-flash-tts",
+        "gemini-3.8-flash-lite-tts",
+        "gemini-2.5-flash-preview-tts",
+    )
     private const val CONNECT_TIMEOUT_MS = 6_000
     private const val READ_TIMEOUT_MS = 14_000
+    private val RATE_REGEX = Regex("rate=(\\d+)", RegexOption.IGNORE_CASE)
 
     fun testApiKey(apiKey: String): Result<String> {
         val cleanKey = apiKey.trim()
@@ -75,6 +105,70 @@ object GeminiVoiceClient {
         return postWithModelWaterfall(cleanKey, body).map { (model, _) ->
             "Connected · $model"
         }
+    }
+
+    /**
+     * Synthesizes natural human speech PCM using Gemini Native TTS (`gemini-3.8-flash-tts` →
+     * `gemini-3.8-flash-lite-tts` → `gemini-2.5-flash-preview-tts`), decoding both RIFF WAV
+     * and raw 24 kHz Linear PCM (`audio/L16;codec=pcm;rate=24000`) transparently.
+     */
+    fun synthesizeSpeechPcm(
+        apiKey: String,
+        text: String,
+        voiceName: String = GlassGeminiVoice.KORE.voiceName,
+    ): Result<SynthesizedAudio> {
+        val cleanKey = apiKey.trim()
+        val cleanText = text.trim()
+        if (cleanKey.isEmpty()) return Result.failure(IllegalStateException("Gemini API key missing"))
+        if (cleanText.isEmpty()) return Result.failure(IllegalArgumentException("Text is empty"))
+
+        val safeVoice = GlassGeminiVoice.fromName(voiceName).voiceName
+        val styledPrompt = "Say the following in a warm, natural, calm voice: $cleanText"
+        val body = JSONObject().apply {
+            put(
+                "contents",
+                JSONArray().put(
+                    JSONObject().apply {
+                        put("role", "user")
+                        put("parts", JSONArray().put(JSONObject().put("text", styledPrompt)))
+                    }
+                ),
+            )
+            put(
+                "generationConfig",
+                JSONObject().apply {
+                    put("responseModalities", JSONArray().put("AUDIO"))
+                    put(
+                        "speechConfig",
+                        JSONObject().put(
+                            "voiceConfig",
+                            JSONObject().put(
+                                "prebuiltVoiceConfig",
+                                JSONObject().put("voiceName", safeVoice),
+                            ),
+                        ),
+                    )
+                },
+            )
+        }
+
+        var lastError: Throwable? = null
+        for (model in TTS_MODEL_WATERFALL) {
+            val attempt = postGenerateAudio(model, cleanKey, body)
+            if (attempt.isSuccess) {
+                return attempt
+            }
+            val err = attempt.exceptionOrNull()
+            lastError = err
+            val msg = err?.message.orEmpty()
+            if (msg.contains("API_KEY_INVALID", ignoreCase = true) ||
+                msg.contains("API key not valid", ignoreCase = true)
+            ) {
+                return Result.failure(err ?: IllegalStateException("Invalid API key"))
+            }
+            Log.i(TAG, "TTS model $model unavailable/throttled ($msg); trying next TTS model…")
+        }
+        return Result.failure(lastError ?: IllegalStateException("Gemini TTS unavailable"))
     }
 
     fun transcribeNotificationReply(
@@ -363,6 +457,132 @@ object GeminiVoiceClient {
             conn?.disconnect()
         }
     }
+
+    private fun postGenerateAudio(
+        model: String,
+        apiKey: String,
+        requestBody: JSONObject,
+    ): Result<SynthesizedAudio> {
+        var conn: HttpURLConnection? = null
+        val endpoint = "$BASE_URL/$model:generateContent"
+        return try {
+            conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = READ_TIMEOUT_MS
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                setRequestProperty("x-goog-api-key", apiKey)
+            }
+            val bytes = requestBody.toString().toByteArray(Charsets.UTF_8)
+            conn.outputStream.use { it.write(bytes) }
+
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val responseText = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+
+            if (code !in 200..299) {
+                val errMsg = runCatching {
+                    JSONObject(responseText).optJSONObject("error")?.optString("message")
+                }.getOrNull().orEmpty().ifBlank { "HTTP $code" }
+                Log.w(TAG, "Gemini TTS error ($model, HTTP $code): $errMsg")
+                return Result.failure(IllegalStateException(errMsg))
+            }
+
+            val root = JSONObject(responseText)
+            val parts = root.optJSONArray("candidates")
+                ?.optJSONObject(0)
+                ?.optJSONObject("content")
+                ?.optJSONArray("parts")
+                ?: return Result.failure(IllegalStateException("TTS response missing audio parts"))
+
+            for (i in 0 until parts.length()) {
+                val part = parts.optJSONObject(i) ?: continue
+                val inline = part.optJSONObject("inlineData") ?: part.optJSONObject("inline_data") ?: continue
+                val b64 = inline.optString("data", "")
+                if (b64.isBlank()) continue
+                val mime = inline.optString("mimeType", inline.optString("mime_type", ""))
+                val decoded = Base64.decode(b64, Base64.DEFAULT)
+                if (decoded.size < 16) continue
+                val parsed = decodeAudioPayloadToPcm(decoded, mime, model)
+                if (parsed.pcm16Le.isNotEmpty()) {
+                    return Result.success(parsed)
+                }
+            }
+            Result.failure(IllegalStateException("No inline audio returned by $model"))
+        } catch (e: Exception) {
+            Log.w(TAG, "Gemini TTS request failed ($model): ${e.message}")
+            Result.failure(e)
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    /**
+     * Handles both RIFF WAV containers (`audio/wav`) and raw Linear PCM (`audio/L16;codec=pcm;rate=24000`)
+     * so playback speed & channel count are always exact.
+     */
+    private fun decodeAudioPayloadToPcm(
+        rawBytes: ByteArray,
+        mimeType: String,
+        modelUsed: String,
+    ): SynthesizedAudio {
+        // Check for RIFF/WAVE container header
+        if (rawBytes.size >= 44 &&
+            rawBytes[0] == 'R'.code.toByte() &&
+            rawBytes[1] == 'I'.code.toByte() &&
+            rawBytes[2] == 'F'.code.toByte() &&
+            rawBytes[3] == 'F'.code.toByte() &&
+            rawBytes[8] == 'W'.code.toByte() &&
+            rawBytes[9] == 'A'.code.toByte() &&
+            rawBytes[10] == 'V'.code.toByte() &&
+            rawBytes[11] == 'E'.code.toByte()
+        ) {
+            var channels = 1
+            var sampleRate = 24_000
+            var offset = 12
+            while (offset + 8 <= rawBytes.size) {
+                val chunkId = String(rawBytes, offset, 4, Charsets.US_ASCII)
+                val chunkSize = readIntLe(rawBytes, offset + 4).coerceAtLeast(0)
+                val dataStart = offset + 8
+                if (chunkId == "fmt " && dataStart + 16 <= rawBytes.size) {
+                    channels = readShortLe(rawBytes, dataStart + 2).coerceIn(1, 2)
+                    sampleRate = readIntLe(rawBytes, dataStart + 4).coerceIn(8_000, 96_000)
+                } else if (chunkId == "data" && dataStart <= rawBytes.size) {
+                    val dataEnd = (dataStart + chunkSize).coerceAtMost(rawBytes.size)
+                    val evenLen = (dataEnd - dataStart) and 1.inv()
+                    return SynthesizedAudio(
+                        pcm16Le = rawBytes.copyOfRange(dataStart, dataStart + evenLen),
+                        sampleRate = sampleRate,
+                        channels = channels,
+                        modelUsed = modelUsed,
+                    )
+                }
+                offset = dataStart + chunkSize + (chunkSize and 1)
+            }
+        }
+
+        // Raw Linear PCM (e.g. audio/L16;codec=pcm;rate=24000)
+        val parsedRate = RATE_REGEX.find(mimeType)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            ?.coerceIn(8_000, 96_000) ?: 24_000
+        val evenLen = rawBytes.size and 1.inv()
+        val pcm = if (evenLen == rawBytes.size) rawBytes else rawBytes.copyOf(evenLen)
+        return SynthesizedAudio(
+            pcm16Le = pcm,
+            sampleRate = parsedRate,
+            channels = 1,
+            modelUsed = modelUsed,
+        )
+    }
+
+    private fun readShortLe(b: ByteArray, off: Int): Int =
+        (b[off].toInt() and 0xFF) or ((b[off + 1].toInt() and 0xFF) shl 8)
+
+    private fun readIntLe(b: ByteArray, off: Int): Int =
+        (b[off].toInt() and 0xFF) or
+            ((b[off + 1].toInt() and 0xFF) shl 8) or
+            ((b[off + 2].toInt() and 0xFF) shl 16) or
+            ((b[off + 3].toInt() and 0xFF) shl 24)
 
     private fun parseJsonLenient(raw: String): JSONObject? {
         val trimmed = raw.trim()

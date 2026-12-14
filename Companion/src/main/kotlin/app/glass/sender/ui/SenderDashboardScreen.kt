@@ -63,6 +63,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import app.glass.protocol.StreamState
 import app.glass.sender.audio.AudioCaptureHealth
+import app.glass.sender.audio.GlassGeminiVoice
 import app.glass.sender.data.DisplayMode
 import app.glass.sender.network.SenderHostUiState
 import app.glass.sender.shizuku.ShizukuStatus
@@ -93,6 +94,9 @@ fun SenderDashboardScreen(
     onSelectCarDpi: (Int) -> Unit,
     onSaveGeminiApiKey: (String) -> Unit,
     onTestGeminiApiKey: (String, (Boolean, String) -> Unit) -> Unit,
+    onSelectGeminiVoice: (String) -> Unit,
+    onToggleUseGeminiTts: (Boolean) -> Unit,
+    onPreviewVoice: (apiKey: String, voiceName: String, useGeminiTts: Boolean, onDone: () -> Unit) -> Unit,
     onStartSession: () -> Unit,
     onStopSession: () -> Unit,
     onConfigureShizuku: () -> Unit,
@@ -635,11 +639,16 @@ fun SenderDashboardScreen(
                     }
                 }
 
-                // Glass Voice (Gemini 2.5 Flash) Configuration Card
+                // Glass Voice (Gemini 3.x Flash + Gemini 3.8 Flash TTS) Configuration Card
                 GlassVoiceApiKeyCard(
                     savedApiKey = hostState.settings.geminiApiKey,
+                    selectedVoiceName = hostState.settings.geminiVoiceName,
+                    useGeminiTts = hostState.settings.useGeminiTts,
                     onSaveKey = onSaveGeminiApiKey,
                     onTestKey = onTestGeminiApiKey,
+                    onSelectVoice = onSelectGeminiVoice,
+                    onToggleUseGeminiTts = onToggleUseGeminiTts,
+                    onPreviewVoice = onPreviewVoice,
                 )
 
                 // Readiness Section
@@ -995,14 +1004,22 @@ private fun ReadinessRow(
 @Composable
 private fun GlassVoiceApiKeyCard(
     savedApiKey: String,
+    selectedVoiceName: String,
+    useGeminiTts: Boolean,
     onSaveKey: (String) -> Unit,
     onTestKey: (String, (Boolean, String) -> Unit) -> Unit,
+    onSelectVoice: (String) -> Unit,
+    onToggleUseGeminiTts: (Boolean) -> Unit,
+    onPreviewVoice: (apiKey: String, voiceName: String, useGeminiTts: Boolean, onDone: () -> Unit) -> Unit,
 ) {
     var draftKey by rememberSaveable(savedApiKey) { mutableStateOf(savedApiKey) }
     var revealKey by rememberSaveable { mutableStateOf(false) }
     var testing by remember { mutableStateOf(false) }
+    var previewing by remember { mutableStateOf(false) }
     var testStatus by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
     val hasSavedKey = savedApiKey.isNotBlank()
+    val effectiveKey = draftKey.trim().ifBlank { savedApiKey.trim() }
+    val activeVoice = remember(selectedVoiceName) { GlassGeminiVoice.fromName(selectedVoiceName) }
 
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text(
@@ -1171,6 +1188,152 @@ private fun GlassVoiceApiKeyCard(
                         style = MaterialTheme.typography.bodyMedium,
                         color = if (ok) CompanionColors.Ready else CompanionColors.Danger,
                     )
+                }
+
+                HorizontalDivider(color = CompanionColors.Hairline)
+
+                // Unified Natural Voice TTS Toggle (Assistant + Listen + Reply Readback)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onToggleUseGeminiTts(!useGeminiTts) }
+                        .padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text(
+                            text = "Gemini Natural Voice",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = CompanionColors.TextPrimary,
+                        )
+                        Text(
+                            text = if (useGeminiTts) {
+                                "3.8 Flash TTS for Assistant, Listen & Reply Readback · Neural fallback offline"
+                            } else {
+                                "Using on-device Neural TTS (fast & offline)"
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = CompanionColors.TextSecondary,
+                        )
+                    }
+                    Switch(
+                        checked = useGeminiTts,
+                        onCheckedChange = onToggleUseGeminiTts,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color(0xFF031521),
+                            checkedTrackColor = CompanionColors.Accent,
+                            uncheckedThumbColor = CompanionColors.TextSecondary,
+                            uncheckedTrackColor = CompanionColors.CardElevated,
+                        ),
+                    )
+                }
+
+                // Voice Picker header + Live Preview pill
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = if (useGeminiTts) "VOICE · ${activeVoice.label.uppercase()}" else "NEURAL FALLBACK",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = CompanionColors.TextTertiary,
+                    )
+
+                    Surface(
+                        shape = CircleShape,
+                        color = if (previewing) {
+                            CompanionColors.Accent.copy(alpha = 0.22f)
+                        } else {
+                            CompanionColors.AccentSoft
+                        },
+                        border = BorderStroke(
+                            1.dp,
+                            if (previewing) CompanionColors.Accent else CompanionColors.Accent.copy(alpha = 0.45f),
+                        ),
+                        enabled = !previewing,
+                        onClick = {
+                            previewing = true
+                            onPreviewVoice(effectiveKey, activeVoice.voiceName, useGeminiTts) {
+                                previewing = false
+                            }
+                        },
+                    ) {
+                        Text(
+                            text = if (previewing) "Speaking…" else "Preview Voice",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = CompanionColors.TextPrimary,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        )
+                    }
+                }
+
+                AnimatedVisibility(visible = useGeminiTts) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        GlassGeminiVoice.entries.chunked(2).forEach { rowVoices ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                rowVoices.forEach { voice ->
+                                    val selected = voice == activeVoice
+                                    Surface(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .defaultMinSize(minHeight = 56.dp),
+                                        shape = RoundedCornerShape(16.dp),
+                                        color = if (selected) {
+                                            CompanionColors.AccentSoft
+                                        } else {
+                                            Color.White.copy(alpha = 0.035f)
+                                        },
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (selected) CompanionColors.Accent else CompanionColors.Hairline,
+                                        ),
+                                        onClick = { onSelectVoice(voice.voiceName) },
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = voice.label,
+                                                    style = MaterialTheme.typography.labelLarge,
+                                                    color = CompanionColors.TextPrimary,
+                                                )
+                                                Text(
+                                                    text = voice.styleHint,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = if (selected) {
+                                                        CompanionColors.TextPrimary.copy(alpha = 0.80f)
+                                                    } else {
+                                                        CompanionColors.TextSecondary
+                                                    },
+                                                )
+                                            }
+                                            if (selected) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(8.dp)
+                                                        .clip(CircleShape)
+                                                        .background(CompanionColors.Accent),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

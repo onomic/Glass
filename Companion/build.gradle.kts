@@ -23,8 +23,8 @@ android {
         applicationId = "app.glass.sender"
         minSdk = 30
         targetSdk = 36
-        versionCode = 15
-        versionName = "0.8.1"
+        versionCode = 16
+        versionName = "0.8.2"
     }
 
     signingConfigs {

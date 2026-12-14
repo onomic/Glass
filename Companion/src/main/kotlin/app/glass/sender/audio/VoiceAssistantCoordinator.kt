@@ -26,9 +26,11 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import java.util.Locale
@@ -54,6 +56,8 @@ class VoiceAssistantCoordinator(
     private val mediaDockBridge: MediaAndDockBridge,
     private val carMicServer: CarMicServer,
     private val apiKeyProvider: () -> String,
+    private val voiceNameProvider: () -> String,
+    private val useGeminiTtsProvider: () -> Boolean,
     private val primaryDisplayIdProvider: () -> Int,
     private val onLaunchApp: (TargetPane, String) -> Unit,
     private val onApplyLayoutMode: (CarLayoutMode) -> Unit,
@@ -89,6 +93,10 @@ class VoiceAssistantCoordinator(
 
     private var assistantJob: Job? = null
     private var voiceReplyJob: Job? = null
+    private var speakRequestJob: Job? = null
+
+    @Volatile
+    private var activeSpeakRequestId: String? = null
 
     @Volatile
     private var activeCaptureStopSignal: CompletableDeferred<Unit>? = null
@@ -199,14 +207,85 @@ class VoiceAssistantCoordinator(
         }
     }
 
+    fun handleSpeakText(packet: ControlPacket.SpeakText) {
+        val cleanText = packet.text.trim()
+        if (cleanText.isEmpty()) {
+            val prevId = activeSpeakRequestId
+            activeSpeakRequestId = null
+            speakRequestJob?.cancel()
+            speakRequestJob = null
+            voiceSpeaker.stop()
+            scope.launch(Dispatchers.IO) {
+                sendControlPacket(ControlPacket.SpeakState(requestId = prevId.orEmpty(), speaking = false))
+            }
+            return
+        }
+
+        val reqId = packet.requestId
+        activeSpeakRequestId = reqId
+        speakRequestJob?.cancel()
+        speakRequestJob = scope.launch(Dispatchers.IO) {
+            try {
+                voiceSpeaker.stop()
+                sendControlPacket(ControlPacket.SpeakState(requestId = reqId, speaking = true))
+                voiceSpeaker.speakAndWait(
+                    text = cleanText,
+                    apiKey = apiKeyProvider().trim(),
+                    voiceName = voiceNameProvider(),
+                    useGeminiTts = useGeminiTtsProvider(),
+                    duckMedia = packet.duckMedia,
+                )
+            } catch (c: CancellationException) {
+                throw c
+            } catch (e: Exception) {
+                Log.w(TAG, "SpeakText($reqId) failed: ${e.message}")
+            } finally {
+                if (activeSpeakRequestId == reqId) {
+                    activeSpeakRequestId = null
+                    withContext(NonCancellable) {
+                        sendControlPacket(ControlPacket.SpeakState(requestId = reqId, speaking = false))
+                    }
+                }
+            }
+        }
+    }
+
+    fun previewVoice(
+        apiKey: String,
+        voiceName: String,
+        useGeminiTts: Boolean,
+        onComplete: () -> Unit = {},
+    ) {
+        speakRequestJob?.cancel()
+        speakRequestJob = scope.launch(Dispatchers.IO) {
+            try {
+                voiceSpeaker.stop()
+                val label = GlassGeminiVoice.fromName(voiceName).label
+                voiceSpeaker.speakAndWait(
+                    text = "Hi, I'm $label. Glass is ready whenever you are.",
+                    apiKey = apiKey.trim(),
+                    voiceName = voiceName,
+                    useGeminiTts = useGeminiTts,
+                    duckMedia = true,
+                )
+            } finally {
+                onComplete()
+            }
+        }
+    }
+
     fun onClientDisconnected() {
         scope.launch(Dispatchers.IO) {
+            speakRequestJob?.cancel()
+            speakRequestJob = null
+            activeSpeakRequestId = null
             stopNotificationReplyInternal(resumeMedia = true)
             stopAssistantInternal(sendIdle = false, resumeMedia = true)
         }
     }
 
     fun shutdown() {
+        speakRequestJob?.cancel()
         assistantJob?.cancel()
         voiceReplyJob?.cancel()
         fallbackTranscriber.cancel()
@@ -477,9 +556,15 @@ class VoiceAssistantCoordinator(
             subtitle = clean.take(120),
             carMicInjected = false,
         )
-        // Small beat lets Receiver unmute CarAudioPlayer cleanly before phone TTS begins over REMOTE_SUBMIX
+        // Small beat lets Receiver unmute CarAudioPlayer cleanly before audio streams over REMOTE_SUBMIX
         delay(120L)
-        voiceSpeaker.speakAndWait(clean)
+        voiceSpeaker.speakAndWait(
+            text = clean,
+            apiKey = apiKeyProvider().trim(),
+            voiceName = voiceNameProvider(),
+            useGeminiTts = useGeminiTtsProvider(),
+            duckMedia = false,
+        )
         delay(220L)
     }
 

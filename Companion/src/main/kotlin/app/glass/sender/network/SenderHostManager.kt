@@ -130,6 +130,8 @@ class SenderHostManager(context: Context) {
             mediaDockBridge = mediaDockBridge,
             carMicServer = carMicServer,
             apiKeyProvider = { preferences.settings.value.geminiApiKey },
+            voiceNameProvider = { preferences.settings.value.geminiVoiceName },
+            useGeminiTtsProvider = { preferences.settings.value.useGeminiTts },
             primaryDisplayIdProvider = { mirrorSession?.primaryCarDisplayId() ?: -1 },
             onLaunchApp = { pane, pkg ->
                 mirrorSession?.launchPackageInPane(pane, pkg)
@@ -211,6 +213,10 @@ class SenderHostManager(context: Context) {
 
             override fun onVoiceSessionControl(control: ControlPacket.VoiceSessionControl) {
                 voiceCoordinator.handleVoiceSessionControl(control)
+            }
+
+            override fun onSpeakText(packet: ControlPacket.SpeakText) {
+                voiceCoordinator.handleSpeakText(packet)
             }
 
             override fun onPipCommand(command: ControlPacket.PipCommand) {
@@ -488,6 +494,28 @@ class SenderHostManager(context: Context) {
 
     fun setGeminiApiKey(apiKey: String) {
         preferences.setGeminiApiKey(apiKey)
+    }
+
+    fun setGeminiVoiceName(voiceName: String) {
+        preferences.setGeminiVoiceName(voiceName)
+    }
+
+    fun setUseGeminiTts(enabled: Boolean) {
+        preferences.setUseGeminiTts(enabled)
+    }
+
+    fun previewVoice(
+        apiKey: String,
+        voiceName: String,
+        useGeminiTts: Boolean,
+        onComplete: () -> Unit,
+    ) {
+        voiceCoordinator.previewVoice(
+            apiKey = apiKey,
+            voiceName = voiceName,
+            useGeminiTts = useGeminiTts,
+            onComplete = onComplete,
+        )
     }
 
     fun testGeminiApiKey(apiKey: String, onResult: (Boolean, String) -> Unit) {

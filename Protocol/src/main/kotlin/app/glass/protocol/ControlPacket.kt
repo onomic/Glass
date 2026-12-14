@@ -19,6 +19,7 @@ enum class ControlPacketType(val wireId: Byte) {
     CANCEL_ASSISTANT(0x16),
     VOICE_SESSION_CONTROL(0x17),
     PIP_COMMAND(0x18),
+    SPEAK_TEXT(0x19),
     REQUEST_KEYFRAME(0x20),
     SESSION_CONFIG(0x21),
     LAYOUT_CONFIG(0x22),
@@ -32,7 +33,8 @@ enum class ControlPacketType(val wireId: Byte) {
     CAR_NOTIFICATION_DISMISS(0x44),
     ASSISTANT_STATE(0x45),
     VOICE_TRANSCRIPT(0x46),
-    PIP_STATE(0x47);
+    PIP_STATE(0x47),
+    SPEAK_STATE(0x48);
 
     companion object {
         fun fromWireId(id: Byte): ControlPacketType =
@@ -534,6 +536,30 @@ sealed class ControlPacket {
     ) : ControlPacket() {
         override val packetType: ControlPacketType = ControlPacketType.PIP_STATE
     }
+
+    /**
+     * Receiver -> Sender request to speak text using the phone's unified human voice
+     * (Gemini 3.8 Flash TTS with neural TTS fallback) over Wi-Fi Audio (`USAGE_MEDIA`).
+     * Passing empty `text` immediately stops any active speech.
+     */
+    data class SpeakText(
+        val requestId: String,
+        val text: String,
+        val duckMedia: Boolean = true,
+    ) : ControlPacket() {
+        override val packetType: ControlPacketType = ControlPacketType.SPEAK_TEXT
+    }
+
+    /**
+     * Sender -> Receiver lifecycle callback for [SpeakText] so the head unit knows
+     * exactly when natural read-aloud / reply readback starts and finishes.
+     */
+    data class SpeakState(
+        val requestId: String = "",
+        val speaking: Boolean = false,
+    ) : ControlPacket() {
+        override val packetType: ControlPacketType = ControlPacketType.SPEAK_STATE
+    }
 }
 
 /**
@@ -558,6 +584,8 @@ object ControlFraming {
     private const val FLAG_ASSISTANT_CAR_MIC = 0x01
     private const val FLAG_TRANSCRIPT_FINAL = 0x01
     private const val FLAG_PIP_ACTIVE = 0x01
+    private const val FLAG_SPEAK_DUCK_MEDIA = 0x01
+    private const val FLAG_SPEAK_ACTIVE = 0x01
     private const val PIP_COMMAND_PAYLOAD_SIZE = 2
 
     fun write(output: DataOutputStream, packet: ControlPacket, flush: Boolean = true) {
@@ -854,6 +882,27 @@ object ControlFraming {
                 put(pkgBytes)
                 putShort(labelBytes.size.toShort())
                 put(labelBytes)
+            }.array()
+        }
+
+        is ControlPacket.SpeakText -> {
+            val idBytes = truncateUtf8(packet.requestId, GlassConstants.MAX_MEDIA_TEXT_BYTES)
+            val textBytes = truncateUtf8(packet.text, GlassConstants.MAX_NOTIFICATION_TEXT_BYTES)
+            ByteBuffer.allocate(1 + 2 + idBytes.size + 2 + textBytes.size).apply {
+                put(if (packet.duckMedia) FLAG_SPEAK_DUCK_MEDIA.toByte() else 0)
+                putShort(idBytes.size.toShort())
+                put(idBytes)
+                putShort(textBytes.size.toShort())
+                put(textBytes)
+            }.array()
+        }
+
+        is ControlPacket.SpeakState -> {
+            val idBytes = truncateUtf8(packet.requestId, GlassConstants.MAX_MEDIA_TEXT_BYTES)
+            ByteBuffer.allocate(1 + 2 + idBytes.size).apply {
+                put(if (packet.speaking) FLAG_SPEAK_ACTIVE.toByte() else 0)
+                putShort(idBytes.size.toShort())
+                put(idBytes)
             }.array()
         }
     }
@@ -1195,6 +1244,40 @@ object ControlFraming {
                 corner = corner,
                 packageName = pkg,
                 appLabel = label,
+            )
+        }
+
+        ControlPacketType.SPEAK_TEXT -> {
+            val buf = ByteBuffer.wrap(payload)
+            if (buf.remaining() < 5) {
+                throw ProtocolException("SPEAK_TEXT payload too short: ${payload.size}")
+            }
+            val flags = buf.get().toInt() and 0xFF
+            val reqId = readUtf8Short(buf, GlassConstants.MAX_MEDIA_TEXT_BYTES, "speak.requestId")
+            val text = readUtf8Short(buf, GlassConstants.MAX_NOTIFICATION_TEXT_BYTES, "speak.text")
+            if (buf.remaining() != 0) {
+                throw ProtocolException("Trailing bytes in SPEAK_TEXT payload: ${buf.remaining()}")
+            }
+            ControlPacket.SpeakText(
+                requestId = reqId,
+                text = text,
+                duckMedia = (flags and FLAG_SPEAK_DUCK_MEDIA) != 0,
+            )
+        }
+
+        ControlPacketType.SPEAK_STATE -> {
+            val buf = ByteBuffer.wrap(payload)
+            if (buf.remaining() < 3) {
+                throw ProtocolException("SPEAK_STATE payload too short: ${payload.size}")
+            }
+            val flags = buf.get().toInt() and 0xFF
+            val reqId = readUtf8Short(buf, GlassConstants.MAX_MEDIA_TEXT_BYTES, "speakState.requestId")
+            if (buf.remaining() != 0) {
+                throw ProtocolException("Trailing bytes in SPEAK_STATE payload: ${buf.remaining()}")
+            }
+            ControlPacket.SpeakState(
+                requestId = reqId,
+                speaking = (flags and FLAG_SPEAK_ACTIVE) != 0,
             )
         }
     }

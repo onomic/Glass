@@ -142,6 +142,24 @@ class ControlPacketTest {
                 appLabel = "YouTube",
             ),
             ControlPacket.PipState(active = false, corner = PipCorner.BOTTOM_LEFT),
+            ControlPacket.SpeakText(
+                requestId = "reply:0|msg|42",
+                text = "Sending: On my way in ten minutes",
+                duckMedia = false,
+            ),
+            ControlPacket.SpeakText(
+                requestId = "",
+                text = "",
+                duckMedia = true,
+            ),
+            ControlPacket.SpeakState(
+                requestId = "reply:0|msg|42",
+                speaking = true,
+            ),
+            ControlPacket.SpeakState(
+                requestId = "reply:0|msg|42",
+                speaking = false,
+            ),
         )
 
         val baos = ByteArrayOutputStream()

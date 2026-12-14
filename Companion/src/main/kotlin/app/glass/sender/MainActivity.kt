@@ -219,6 +219,21 @@ class MainActivity : ComponentActivity() {
                             runOnUiThread { onResult(ok, msg) }
                         }
                     },
+                    onSelectGeminiVoice = { voiceName ->
+                        hostManager.setGeminiVoiceName(voiceName)
+                    },
+                    onToggleUseGeminiTts = { enabled ->
+                        hostManager.setUseGeminiTts(enabled)
+                    },
+                    onPreviewVoice = { key, voiceName, useGemini, onDone ->
+                        hostManager.previewVoice(
+                            apiKey = key,
+                            voiceName = voiceName,
+                            useGeminiTts = useGemini,
+                        ) {
+                            runOnUiThread { onDone() }
+                        }
+                    },
                     onStartSession = { startSelectedSession(hostState.settings.displayMode) },
                     onStopSession = { stopAllSessions() },
                     onConfigureShizuku = { handleShizukuAction(hostState.shizukuStatus) },
