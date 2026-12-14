@@ -9,6 +9,8 @@ import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.hardware.input.InputManager
 import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import android.util.SparseArray
@@ -44,6 +46,15 @@ class GlassShellDisplayService : IGlassShellService.Stub {
 
     private val lock = Any()
     private val slotDisplays = SparseArray<VirtualDisplay>()
+
+    private var linkedClientToken: IBinder? = null
+    private val clientDeathRecipient = IBinder.DeathRecipient {
+        Log.w(TAG, "Client process died — releasing all Car VirtualDisplays to prevent zombie leaks")
+        synchronized(lock) {
+            releaseAllDisplaysLocked()
+        }
+        exitProcess(0)
+    }
 
     @Volatile
     private var lastTouchWarnMs: Long = 0L
@@ -106,38 +117,38 @@ class GlassShellDisplayService : IGlassShellService.Stub {
                 return -1
             }
 
-            // IMPORTANT:
-            // 1. NEVER set VIRTUAL_DISPLAY_FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS (1 << 9): on OnePlus
-            //    OxygenOS / ColorOS foldables, system decorations spawn the stock System Launcher
-            //    onto our low-DPI VirtualDisplay, corrupting launcher DPI and wiping widgets/pages.
-            // 2. NEVER set VIRTUAL_DISPLAY_FLAG_STEAL_TOP_FOCUS_DISABLED (1 << 16) or
-            //    VIRTUAL_DISPLAY_FLAG_OWN_FOCUS (1 << 14): on Android 16 / OxygenOS 16 they prevent
-            //    VirtualDisplay apps from gaining touch focus when Display 0 is active, causing
-            //    InputDispatcher to silently drop every injected touch event.
-            val baseFull = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
-                FLAG_SUPPORTS_TOUCH or
-                FLAG_ROTATES_WITH_CONTENT or
-                FLAG_DESTROY_CONTENT_ON_REMOVAL or
-                FLAG_TRUSTED or
-                FLAG_OWN_DISPLAY_GROUP or
-                FLAG_ALWAYS_UNLOCKED or
-                FLAG_TOUCH_FEEDBACK_DISABLED
+            // IMPORTANT (Android 16 / OnePlus OxygenOS 16 verified via `dumpsys input` & `dumpsys power`):
+            // 1. NEVER set VIRTUAL_DISPLAY_FLAG_OWN_DISPLAY_GROUP (1 << 11) or ALWAYS_UNLOCKED (1 << 12):
+            //    creating an isolated DisplayGroup/PowerGroup on OxygenOS 16 starts non-interactive,
+            //    causing PhoneWindowManager to stamp injected touches with policyFlags=0x0b000000
+            //    (missing POLICY_FLAG_INTERACTIVE | POLICY_FLAG_PASS_TO_USER = 0x60000000) so
+            //    InputDispatcher silently drops every touch as DROP_REASON_POLICY until a 5s sleep/wake!
+            //    Keeping Car Displays in DisplayGroup 0 (mIsInteractive=true) gives policyFlags=0x6b000000
+            //    immediately from millisecond zero.
+            // 2. NEVER set VIRTUAL_DISPLAY_FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS (1 << 9): spawns OnePlus
+            //    System Launcher onto the low-DPI VirtualDisplay and corrupts launcher DPI / widgets.
+            // 3. NEVER set VIRTUAL_DISPLAY_FLAG_OWN_FOCUS (1 << 14) or STEAL_TOP_FOCUS_DISABLED (1 << 16).
+            ensureDefaultDisplayInteractive()
 
             val flagTiers = listOf(
-                // Tier 1: Proven full independent always-unlocked trusted automotive display (no sys decor)
-                baseFull,
-
-                // Tier 2: Without ALWAYS_UNLOCKED (no system launcher)
+                // Tier 1: Trusted touch-capable display in DisplayGroup 0 (interactive immediately!)
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
                     DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
                     FLAG_SUPPORTS_TOUCH or
                     FLAG_ROTATES_WITH_CONTENT or
                     FLAG_DESTROY_CONTENT_ON_REMOVAL or
                     FLAG_TRUSTED or
-                    FLAG_OWN_DISPLAY_GROUP,
+                    FLAG_TOUCH_FEEDBACK_DISABLED,
 
-                // Tier 3: Core trusted touch-capable virtual display
+                // Tier 2: Without TOUCH_FEEDBACK_DISABLED
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
+                    DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
+                    FLAG_SUPPORTS_TOUCH or
+                    FLAG_ROTATES_WITH_CONTENT or
+                    FLAG_DESTROY_CONTENT_ON_REMOVAL or
+                    FLAG_TRUSTED,
+
+                // Tier 3: Minimal trusted touch-capable virtual display
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
                     DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
                     FLAG_SUPPORTS_TOUCH or
@@ -154,7 +165,7 @@ class GlassShellDisplayService : IGlassShellService.Stub {
                         applyLocalImePolicy(displayId)
                         Log.i(
                             TAG,
-                            "Created slot=$slot VirtualDisplay id=$displayId (${width}x$height @ ${dpi}dpi, tier=${index + 1}, noSysDecor)",
+                            "Created slot=$slot VirtualDisplay id=$displayId (${width}x$height @ ${dpi}dpi, tier=${index + 1}, defaultGroup, noSysDecor)",
                         )
                         return displayId
                     }
@@ -196,9 +207,24 @@ class GlassShellDisplayService : IGlassShellService.Stub {
 
     override fun releaseAllDisplays() {
         synchronized(lock) {
-            val keys = IntArray(slotDisplays.size()) { slotDisplays.keyAt(it) }
-            for (slot in keys) {
-                releaseSlotLocked(slot)
+            releaseAllDisplaysLocked()
+        }
+    }
+
+    override fun registerClientToken(token: IBinder?) {
+        if (token == null) return
+        synchronized(lock) {
+            if (linkedClientToken === token) return
+            linkedClientToken?.let { old ->
+                runCatching { old.unlinkToDeath(clientDeathRecipient, 0) }
+            }
+            linkedClientToken = token
+            runCatching {
+                token.linkToDeath(clientDeathRecipient, 0)
+            }.onFailure {
+                Log.w(TAG, "Client token already dead on registration; cleaning up displays")
+                linkedClientToken = null
+                releaseAllDisplaysLocked()
             }
         }
     }
@@ -466,8 +492,29 @@ class GlassShellDisplayService : IGlassShellService.Stub {
     }
 
     override fun destroy() {
-        releaseAllDisplays()
+        synchronized(lock) {
+            linkedClientToken?.let { old ->
+                runCatching { old.unlinkToDeath(clientDeathRecipient, 0) }
+            }
+            linkedClientToken = null
+            releaseAllDisplaysLocked()
+        }
         exitProcess(0)
+    }
+
+    private fun releaseAllDisplaysLocked() {
+        val keys = IntArray(slotDisplays.size()) { slotDisplays.keyAt(it) }
+        for (slot in keys) {
+            releaseSlotLocked(slot)
+        }
+    }
+
+    private fun ensureDefaultDisplayInteractive() {
+        val pm = shellContext?.getSystemService(PowerManager::class.java) ?: return
+        if (!pm.isInteractive) {
+            Log.i(TAG, "Default display not interactive on Car Display start; sending KEYCODE_WAKEUP")
+            injectGlobalKeyEvent(KeyEvent.KEYCODE_WAKEUP)
+        }
     }
 
     private fun releaseSlotLocked(slot: Int) {
@@ -536,8 +583,6 @@ class GlassShellDisplayService : IGlassShellService.Stub {
         private const val FLAG_ROTATES_WITH_CONTENT = 1 shl 7
         private const val FLAG_DESTROY_CONTENT_ON_REMOVAL = 1 shl 8
         private const val FLAG_TRUSTED = 1 shl 10
-        private const val FLAG_OWN_DISPLAY_GROUP = 1 shl 11
-        private const val FLAG_ALWAYS_UNLOCKED = 1 shl 12
         private const val FLAG_TOUCH_FEEDBACK_DISABLED = 1 shl 13
         private const val DISPLAY_IME_POLICY_LOCAL = 0
         private const val TOUCH_WARN_THROTTLE_MS = 1_000L

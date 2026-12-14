@@ -317,10 +317,10 @@ private fun VideoCanvasContainer(
                                 }
                             }
                         } catch (c: CancellationException) {
-                            touchForwarder.reset()
+                            touchForwarder.cancelAllActive()
                             throw c
                         } catch (_: Throwable) {
-                            touchForwarder.reset()
+                            touchForwarder.cancelAllActive()
                         }
                     }
                 },

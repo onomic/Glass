@@ -16,4 +16,5 @@ interface IGlassShellService {
     boolean launchActivityOnDisplay(String packageName, String className, int displayId, boolean multipleTask);
     void destroy();
     boolean injectTouchPointers(int action, long downTimeMs, long eventTimeMs, int pointerCount, in int[] pointerIds, in float[] xs, in float[] ys, int displayId);
+    void registerClientToken(IBinder token);
 }

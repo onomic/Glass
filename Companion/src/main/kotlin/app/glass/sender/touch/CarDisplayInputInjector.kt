@@ -198,6 +198,8 @@ class CarDisplayInputInjector(
 
     fun onNavAction(action: NavAction) {
         val service = shellServiceProvider() ?: return
+        // Cancel any in-flight touch (e.g., Receiver left-edge system Back swipe) before injecting nav keys.
+        cancelAllPointers()
         val spec = layoutSpecProvider()
         val pane = if (spec.isSplit) activeVisualPane else VisualPane.PRIMARY
         val displayId = displayIdForPaneProvider(pane)

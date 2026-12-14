@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.os.Binder
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -57,6 +58,7 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val pipelineMutex = Mutex()
+    private val clientDeathToken = Binder()
 
     override val activeDisplayMode: DisplayMode = DisplayMode.CAR_DISPLAY
 
@@ -316,6 +318,7 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
         }
 
         shellService = svc
+        runCatching { svc.registerClientToken(clientDeathToken) }
         acquireWakeLock()
 
         val cfg = hostManager.currentSessionConfig()
@@ -564,6 +567,7 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
 
     private fun stopAndFinishUnlocked() {
         tearDownLocked()
+        hostManager.shizukuController.unbind()
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
     }

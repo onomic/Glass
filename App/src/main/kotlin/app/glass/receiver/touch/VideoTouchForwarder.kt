@@ -48,10 +48,23 @@ class VideoTouchForwarder(
             return
         }
 
-        // 1. If a tracked pointer got consumed by an overlay above us, cancel cleanly.
+        // 1. If ANY tracked pointer got consumed by an overlay or system gesture (even on UP!),
+        //    cancel cleanly so pointer 0 can never remain stranded in activePointers.
         for (change in changes) {
             val slotId = slotByComposeId[change.id.value]
-            if (slotId != null && slotId in activePointers && change.isConsumed && !change.changedToUpIgnoreConsumed()) {
+            if (slotId != null && slotId in activePointers && change.isConsumed) {
+                cancelAllActive()
+                return
+            }
+        }
+
+        // 1b. If a previously tracked compose pointer disappeared from `changes` without an UP, cancel cleanly.
+        if (slotByComposeId.isNotEmpty()) {
+            val presentIds = HashSet<Long>(changes.size * 2)
+            for (change in changes) {
+                presentIds.add(change.id.value)
+            }
+            if (slotByComposeId.keys.any { it !in presentIds }) {
                 cancelAllActive()
                 return
             }
