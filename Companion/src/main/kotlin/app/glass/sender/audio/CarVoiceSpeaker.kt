@@ -15,8 +15,10 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.net.HttpURLConnection
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -39,7 +41,9 @@ class CarVoiceSpeaker(context: Context) {
     private val audioManager = appContext.getSystemService(AudioManager::class.java)
     private val readySignal = CompletableDeferred<Boolean>()
     private val lock = Any()
-    private val cancelledFlag = AtomicBoolean(false)
+
+    @Volatile
+    private var activeSessionCancelled: AtomicBoolean? = null
 
     @Volatile
     private var activeCompletion: CompletableDeferred<Boolean>? = null
@@ -49,6 +53,12 @@ class CarVoiceSpeaker(context: Context) {
 
     @Volatile
     private var activePcmTrack: AudioTrack? = null
+
+    @Volatile
+    private var activeHttpConn: HttpURLConnection? = null
+
+    @Volatile
+    private var activeChunkQueue: LinkedBlockingQueue<ByteArray>? = null
 
     private var tts: TextToSpeech? = null
 
@@ -109,43 +119,50 @@ class CarVoiceSpeaker(context: Context) {
     ): Boolean {
         val clean = text.trim()
         if (clean.isEmpty()) return false
-        cancelledFlag.set(false)
+        val sessionCancelled = AtomicBoolean(false)
+        activeSessionCancelled?.set(true)
+        activeSessionCancelled = sessionCancelled
 
         val focusReq = if (duckMedia) requestTransientDuckFocus() else null
         try {
             if (useGeminiTts && apiKey.isNotBlank()) {
-                val synthesized = withContext(Dispatchers.IO) {
-                    GeminiVoiceClient.synthesizeSpeechPcm(
+                val playedViaGemini = withContext(Dispatchers.IO) {
+                    streamAndPlayGeminiTts(
                         apiKey = apiKey,
                         text = clean,
                         voiceName = voiceName,
+                        sessionCancelled = sessionCancelled,
                     )
-                }.getOrNull()
-
-                if (cancelledFlag.get()) return false
-                if (synthesized != null && synthesized.pcm16Le.isNotEmpty()) {
-                    Log.i(TAG, "Speaking via ${synthesized.modelUsed} (voice=$voiceName, ${synthesized.sampleRate}Hz)")
-                    return withContext(Dispatchers.IO) {
-                        playPcmBlocking(synthesized)
-                    }
                 }
-                Log.i(TAG, "Gemini TTS unavailable; seamlessly falling back to phone neural TTS")
+                if (playedViaGemini || sessionCancelled.get()) {
+                    return playedViaGemini
+                }
+                Log.i(TAG, "Gemini TTS stream unavailable; seamlessly falling back to phone neural TTS")
             }
 
-            if (cancelledFlag.get()) return false
-            return speakWithAndroidNeuralTts(clean, timeoutMs)
+            if (sessionCancelled.get()) return false
+            return speakWithAndroidNeuralTts(clean, timeoutMs, sessionCancelled)
         } finally {
+            if (activeSessionCancelled === sessionCancelled) {
+                activeSessionCancelled = null
+            }
             abandonDuckFocus(focusReq)
         }
     }
 
     fun stop() {
-        cancelledFlag.set(true)
+        activeSessionCancelled?.set(true)
         synchronized(lock) {
             activeUtteranceId = null
             activeCompletion?.complete(false)
             activeCompletion = null
         }
+        val conn = activeHttpConn
+        activeHttpConn = null
+        runCatching { conn?.disconnect() }
+
+        activeChunkQueue?.offer(EOF_SENTINEL)
+
         val track = activePcmTrack
         activePcmTrack = null
         runCatching { track?.pause() }
@@ -160,102 +177,186 @@ class CarVoiceSpeaker(context: Context) {
         tts = null
     }
 
-    private fun playPcmBlocking(audio: SynthesizedAudio): Boolean {
-        val stereoPcm = if (audio.channels == 1) {
-            monoToStereoWithEdgeFade(audio.pcm16Le, audio.sampleRate)
-        } else {
-            audio.pcm16Le
+    /**
+     * Streams real-time 24 kHz PCM chunks from Gemini 3.8 TTS (`:streamGenerateContent?alt=sse`)
+     * directly into a decoupled [AudioTrack] playback thread after a tiny ~120 ms jitter prebuffer.
+     * Returns `true` if Gemini audio played (or was cancelled mid-speech), or `false` if zero audio
+     * chunks arrived so the caller can fall back to on-device neural TTS.
+     */
+    private fun streamAndPlayGeminiTts(
+        apiKey: String,
+        text: String,
+        voiceName: String,
+        sessionCancelled: AtomicBoolean,
+    ): Boolean {
+        val chunkQueue = LinkedBlockingQueue<ByteArray>()
+        activeChunkQueue = chunkQueue
+        val emittedAnyChunk = AtomicBoolean(false)
+        var playerThread: Thread? = null
+
+        try {
+            val result = GeminiVoiceClient.streamSynthesizeSpeechPcm(
+                apiKey = apiKey,
+                text = text,
+                voiceName = voiceName,
+                cancelledFlag = sessionCancelled,
+                onConnectionOpen = { conn -> activeHttpConn = conn },
+                onPcmChunk = { pcm16Le, sampleRate, channels, modelUsed ->
+                    if (sessionCancelled.get() || pcm16Le.isEmpty()) return@streamSynthesizeSpeechPcm
+                    val isFirst = emittedAnyChunk.compareAndSet(false, true)
+                    if (isFirst) {
+                        Log.i(TAG, "Streaming Gemini TTS via $modelUsed (voice=$voiceName, ${sampleRate}Hz)")
+                        playerThread = Thread(
+                            { runStreamingAudioTrackConsumer(chunkQueue, sampleRate, sessionCancelled) },
+                            "GlassGeminiTtsPlayer",
+                        ).apply { start() }
+                    }
+                    val stereoChunk = if (channels == 1) {
+                        monoToStereo(pcm16Le, sampleRate, fadeIn = isFirst)
+                    } else {
+                        pcm16Le
+                    }
+                    chunkQueue.offer(stereoChunk)
+                },
+            )
+            // Signal clean EOF to player thread so buffered tail finishes smoothly
+            chunkQueue.offer(EOF_SENTINEL)
+            playerThread?.let { thread ->
+                runCatching { thread.join(25_000L) }
+            }
+            return emittedAnyChunk.get() || result.isSuccess
+        } finally {
+            if (activeChunkQueue === chunkQueue) activeChunkQueue = null
+            activeHttpConn = null
+            chunkQueue.offer(EOF_SENTINEL)
         }
+    }
 
-        val minBuf = AudioTrack.getMinBufferSize(
-            audio.sampleRate,
-            AudioFormat.CHANNEL_OUT_STEREO,
-            AudioFormat.ENCODING_PCM_16BIT,
-        ).coerceAtLeast(8_192)
-        val bufSize = maxOf(minBuf * 2, 16_384)
+    private fun runStreamingAudioTrackConsumer(
+        chunkQueue: LinkedBlockingQueue<ByteArray>,
+        sampleRate: Int,
+        sessionCancelled: AtomicBoolean,
+    ) {
+        // Prebuffer ~120 ms of stereo PCM (4 bytes/frame) to absorb SSE burst gaps without stuttering
+        val prebufferBytes = ((sampleRate * 4L * PREBUFFER_MS) / 1_000L).toInt().coerceAtLeast(4_096)
+        val initialChunks = ArrayList<ByteArray>(8)
+        var bufferedBytes = 0
+        var sawEof = false
 
-        val track = runCatching {
-            AudioTrack.Builder()
-                .setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build()
-                )
-                .setAudioFormat(
-                    AudioFormat.Builder()
-                        .setSampleRate(audio.sampleRate)
-                        .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
-                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                        .build()
-                )
-                .setBufferSizeInBytes(bufSize)
-                .setTransferMode(AudioTrack.MODE_STREAM)
-                .build()
-        }.onFailure {
-            Log.w(TAG, "Failed creating Gemini TTS AudioTrack: ${it.message}")
-        }.getOrNull() ?: return false
-
-        activePcmTrack = track
-        return try {
-            if (cancelledFlag.get()) return false
-            track.setVolume(1.0f)
-            track.play()
-            var offset = 0
-            val chunkSize = 4_096
-            while (offset < stereoPcm.size && !cancelledFlag.get()) {
-                val toWrite = minOf(chunkSize, stereoPcm.size - offset)
-                val written = track.write(stereoPcm, offset, toWrite, AudioTrack.WRITE_BLOCKING)
-                if (written <= 0) break
-                offset += written
+        try {
+            while (!sessionCancelled.get() && bufferedBytes < prebufferBytes) {
+                val next = chunkQueue.take()
+                if (next.isEmpty()) {
+                    sawEof = true
+                    break
+                }
+                initialChunks.add(next)
+                bufferedBytes += next.size
             }
-            if (!cancelledFlag.get()) {
-                // Allow AudioTrack stream buffer to drain cleanly through REMOTE_SUBMIX without clipping the tail
-                val drainMs = ((bufSize * 1_000L) / (audio.sampleRate * 4L)).coerceIn(200L, 420L)
-                Thread.sleep(drainMs)
+            if (sessionCancelled.get() || initialChunks.isEmpty()) return
+
+            val minBuf = AudioTrack.getMinBufferSize(
+                sampleRate,
+                AudioFormat.CHANNEL_OUT_STEREO,
+                AudioFormat.ENCODING_PCM_16BIT,
+            ).coerceAtLeast(8_192)
+            val bufSize = maxOf(minBuf * 2, 16_384)
+
+            val track = runCatching {
+                AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build()
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setSampleRate(sampleRate)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .build()
+                    )
+                    .setBufferSizeInBytes(bufSize)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build()
+            }.onFailure {
+                Log.w(TAG, "Failed creating streaming Gemini TTS AudioTrack: ${it.message}")
+            }.getOrNull() ?: return
+
+            activePcmTrack = track
+            try {
+                if (sessionCancelled.get()) return
+                track.setVolume(1.0f)
+                track.play()
+
+                fun writeFullChunk(stereoChunk: ByteArray) {
+                    var offset = 0
+                    val step = 4_096
+                    while (offset < stereoChunk.size && !sessionCancelled.get()) {
+                        val toWrite = minOf(step, stereoChunk.size - offset)
+                        val written = track.write(stereoChunk, offset, toWrite, AudioTrack.WRITE_BLOCKING)
+                        if (written <= 0) break
+                        offset += written
+                    }
+                }
+
+                for (chunk in initialChunks) {
+                    if (sessionCancelled.get()) break
+                    writeFullChunk(chunk)
+                }
+                initialChunks.clear()
+
+                while (!sawEof && !sessionCancelled.get()) {
+                    val next = chunkQueue.take()
+                    if (next.isEmpty()) {
+                        sawEof = true
+                        break
+                    }
+                    writeFullChunk(next)
+                }
+
+                if (!sessionCancelled.get()) {
+                    val drainMs = ((bufSize * 1_000L) / (sampleRate * 4L)).coerceIn(180L, 380L)
+                    Thread.sleep(drainMs)
+                    runCatching { track.stop() }
+                    Thread.sleep(70L)
+                } else {
+                    runCatching { track.pause() }
+                    runCatching { track.flush() }
+                    runCatching { track.stop() }
+                }
+            } finally {
+                if (activePcmTrack === track) activePcmTrack = null
+                if (sessionCancelled.get()) {
+                    runCatching { track.pause() }
+                    runCatching { track.flush() }
+                }
                 runCatching { track.stop() }
-                Thread.sleep(90L)
-            } else {
-                runCatching { track.pause() }
-                runCatching { track.flush() }
-                runCatching { track.stop() }
+                runCatching { track.release() }
             }
-            !cancelledFlag.get()
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
-            false
         } catch (e: Exception) {
-            Log.d(TAG, "Gemini TTS PCM playback ended: ${e.message}")
-            false
-        } finally {
-            if (activePcmTrack === track) activePcmTrack = null
-            if (cancelledFlag.get()) {
-                runCatching { track.pause() }
-                runCatching { track.flush() }
-            }
-            runCatching { track.stop() }
-            runCatching { track.release() }
+            Log.d(TAG, "Streaming Gemini TTS consumer ended: ${e.message}")
         }
     }
 
     /**
-     * Converts mono 16-bit LE PCM to stereo L/R interleaved PCM with 12 ms linear fade-in/out
-     * so `REMOTE_SUBMIX` captures it loudly with zero clicks or pops.
+     * Converts mono 16-bit LE PCM to stereo L/R interleaved PCM, applying a gentle 10 ms fade-in
+     * on the very first chunk so `REMOTE_SUBMIX` starts cleanly with zero pop.
      */
-    private fun monoToStereoWithEdgeFade(monoLe: ByteArray, sampleRate: Int): ByteArray {
+    private fun monoToStereo(monoLe: ByteArray, sampleRate: Int, fadeIn: Boolean): ByteArray {
         val sampleCount = monoLe.size / 2
         val out = ByteArray(sampleCount * 4)
-        val fadeSamples = ((sampleRate * 12) / 1_000).coerceIn(1, sampleCount / 2 + 1)
+        val fadeSamples = if (fadeIn) ((sampleRate * 10) / 1_000).coerceIn(1, sampleCount.coerceAtLeast(1)) else 0
 
         for (i in 0 until sampleCount) {
             val lo = monoLe[i * 2].toInt() and 0xFF
             val hi = monoLe[i * 2 + 1].toInt()
             var sample = (hi shl 8) or lo
-            if (i < fadeSamples) {
+            if (fadeIn && i < fadeSamples) {
                 sample = (sample * i) / fadeSamples
-            } else if (i >= sampleCount - fadeSamples) {
-                val rem = (sampleCount - 1 - i).coerceAtLeast(0)
-                sample = (sample * rem) / fadeSamples
             }
             val bLo = (sample and 0xFF).toByte()
             val bHi = ((sample shr 8) and 0xFF).toByte()
@@ -268,10 +369,14 @@ class CarVoiceSpeaker(context: Context) {
         return out
     }
 
-    private suspend fun speakWithAndroidNeuralTts(cleanText: String, timeoutMs: Long): Boolean {
+    private suspend fun speakWithAndroidNeuralTts(
+        cleanText: String,
+        timeoutMs: Long,
+        sessionCancelled: AtomicBoolean,
+    ): Boolean {
         val isReady = withTimeoutOrNull(2_500L) { readySignal.await() } ?: false
         val engine = tts ?: return false
-        if (!isReady || cancelledFlag.get()) return false
+        if (!isReady || sessionCancelled.get()) return false
 
         val id = UUID.randomUUID().toString()
         val deferred = CompletableDeferred<Boolean>()
@@ -362,5 +467,7 @@ class CarVoiceSpeaker(context: Context) {
 
     companion object {
         private const val TAG = "GlassCarVoiceSpeaker"
+        private const val PREBUFFER_MS = 120L
+        private val EOF_SENTINEL = ByteArray(0)
     }
 }
