@@ -319,6 +319,7 @@ sealed class ControlPacket {
         val streamState: StreamState,
         val accessibilityEnabled: Boolean,
         val lastTouchInjectOk: Boolean = true,
+        val audioStreaming: Boolean = false,
     ) : ControlPacket() {
         override val packetType: ControlPacketType = ControlPacketType.SENDER_STATUS
     }
@@ -428,6 +429,7 @@ object ControlFraming {
     private const val SENDER_STATUS_PAYLOAD_SIZE = 2
     private const val FLAG_ACCESSIBILITY_ENABLED = 0x01
     private const val FLAG_LAST_TOUCH_INJECT_OK = 0x02
+    private const val FLAG_AUDIO_STREAMING = 0x04
     private const val FLAG_MEDIA_PLAYING = 0x01
     private const val FLAG_NOTIF_CAN_REPLY = 0x01
     private const val FLAG_NOTIF_IS_MESSAGING = 0x02
@@ -569,6 +571,7 @@ object ControlFraming {
             var flags = 0
             if (packet.accessibilityEnabled) flags = flags or FLAG_ACCESSIBILITY_ENABLED
             if (packet.lastTouchInjectOk) flags = flags or FLAG_LAST_TOUCH_INJECT_OK
+            if (packet.audioStreaming) flags = flags or FLAG_AUDIO_STREAMING
             byteArrayOf(
                 packet.streamState.wireId,
                 flags.toByte(),
@@ -809,6 +812,7 @@ object ControlFraming {
                 streamState = state,
                 accessibilityEnabled = (flags and FLAG_ACCESSIBILITY_ENABLED) != 0,
                 lastTouchInjectOk = (flags and FLAG_LAST_TOUCH_INJECT_OK) != 0,
+                audioStreaming = (flags and FLAG_AUDIO_STREAMING) != 0,
             )
         }
 

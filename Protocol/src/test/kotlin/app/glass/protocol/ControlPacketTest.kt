@@ -37,11 +37,17 @@ class ControlPacketTest {
             ControlPacket.SwapPanes,
             ControlPacket.HeartbeatPing(timestampMs = 1_796_969_215_772L),
             ControlPacket.HeartbeatPong(echoedTimestampMs = 1_796_969_215_772L),
-            ControlPacket.SenderStatus(streamState = StreamState.STREAMING, accessibilityEnabled = true),
+            ControlPacket.SenderStatus(
+                streamState = StreamState.STREAMING,
+                accessibilityEnabled = true,
+                lastTouchInjectOk = true,
+                audioStreaming = true,
+            ),
             ControlPacket.SenderStatus(
                 streamState = StreamState.IDLE,
                 accessibilityEnabled = false,
                 lastTouchInjectOk = false,
+                audioStreaming = false,
             ),
             ControlPacket.MediaState(
                 isPlaying = true,

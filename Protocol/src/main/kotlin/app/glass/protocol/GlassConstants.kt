@@ -13,13 +13,20 @@ object GlassConstants {
     const val DEFAULT_DISCOVERY_PORT: Int = 52700
     const val DEFAULT_VIDEO_PORT: Int = 52701
     const val DEFAULT_CONTROL_PORT: Int = 52702
+    const val DEFAULT_AUDIO_PORT: Int = 52703
 
     const val VIDEO_HEADER_SIZE: Int = 13
     const val VIDEO_META_PAYLOAD_SIZE: Int = 14
     const val CONTROL_HEADER_SIZE: Int = 5
+    const val AUDIO_HEADER_SIZE: Int = 13
+    const val AUDIO_CONFIG_PAYLOAD_SIZE: Int = 10
 
     const val MAX_VIDEO_PAYLOAD_BYTES: Int = 8 * 1024 * 1024 // 8 MB safety cap
-    const val MAX_CONTROL_PAYLOAD_BYTES: Int = 128 * 1024    // 128 KB cap (album art + dock icons + future alerts)
+    const val MAX_CONTROL_PAYLOAD_BYTES: Int = 128 * 1024    // 128 KB cap (album art + dock icons + alerts)
+    const val MAX_AUDIO_PAYLOAD_BYTES: Int = 128 * 1024      // 128 KB cap per PCM/encoded audio frame
+    const val DEFAULT_AUDIO_SAMPLE_RATE: Int = 48_000
+    const val DEFAULT_AUDIO_CHANNELS: Int = 2
+    const val DEFAULT_AUDIO_BITS_PER_SAMPLE: Int = 16
     const val MAX_DISCOVERY_PACKET_BYTES: Int = 512
     const val MAX_DEVICE_NAME_BYTES: Int = 128
     const val MAX_MEDIA_TEXT_BYTES: Int = 256

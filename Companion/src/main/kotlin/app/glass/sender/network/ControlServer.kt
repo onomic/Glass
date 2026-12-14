@@ -67,6 +67,7 @@ class ControlServer(
     private val streamStateProvider: () -> StreamState,
     private val accessibilityEnabledProvider: () -> Boolean,
     private val lastTouchInjectOkProvider: () -> Boolean = { true },
+    private val audioStreamingProvider: () -> Boolean = { false },
     private val listener: ControlServerListener = object : ControlServerListener {},
     private val port: Int = GlassConstants.DEFAULT_CONTROL_PORT,
 ) {
@@ -137,12 +138,14 @@ class ControlServer(
         streamState: StreamState = streamStateProvider(),
         accessibilityEnabled: Boolean = accessibilityEnabledProvider(),
         lastTouchInjectOk: Boolean = lastTouchInjectOkProvider(),
+        audioStreaming: Boolean = audioStreamingProvider(),
     ) {
         sendPacket(
             ControlPacket.SenderStatus(
                 streamState = streamState,
                 accessibilityEnabled = accessibilityEnabled,
                 lastTouchInjectOk = lastTouchInjectOk,
+                audioStreaming = audioStreaming,
             )
         )
     }
@@ -189,6 +192,7 @@ class ControlServer(
                         streamState = streamStateProvider(),
                         accessibilityEnabled = accessibilityEnabledProvider(),
                         lastTouchInjectOk = lastTouchInjectOkProvider(),
+                        audioStreaming = audioStreamingProvider(),
                     )
                 )
 

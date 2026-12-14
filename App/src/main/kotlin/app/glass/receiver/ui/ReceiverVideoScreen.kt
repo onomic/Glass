@@ -58,6 +58,7 @@ import app.glass.protocol.MediaAction
 import app.glass.protocol.NavAction
 import app.glass.protocol.TargetPane
 import app.glass.protocol.VideoRect
+import app.glass.receiver.audio.AudioTelemetry
 import app.glass.receiver.data.TaskbarPosition
 import app.glass.receiver.network.ConnectedSessionInfo
 import app.glass.receiver.touch.VideoTouchForwarder
@@ -80,6 +81,7 @@ import kotlin.math.roundToInt
 fun ReceiverVideoScreen(
     session: ConnectedSessionInfo,
     telemetry: VideoTelemetry,
+    audioTelemetry: AudioTelemetry,
     showStatsHud: Boolean,
     taskbarPosition: TaskbarPosition,
     carLayoutMode: CarLayoutMode,
@@ -99,6 +101,7 @@ fun ReceiverVideoScreen(
     onDismissNotificationByKey: (String) -> Unit,
     onReplyToNotification: (String, String) -> Unit,
     onOpenNotificationInSplit: (ControlPacket.CarNotification) -> Unit,
+    onTtsSpeakingChanged: (Boolean) -> Unit,
     commandOverlayVisible: Boolean,
     onDismissCommandOverlay: () -> Unit,
     onSurfaceAvailable: (Surface) -> Unit,
@@ -123,6 +126,7 @@ fun ReceiverVideoScreen(
         VideoCanvasContainer(
             session = session,
             telemetry = telemetry,
+            audioTelemetry = audioTelemetry,
             showStatsHud = showStatsHud,
             carLayoutMode = carLayoutMode,
             activeNotification = activeNotification,
@@ -137,6 +141,7 @@ fun ReceiverVideoScreen(
             onDismissNotificationByKey = onDismissNotificationByKey,
             onReplyToNotification = onReplyToNotification,
             onOpenNotificationInSplit = onOpenNotificationInSplit,
+            onTtsSpeakingChanged = onTtsSpeakingChanged,
             commandOverlayVisible = commandOverlayVisible,
             onDismissCommandOverlay = onDismissCommandOverlay,
             onSurfaceAvailable = onSurfaceAvailable,
@@ -211,6 +216,7 @@ fun ReceiverVideoScreen(
 private fun VideoCanvasContainer(
     session: ConnectedSessionInfo,
     telemetry: VideoTelemetry,
+    audioTelemetry: AudioTelemetry,
     showStatsHud: Boolean,
     carLayoutMode: CarLayoutMode,
     activeNotification: ControlPacket.CarNotification?,
@@ -225,6 +231,7 @@ private fun VideoCanvasContainer(
     onDismissNotificationByKey: (String) -> Unit,
     onReplyToNotification: (String, String) -> Unit,
     onOpenNotificationInSplit: (ControlPacket.CarNotification) -> Unit,
+    onTtsSpeakingChanged: (Boolean) -> Unit,
     commandOverlayVisible: Boolean,
     onDismissCommandOverlay: () -> Unit,
     onSurfaceAvailable: (Surface) -> Unit,
@@ -374,6 +381,7 @@ private fun VideoCanvasContainer(
         if (showStatsHud && telemetry.hasDecodedFrame) {
             StreamStatsHud(
                 telemetry = telemetry,
+                audioTelemetry = audioTelemetry,
                 rttMs = session.rttMs,
                 carLayoutMode = carLayoutMode,
                 touchOk = session.senderLastTouchInjectOk,
@@ -392,6 +400,7 @@ private fun VideoCanvasContainer(
             onDismissOnPhone = onDismissNotificationOnPhone,
             onReply = onReplyToNotification,
             onOpenInSplit = onOpenNotificationInSplit,
+            onTtsSpeakingChanged = onTtsSpeakingChanged,
             modifier = Modifier.align(Alignment.TopCenter),
         )
 
@@ -405,6 +414,7 @@ private fun VideoCanvasContainer(
             onDismissSingleOnPhone = onDismissNotificationByKey,
             onReply = onReplyToNotification,
             onOpenInSplit = onOpenNotificationInSplit,
+            onTtsSpeakingChanged = onTtsSpeakingChanged,
         )
 
         // Quick Command Overlay (opened via 3× native FYT Back)
@@ -673,6 +683,7 @@ private fun VideoTextureViewHost(
 @Composable
 private fun StreamStatsHud(
     telemetry: VideoTelemetry,
+    audioTelemetry: AudioTelemetry,
     rttMs: Long?,
     carLayoutMode: CarLayoutMode,
     touchOk: Boolean,
@@ -681,8 +692,13 @@ private fun StreamStatsHud(
     val mbps = "%.1f".format(telemetry.bitrateKbps / 1000f)
     val pingText = rttMs?.let { "${it}ms" } ?: "…"
     val layoutPart = if (carLayoutMode.isSplit) " · ${carLayoutMode.shortLabel}" else ""
+    val audioPart = when {
+        audioTelemetry.playing -> " · Audio:${(audioTelemetry.sampleRate / 1000).coerceAtLeast(48)}k"
+        audioTelemetry.connected -> " · Audio:Ready"
+        else -> ""
+    }
     val touchPart = if (touchOk) " · Touch:OK" else " · Touch:BLOCKED"
-    val hudText = "${telemetry.videoWidth}×${telemetry.videoHeight}$layoutPart · ${telemetry.decodedFps} fps · $mbps Mbps · $pingText$touchPart"
+    val hudText = "${telemetry.videoWidth}×${telemetry.videoHeight}$layoutPart · ${telemetry.decodedFps} fps · $mbps Mbps · $pingText$audioPart$touchPart"
 
     Row(
         modifier = modifier

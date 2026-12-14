@@ -54,6 +54,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -98,19 +99,27 @@ fun CarNotificationBanner(
     onDismissOnPhone: () -> Unit,
     onReply: (notificationKey: String, replyText: String) -> Unit,
     onOpenInSplit: (ControlPacket.CarNotification) -> Unit,
+    onTtsSpeakingChanged: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     var isSpeaking by remember { mutableStateOf(false) }
+    val latestOnTtsSpeaking by rememberUpdatedState(onTtsSpeakingChanged)
     val ttsSpeaker = remember(context) {
         CarTtsSpeaker(
             context = context.applicationContext,
-            onSpeakingChanged = { speaking -> isSpeaking = speaking },
+            onSpeakingChanged = { speaking ->
+                isSpeaking = speaking
+                latestOnTtsSpeaking(speaking)
+            },
         )
     }
 
     DisposableEffect(ttsSpeaker) {
-        onDispose { ttsSpeaker.release() }
+        onDispose {
+            ttsSpeaker.release()
+            latestOnTtsSpeaking(false)
+        }
     }
 
     // Retain last non-null notification during exit animation so content doesn't vanish abruptly.
@@ -538,26 +547,33 @@ fun CarNotificationDrawerOverlay(
     onDismissSingleOnPhone: (String) -> Unit,
     onReply: (notificationKey: String, replyText: String) -> Unit,
     onOpenInSplit: (ControlPacket.CarNotification) -> Unit,
+    onTtsSpeakingChanged: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
     var speakingKey by remember { mutableStateOf<String?>(null) }
+    val latestOnTtsSpeaking by rememberUpdatedState(onTtsSpeakingChanged)
     val ttsSpeaker = remember(context) {
         CarTtsSpeaker(
             context = context.applicationContext,
             onSpeakingChanged = { speaking ->
                 if (!speaking) speakingKey = null
+                latestOnTtsSpeaking(speaking)
             },
         )
     }
 
     DisposableEffect(ttsSpeaker) {
-        onDispose { ttsSpeaker.release() }
+        onDispose {
+            ttsSpeaker.release()
+            latestOnTtsSpeaking(false)
+        }
     }
 
     LaunchedEffect(visible) {
         if (!visible) {
             ttsSpeaker.stop()
             speakingKey = null
+            latestOnTtsSpeaking(false)
         }
     }
 

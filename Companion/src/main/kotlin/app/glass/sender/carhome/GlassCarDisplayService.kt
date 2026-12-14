@@ -378,6 +378,7 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
             }
 
             hostManager.attachMirrorSession(this)
+            hostManager.startCarAudioIfEnabled(svc)
             hostManager.setStreamState(StreamState.STREAMING)
 
             delay(120L)
@@ -582,6 +583,7 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
         shellService = null
         slot0DisplayId = -1
         slot1DisplayId = -1
+        hostManager.stopCarAudio()
         runCatching { svc?.releaseAllDisplays() }
 
         val comp = compositor

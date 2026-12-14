@@ -88,6 +88,7 @@ fun ReceiverDashboardScreen(
     onSelectDiscovered: (DiscoveredSender) -> Unit,
     onToggleAutoConnect: (Boolean) -> Unit,
     onToggleStatsHud: (Boolean) -> Unit,
+    onToggleWifiAudio: (Boolean) -> Unit,
     onToggleShowNotifications: (Boolean) -> Unit,
     onToggleNotificationPrivacyMode: (Boolean) -> Unit,
     onSetNotificationDurationSec: (Int) -> Unit,
@@ -95,6 +96,7 @@ fun ReceiverDashboardScreen(
     onDismissNotificationOnPhone: () -> Unit,
     onReplyToNotification: (String, String) -> Unit,
     onOpenNotificationInSplit: (ControlPacket.CarNotification) -> Unit,
+    onTtsSpeakingChanged: (Boolean) -> Unit,
     onSelectPreset: (QualityPreset) -> Unit,
     onSelectTaskbarPosition: (TaskbarPosition) -> Unit,
     onSelectCarLayoutMode: (CarLayoutMode) -> Unit,
@@ -283,6 +285,7 @@ fun ReceiverDashboardScreen(
             onDismissOnPhone = onDismissNotificationOnPhone,
             onReply = onReplyToNotification,
             onOpenInSplit = onOpenNotificationInSplit,
+            onTtsSpeakingChanged = onTtsSpeakingChanged,
             modifier = Modifier.align(Alignment.TopCenter),
         )
     }
@@ -295,6 +298,8 @@ fun ReceiverDashboardScreen(
             onSelectTaskbarPosition = onSelectTaskbarPosition,
             selectedCarLayoutMode = uiState.settings.carLayoutMode,
             onSelectCarLayoutMode = onSelectCarLayoutMode,
+            wifiAudioEnabled = uiState.settings.wifiAudioEnabled,
+            onToggleWifiAudio = onToggleWifiAudio,
             swcVoiceKeyCode = uiState.settings.swcVoiceKeyCode,
             swcPlayPauseKeyCode = uiState.settings.swcPlayPauseKeyCode,
             swcForwardSkipKeys = uiState.settings.swcForwardSkipKeys,
@@ -776,6 +781,8 @@ internal fun ReceiverSettingsSheet(
     onSelectTaskbarPosition: (TaskbarPosition) -> Unit,
     selectedCarLayoutMode: CarLayoutMode,
     onSelectCarLayoutMode: (CarLayoutMode) -> Unit,
+    wifiAudioEnabled: Boolean,
+    onToggleWifiAudio: (Boolean) -> Unit,
     swcVoiceKeyCode: Int,
     swcPlayPauseKeyCode: Int,
     swcForwardSkipKeys: Boolean,
@@ -913,6 +920,35 @@ internal fun ReceiverSettingsSheet(
                             modifier = Modifier.weight(1f),
                         )
                     }
+                }
+            }
+
+            // Car Wi-Fi Audio Engine (direct head unit speaker output without Bluetooth app)
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = GlassIcons.VolumeUp,
+                        contentDescription = null,
+                        tint = GlassColors.Accent,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                        text = "CAR AUDIO",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = GlassColors.TextTertiary,
+                    )
+                }
+
+                GlassPanel(shape = RoundedCornerShape(20.dp)) {
+                    SettingsToggleRow(
+                        title = "Car Wi-Fi Audio (48 kHz)",
+                        subtitle = "Play phone music & navigation directly through car speakers without opening the Bluetooth app",
+                        checked = wifiAudioEnabled,
+                        onCheckedChange = onToggleWifiAudio,
+                    )
                 }
             }
 

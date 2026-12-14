@@ -17,6 +17,9 @@ import app.glass.protocol.StreamState
 import app.glass.protocol.TargetPane
 import app.glass.protocol.TouchAction
 import app.glass.protocol.VideoRect
+import app.glass.receiver.audio.AudioClient
+import app.glass.receiver.audio.AudioTelemetry
+import app.glass.receiver.audio.CarAudioPlayer
 import app.glass.receiver.data.ReceiverPreferences
 import app.glass.receiver.data.ReceiverSettings
 import app.glass.receiver.data.TaskbarPosition
@@ -52,6 +55,7 @@ data class ReceiverUiState(
     val gatewaySnapshot: NetworkGatewaySnapshot = NetworkGatewaySnapshot(),
     val discoveredSenders: List<DiscoveredSender> = emptyList(),
     val videoTelemetry: VideoTelemetry = VideoTelemetry(),
+    val audioTelemetry: AudioTelemetry = AudioTelemetry(),
     val mediaState: ControlPacket.MediaState = ControlPacket.MediaState(),
     val dockApps: List<DockAppEntry> = emptyList(),
     val activeNotification: ControlPacket.CarNotification? = null,
@@ -121,6 +125,13 @@ class ReceiverConnectionManager(context: Context) {
         decoder = videoDecoder,
     )
 
+    private val audioPlayer = CarAudioPlayer(appContext)
+
+    private val audioClient = AudioClient(
+        scope = scope,
+        player = audioPlayer,
+    )
+
     private val _uiState = MutableStateFlow(
         ReceiverUiState(
             settings = preferences.settings.value,
@@ -161,6 +172,7 @@ class ReceiverConnectionManager(context: Context) {
                 _recentNotifications,
                 _unreadNotificationKeys,
                 _feedbackMessage,
+                audioPlayer.telemetry,
             ) { values ->
                 @Suppress("UNCHECKED_CAST")
                 val discovered = values[3] as List<DiscoveredSender>
@@ -176,6 +188,7 @@ class ReceiverConnectionManager(context: Context) {
                     gatewaySnapshot = values[2] as NetworkGatewaySnapshot,
                     discoveredSenders = discovered,
                     videoTelemetry = values[4] as VideoTelemetry,
+                    audioTelemetry = values[11] as AudioTelemetry,
                     mediaState = values[5] as ControlPacket.MediaState,
                     dockApps = dockApps,
                     activeNotification = values[7] as ControlPacket.CarNotification?,
@@ -203,6 +216,25 @@ class ReceiverConnectionManager(context: Context) {
                         }
                     }
                 }
+        }
+
+        // Automatically bind/unbind the Wi-Fi Audio TCP stream (port 52703) to control state,
+        // Activity visibility, Receiver audio preference, and Sender audio capture readiness.
+        scope.launch {
+            combine(_linkState, _uiVisible, preferences.settings) { link, visible, settings ->
+                Triple(link, visible, settings.wifiAudioEnabled)
+            }.collect { (link, visible, audioEnabled) ->
+                val connected = link as? ReceiverLinkState.Connected
+                val shouldStreamAudio = connected != null &&
+                    visible &&
+                    audioEnabled &&
+                    connected.session.senderAudioStreaming
+                if (shouldStreamAudio) {
+                    audioClient.start(connected.session.hostIp, GlassConstants.DEFAULT_AUDIO_PORT)
+                } else {
+                    audioClient.stop()
+                }
+            }
         }
 
         // Wake reconnect loop immediately when a UDP beacon arrives while searching.
@@ -259,6 +291,7 @@ class ReceiverConnectionManager(context: Context) {
      */
     fun onActivityStopped() {
         _uiVisible.value = false
+        audioClient.stop()
         videoClient.stop()
         videoDecoder.detachSurface()
     }
@@ -314,6 +347,7 @@ class ReceiverConnectionManager(context: Context) {
         pinnedTarget = null
         connectionLoopJob?.cancel()
         connectionLoopJob = null
+        audioClient.stop()
         videoClient.stop()
         videoDecoder.resetStream()
         controlClient.closeCurrent()
@@ -334,6 +368,14 @@ class ReceiverConnectionManager(context: Context) {
 
     fun setShowStatsHud(enabled: Boolean) {
         preferences.setShowStatsHud(enabled)
+    }
+
+    fun setWifiAudioEnabled(enabled: Boolean) {
+        preferences.setWifiAudioEnabled(enabled)
+    }
+
+    fun setNotificationTtsSpeaking(speaking: Boolean) {
+        audioPlayer.setTtsDucking(speaking)
     }
 
     fun setQualityPreset(preset: QualityPreset) {

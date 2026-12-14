@@ -29,6 +29,7 @@ enum class TaskbarPosition(
 data class ReceiverSettings(
     val autoConnect: Boolean = true,
     val showStatsHud: Boolean = false,
+    val wifiAudioEnabled: Boolean = true,
     val qualityPreset: QualityPreset = QualityPreset.BALANCED,
     val taskbarPosition: TaskbarPosition = TaskbarPosition.BOTTOM,
     val carLayoutMode: CarLayoutMode = CarLayoutMode.FULL,
@@ -86,6 +87,11 @@ class ReceiverPreferences(context: Context) {
     fun setShowStatsHud(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_SHOW_STATS_HUD, enabled).apply()
         _settings.value = _settings.value.copy(showStatsHud = enabled)
+    }
+
+    fun setWifiAudioEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_WIFI_AUDIO, enabled).apply()
+        _settings.value = _settings.value.copy(wifiAudioEnabled = enabled)
     }
 
     fun setQualityPreset(preset: QualityPreset) {
@@ -163,6 +169,7 @@ class ReceiverPreferences(context: Context) {
         return ReceiverSettings(
             autoConnect = prefs.getBoolean(KEY_AUTO_CONNECT, true),
             showStatsHud = prefs.getBoolean(KEY_SHOW_STATS_HUD, false),
+            wifiAudioEnabled = prefs.getBoolean(KEY_WIFI_AUDIO, true),
             qualityPreset = preset,
             taskbarPosition = taskbarPosition,
             carLayoutMode = layoutMode,
@@ -184,6 +191,7 @@ class ReceiverPreferences(context: Context) {
         private const val PREFS_NAME = "glass_receiver_prefs"
         private const val KEY_AUTO_CONNECT = "auto_connect"
         private const val KEY_SHOW_STATS_HUD = "show_stats_hud"
+        private const val KEY_WIFI_AUDIO = "wifi_audio_enabled"
         private const val KEY_QUALITY_PRESET = "quality_preset"
         private const val KEY_TASKBAR_POSITION = "taskbar_position"
         private const val KEY_CAR_LAYOUT_MODE = "car_layout_mode"

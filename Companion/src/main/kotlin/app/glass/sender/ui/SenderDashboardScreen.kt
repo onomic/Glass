@@ -55,6 +55,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import app.glass.protocol.StreamState
+import app.glass.sender.audio.AudioCaptureHealth
 import app.glass.sender.data.DisplayMode
 import app.glass.sender.network.SenderHostUiState
 import app.glass.sender.shizuku.ShizukuStatus
@@ -81,6 +82,7 @@ fun SenderDashboardScreen(
     onSelectDisplayMode: (DisplayMode) -> Unit,
     onToggleAutoStart: (Boolean) -> Unit,
     onToggleAutoBlackout: (Boolean) -> Unit,
+    onToggleWifiAudio: (Boolean) -> Unit,
     onSelectCarDpi: (Int) -> Unit,
     onStartSession: () -> Unit,
     onStopSession: () -> Unit,
@@ -285,13 +287,20 @@ fun SenderDashboardScreen(
                         Spacer(Modifier.height(8.dp))
 
                         val vStats = hostState.videoStats
+                        val aStats = hostState.audioStats
+                        val audioTag = when {
+                            aStats.health == AudioCaptureHealth.LIVE_ACTIVE -> " · Audio 48kHz Live"
+                            aStats.health == AudioCaptureHealth.LIVE_SILENT -> " · Audio Ready"
+                            aStats.health == AudioCaptureHealth.ERROR -> " · Audio Err"
+                            else -> ""
+                        }
                         val subtitle = when {
                             isStreaming && vStats.clientConnected && vStats.encodedWidth > 0 -> {
                                 val mbps = "%.1f".format(vStats.bitrateKbps / 1000f)
-                                "${vStats.encodedWidth}×${vStats.encodedHeight} · ${vStats.fps} fps · $mbps Mbps"
+                                "${vStats.encodedWidth}×${vStats.encodedHeight} · ${vStats.fps} fps · $mbps Mbps$audioTag"
                             }
                             isStreaming && hostState.activeSessionMode == DisplayMode.CAR_DISPLAY ->
-                                "Native Car Display running · Keep phone unlocked or in Dash Blackout"
+                                "Native Car Display running$audioTag"
                             isStreaming && vStats.encodedWidth > 0 ->
                                 "Encoding ${vStats.encodedWidth}×${vStats.encodedHeight} · waiting for car display"
                             hostState.peerConnected -> {
@@ -488,6 +497,59 @@ fun SenderDashboardScreen(
                                             }
                                         }
                                     }
+                                }
+
+                                HorizontalDivider(color = CompanionColors.Hairline)
+
+                                // Car Wi-Fi Audio (Promptless Shizuku 48 kHz lossless PCM over TCP 52703)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { onToggleWifiAudio(!hostState.settings.wifiAudioEnabled) }
+                                        .padding(horizontal = 18.dp, vertical = 14.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f).padding(end = 14.dp)) {
+                                        Text(
+                                            text = "Car Wi-Fi Audio (48 kHz)",
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = CompanionColors.TextPrimary,
+                                        )
+                                        val audioSub = when (hostState.audioStats.health) {
+                                            AudioCaptureHealth.LIVE_ACTIVE ->
+                                                "Streaming lossless 48 kHz audio directly to head unit speakers"
+                                            AudioCaptureHealth.LIVE_SILENT ->
+                                                if (hostState.audioStats.hasHeardNonZeroAudio) {
+                                                    "Connected · waiting for media or navigation audio"
+                                                } else {
+                                                    "Capture active · play music or nav to stream to car speakers"
+                                                }
+                                            AudioCaptureHealth.ERROR ->
+                                                hostState.audioStats.errorMessage ?: "Capture unavailable — using phone Bluetooth"
+                                            else ->
+                                                "Stream music & nav directly to car speakers without Bluetooth app"
+                                        }
+                                        Text(
+                                            text = audioSub,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = if (hostState.audioStats.health == AudioCaptureHealth.ERROR) {
+                                                CompanionColors.Danger
+                                            } else {
+                                                CompanionColors.TextSecondary
+                                            },
+                                        )
+                                    }
+                                    Switch(
+                                        checked = hostState.settings.wifiAudioEnabled,
+                                        onCheckedChange = onToggleWifiAudio,
+                                        colors = SwitchDefaults.colors(
+                                            checkedThumbColor = Color(0xFF031521),
+                                            checkedTrackColor = CompanionColors.Accent,
+                                            uncheckedThumbColor = CompanionColors.TextSecondary,
+                                            uncheckedTrackColor = CompanionColors.CardElevated,
+                                        ),
+                                    )
                                 }
 
                                 HorizontalDivider(color = CompanionColors.Hairline)
