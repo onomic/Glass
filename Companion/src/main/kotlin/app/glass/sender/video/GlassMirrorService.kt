@@ -400,8 +400,12 @@ class GlassMirrorService : Service(), MirrorSessionController {
     }
 
     private fun buildNotification(): Notification {
+        val dm = getSystemService(DisplayManager::class.java)
+        val defaultDisplay = dm?.getDisplay(Display.DEFAULT_DISPLAY)
+        val notifContext = if (defaultDisplay != null) createDisplayContext(defaultDisplay) else this
+
         val openAppIntent = PendingIntent.getActivity(
-            this,
+            notifContext,
             0,
             Intent(this, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -410,14 +414,14 @@ class GlassMirrorService : Service(), MirrorSessionController {
         )
 
         val stopIntent = PendingIntent.getService(
-            this,
+            notifContext,
             1,
             Intent(this, GlassMirrorService::class.java).apply { action = ACTION_STOP },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
 
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
+        return NotificationCompat.Builder(notifContext, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_glass)
             .setContentTitle("Glass Mirroring Active")
             .setContentText("Streaming screen to your car display")
             .setOngoing(true)
@@ -469,5 +473,6 @@ interface MirrorSessionController {
     fun launchAppOnCarDisplay(packageName: String, className: String, targetDisplayId: Int): Boolean = false
     fun launchPackageInPane(targetPane: TargetPane, packageName: String) {}
     fun primaryCarDisplayId(): Int = -1
+    fun isPackageVisibleOnCarDisplay(packageName: String): Boolean = false
     fun stopMirroring()
 }

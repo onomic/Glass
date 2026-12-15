@@ -160,6 +160,19 @@ class ControlPacketTest {
                 requestId = "reply:0|msg|42",
                 speaking = false,
             ),
+            ControlPacket.VoiceConfig(VoicePauseMode.FAST),
+            ControlPacket.VoiceConfig(VoicePauseMode.NATURAL),
+            ControlPacket.VoiceConfig(VoicePauseMode.MANUAL),
+            ControlPacket.NavigationState(
+                active = true,
+                inBackground = true,
+                packageName = "com.google.android.apps.maps",
+                distance = "350 m",
+                instruction = "Turn right onto Pembina Hwy",
+                etaSummary = "12 min · 4.2 km · 12:23 PM",
+                iconBytes = byteArrayOf(7, 8, 9, 10),
+            ),
+            ControlPacket.NavigationState(active = false),
         )
 
         val baos = ByteArrayOutputStream()

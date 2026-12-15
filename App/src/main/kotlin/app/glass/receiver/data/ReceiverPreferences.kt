@@ -4,6 +4,7 @@ import android.content.Context
 import android.view.KeyEvent
 import app.glass.protocol.CarLayoutMode
 import app.glass.protocol.QualityPreset
+import app.glass.protocol.VoicePauseMode
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -50,6 +51,7 @@ data class ReceiverSettings(
     val carMicGain: Float = DEFAULT_CAR_MIC_GAIN,
     val carMicUseVoiceRecSource: Boolean = false,
     val carMicNoiseFilter: Boolean = true,
+    val voicePauseMode: VoicePauseMode = VoicePauseMode.NATURAL,
 )
 
 const val DEFAULT_NOTIFICATION_DURATION_SEC: Int = 18
@@ -195,6 +197,11 @@ class ReceiverPreferences(context: Context) {
         _settings.value = _settings.value.copy(carMicNoiseFilter = enabled)
     }
 
+    fun setVoicePauseMode(mode: VoicePauseMode) {
+        prefs.edit().putString(KEY_VOICE_PAUSE_MODE, mode.name).apply()
+        _settings.value = _settings.value.copy(voicePauseMode = mode)
+    }
+
     private fun load(): ReceiverSettings {
         val presetName = prefs.getString(KEY_QUALITY_PRESET, QualityPreset.BALANCED.name)
         val preset = QualityPreset.entries.firstOrNull { it.name == presetName }
@@ -207,6 +214,10 @@ class ReceiverPreferences(context: Context) {
         val layoutName = prefs.getString(KEY_CAR_LAYOUT_MODE, CarLayoutMode.FULL.name)
         val layoutMode = CarLayoutMode.entries.firstOrNull { it.name == layoutName }
             ?: CarLayoutMode.FULL
+
+        val pauseName = prefs.getString(KEY_VOICE_PAUSE_MODE, VoicePauseMode.NATURAL.name)
+        val pauseMode = VoicePauseMode.entries.firstOrNull { it.name == pauseName }
+            ?: VoicePauseMode.NATURAL
 
         return ReceiverSettings(
             autoConnect = prefs.getBoolean(KEY_AUTO_CONNECT, true),
@@ -233,6 +244,7 @@ class ReceiverPreferences(context: Context) {
             carMicGain = prefs.getFloat(KEY_CAR_MIC_GAIN, DEFAULT_CAR_MIC_GAIN).coerceIn(1.0f, 2.5f),
             carMicUseVoiceRecSource = prefs.getBoolean(KEY_CAR_MIC_VOICE_REC, false),
             carMicNoiseFilter = prefs.getBoolean(KEY_CAR_MIC_NOISE_FILTER, true),
+            voicePauseMode = pauseMode,
         )
     }
 
@@ -260,5 +272,6 @@ class ReceiverPreferences(context: Context) {
         private const val KEY_CAR_MIC_GAIN = "car_mic_gain"
         private const val KEY_CAR_MIC_VOICE_REC = "car_mic_voice_rec"
         private const val KEY_CAR_MIC_NOISE_FILTER = "car_mic_noise_filter"
+        private const val KEY_VOICE_PAUSE_MODE = "voice_pause_mode"
     }
 }

@@ -17,6 +17,7 @@ import app.glass.protocol.MediaAction
 import app.glass.protocol.PipAction
 import app.glass.protocol.PipCorner
 import app.glass.protocol.TargetPane
+import app.glass.protocol.VoicePauseMode
 import app.glass.protocol.VoiceSessionMode
 import app.glass.protocol.VoiceTranscriptError
 import app.glass.sender.media.MediaAndDockBridge
@@ -116,6 +117,14 @@ class VoiceAssistantCoordinator(
     @Volatile
     private var activeVoiceReplyKey: String? = null
 
+    @Volatile
+    private var voicePauseMode: VoicePauseMode = VoicePauseMode.NATURAL
+
+    fun setVoicePauseMode(mode: VoicePauseMode) {
+        voicePauseMode = mode
+        Log.i(TAG, "Updated VoicePauseMode -> ${mode.name}")
+    }
+
     fun triggerAssistant() {
         // If already listening, a second tap finishes speaking early and processes immediately!
         if (currentAssistantPhase == AssistantPhase.LISTENING && activeCaptureStopSignal != null) {
@@ -135,9 +144,14 @@ class VoiceAssistantCoordinator(
             pauseMediaForVoiceIfPlaying()
 
             val apiKey = apiKeyProvider().trim()
+            val listeningHint = when {
+                voicePauseMode == VoicePauseMode.MANUAL -> "Listening · Tap Mic when done"
+                apiKey.isNotEmpty() -> "Car Mic · Listening…"
+                else -> "Listening (Local)…"
+            }
             publishAssistantState(
                 phase = AssistantPhase.LISTENING,
-                subtitle = if (apiKey.isNotEmpty()) "Car Mic · Listening…" else "Listening (Local)…",
+                subtitle = listeningHint,
                 carMicInjected = true,
             )
 
@@ -296,7 +310,7 @@ class VoiceAssistantCoordinator(
     private suspend fun runGeminiAssistantSession(apiKey: String) {
         val pcm = captureUtteranceFromCarMic(
             initialWaitMs = INITIAL_SPEECH_WAIT_MS,
-            trailingSilenceMs = ASSISTANT_TRAILING_SILENCE_MS,
+            isReply = false,
             maxDurationMs = MAX_ASSISTANT_CAPTURE_MS,
         )
         if (pcm.size < MIN_VALID_PCM_BYTES) {
@@ -354,9 +368,10 @@ class VoiceAssistantCoordinator(
             targetKey = ASSISTANT_FALLBACK_KEY,
             sampleRate = GlassConstants.DEFAULT_MIC_SAMPLE_RATE,
             channels = GlassConstants.DEFAULT_MIC_CHANNELS,
+            pauseMode = voicePauseMode,
         )
 
-        val transcript = withTimeoutOrNull(14_000L) { deferred.await() }.orEmpty().trim()
+        val transcript = withTimeoutOrNull(MAX_ASSISTANT_CAPTURE_MS + 4_000L) { deferred.await() }.orEmpty().trim()
         assistantFallbackDeferred = null
         carMicServer.setPcmSink(null, null)
 
@@ -379,7 +394,7 @@ class VoiceAssistantCoordinator(
             try {
                 val pcm = captureUtteranceFromCarMic(
                     initialWaitMs = INITIAL_SPEECH_WAIT_MS,
-                    trailingSilenceMs = REPLY_TRAILING_SILENCE_MS,
+                    isReply = true,
                     maxDurationMs = MAX_REPLY_CAPTURE_MS,
                 )
                 if (activeVoiceReplyKey != targetKey) return@launch
@@ -464,29 +479,31 @@ class VoiceAssistantCoordinator(
             targetKey = targetKey,
             sampleRate = GlassConstants.DEFAULT_MIC_SAMPLE_RATE,
             channels = GlassConstants.DEFAULT_MIC_CHANNELS,
+            pauseMode = voicePauseMode,
         )
     }
 
     /**
      * Captures a single spoken utterance from the Car Mic TCP uplink (`16 kHz mono 16-bit PCM`)
-     * using adaptive noise-floor RMS VAD:
-     * - Continuously tracks ambient room/cabin RMS noise floor so road noise or mic hiss never
-     *   falsely extends recording.
-     * - Stops promptly once the driver pauses for [trailingSilenceMs] (or instantly when tapped).
-     * - Trims dead leading & trailing silence (keeping 200 ms / 250 ms padding) before upload so
-     *   Gemini processes 40–60% fewer audio tokens and transcribes much faster.
+     * using adaptive noise-floor RMS VAD with configurable pause tolerance:
+     * - Continuously tracks ambient cabin RMS noise floor so road noise never falsely extends recording.
+     * - Respects [VoicePauseMode]: Fast (~1.2s), Natural (~2.0s–2.8s adaptive for longer sentences),
+     *   or Manual (no auto-cutoff on pauses — listens up to 35s–45s until user taps Mic / Done).
+     * - Trims dead leading & trailing silence (keeping 200 ms / 300 ms padding) before upload.
      */
     private suspend fun captureUtteranceFromCarMic(
         initialWaitMs: Long,
-        trailingSilenceMs: Long,
+        isReply: Boolean,
         maxDurationMs: Long,
     ): ByteArray {
-        val pcmBuffer = ByteArrayOutputStream(64 * 1024)
+        val pcmBuffer = ByteArrayOutputStream(96 * 1024)
         val stopSignal = CompletableDeferred<Unit>()
         activeCaptureStopSignal = stopSignal
 
+        val pauseMode = voicePauseMode
         val heardSpeech = AtomicBoolean(false)
         val receivedAnyPcm = AtomicBoolean(false)
+        var firstSpeechMs = 0L
         var lastSpeechMs = SystemClock.elapsedRealtime()
         var firstPcmMs = 0L
         val startMs = lastSpeechMs
@@ -505,8 +522,8 @@ class VoiceAssistantCoordinator(
                     firstPcmMs = now
                 }
                 val rms = computeRmsPcm16(chunk)
-                val onsetThreshold = maxOf(MIN_SPEECH_ONSET_RMS, noiseFloorRms * 2.6f).coerceAtMost(MAX_SPEECH_ONSET_RMS)
-                val holdThreshold = maxOf(MIN_SPEECH_HOLD_RMS, noiseFloorRms * 1.85f).coerceAtMost(MAX_SPEECH_HOLD_RMS)
+                val onsetThreshold = maxOf(MIN_SPEECH_ONSET_RMS, noiseFloorRms * 2.4f).coerceAtMost(MAX_SPEECH_ONSET_RMS)
+                val holdThreshold = maxOf(MIN_SPEECH_HOLD_RMS, noiseFloorRms * 1.45f).coerceAtMost(MAX_SPEECH_HOLD_RMS)
 
                 val chunkStartByte: Int
                 val chunkEndByte: Int
@@ -523,6 +540,7 @@ class VoiceAssistantCoordinator(
                         consecutiveVoiceChunks++
                         if (consecutiveVoiceChunks >= SPEECH_ONSET_CHUNKS) {
                             heardSpeech.set(true)
+                            firstSpeechMs = now
                             firstSpeechByteOffset = (chunkStartByte - chunk.size * (SPEECH_ONSET_CHUNKS - 1)).coerceAtLeast(0)
                             lastSpeechByteOffset = chunkEndByte
                             lastSpeechMs = now
@@ -538,8 +556,8 @@ class VoiceAssistantCoordinator(
                     if (rms >= holdThreshold) {
                         lastSpeechMs = now
                         lastSpeechByteOffset = chunkEndByte
-                    } else if (rms < noiseFloorRms * 1.25f) {
-                        val alpha = if (rms < noiseFloorRms) 0.15f else 0.02f
+                    } else if (rms < noiseFloorRms * 1.20f) {
+                        val alpha = if (rms < noiseFloorRms) 0.12f else 0.015f
                         noiseFloorRms = (noiseFloorRms * (1f - alpha) + rms * alpha)
                             .coerceIn(MIN_NOISE_FLOOR_RMS, MAX_NOISE_FLOOR_RMS)
                     }
@@ -562,12 +580,21 @@ class VoiceAssistantCoordinator(
                     stopSignal.complete(Unit)
                     break
                 }
-                if (heardSpeech.get() && (now - lastSpeechMs) >= trailingSilenceMs) {
-                    stopSignal.complete(Unit)
-                    break
+                if (heardSpeech.get() && pauseMode != VoicePauseMode.MANUAL) {
+                    val spokenSoFarMs = (lastSpeechMs - firstSpeechMs).coerceAtLeast(0L)
+                    val trailingSilenceMs = computeTrailingSilenceMs(pauseMode, isReply, spokenSoFarMs)
+                    if ((now - lastSpeechMs) >= trailingSilenceMs) {
+                        stopSignal.complete(Unit)
+                        break
+                    }
                 }
                 val waitAnchor = if (firstPcmMs > 0L) firstPcmMs else startMs
-                if (!heardSpeech.get() && (now - waitAnchor) >= initialWaitMs) {
+                val effectiveInitialWait = if (pauseMode == VoicePauseMode.MANUAL) {
+                    maxDurationMs
+                } else {
+                    initialWaitMs
+                }
+                if (!heardSpeech.get() && (now - waitAnchor) >= effectiveInitialWait) {
                     stopSignal.complete(Unit)
                     break
                 }
@@ -825,6 +852,29 @@ class VoiceAssistantCoordinator(
         )
     }
 
+    private fun computeTrailingSilenceMs(
+        mode: VoicePauseMode,
+        isReply: Boolean,
+        spokenSoFarMs: Long,
+    ): Long {
+        val isLongUtterance = spokenSoFarMs >= LONG_SPEECH_THRESHOLD_MS
+        return when (mode) {
+            VoicePauseMode.FAST -> when {
+                isReply && isLongUtterance -> 1_750L
+                isReply -> 1_350L
+                isLongUtterance -> 1_550L
+                else -> 1_200L
+            }
+            VoicePauseMode.NATURAL -> when {
+                isReply && isLongUtterance -> 2_800L
+                isReply -> 2_300L
+                isLongUtterance -> 2_500L
+                else -> 2_000L
+            }
+            VoicePauseMode.MANUAL -> Long.MAX_VALUE
+        }
+    }
+
     private fun computeRmsPcm16(pcmLe: ByteArray): Float {
         var sumSq = 0.0
         var count = 0
@@ -847,20 +897,19 @@ class VoiceAssistantCoordinator(
         private const val INITIAL_NOISE_FLOOR_RMS = 180f
         private const val MIN_NOISE_FLOOR_RMS = 80f
         private const val MAX_NOISE_FLOOR_RMS = 1_600f
-        private const val MIN_SPEECH_ONSET_RMS = 450f
+        private const val MIN_SPEECH_ONSET_RMS = 420f
         private const val MAX_SPEECH_ONSET_RMS = 3_200f
-        private const val MIN_SPEECH_HOLD_RMS = 300f
-        private const val MAX_SPEECH_HOLD_RMS = 2_200f
+        private const val MIN_SPEECH_HOLD_RMS = 220f
+        private const val MAX_SPEECH_HOLD_RMS = 1_900f
         private const val SPEECH_ONSET_CHUNKS = 2 // 40 ms sustained energy avoids click false triggers
         private const val TRIM_PRE_PAD_BYTES = 6_400 // 200 ms @ 16 kHz 16-bit mono
-        private const val TRIM_POST_PAD_BYTES = 8_000 // 250 ms @ 16 kHz 16-bit mono
+        private const val TRIM_POST_PAD_BYTES = 9_600 // 300 ms @ 16 kHz 16-bit mono
         private const val MIN_VALID_PCM_BYTES = 3_200 // >= 100 ms of 16 kHz mono audio
-        private const val MAX_CAPTURE_BYTES = 16_000 * 2 * 15 // 15 s cap (~480 KB)
-        private const val INITIAL_SPEECH_WAIT_MS = 6_000L
-        private const val ASSISTANT_TRAILING_SILENCE_MS = 850L
-        private const val REPLY_TRAILING_SILENCE_MS = 950L
-        private const val MAX_ASSISTANT_CAPTURE_MS = 10_000L
-        private const val MAX_REPLY_CAPTURE_MS = 14_000L
+        private const val MAX_CAPTURE_BYTES = 16_000 * 2 * 50 // 50 s cap (~1.6 MB)
+        private const val INITIAL_SPEECH_WAIT_MS = 8_000L
+        private const val LONG_SPEECH_THRESHOLD_MS = 3_000L
+        private const val MAX_ASSISTANT_CAPTURE_MS = 35_000L
+        private const val MAX_REPLY_CAPTURE_MS = 45_000L
         private const val RESUME_MEDIA_DELAY_MS = 260L
     }
 }

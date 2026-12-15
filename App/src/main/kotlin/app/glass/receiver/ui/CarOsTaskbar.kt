@@ -75,6 +75,13 @@ import java.util.Locale
 private val TaskbarSurfaceBg = Color(0xFF0A0F17)
 private val TaskbarCardBg = Color(0xFF131B28)
 private val TaskbarBorder = Color(0xFF233044)
+private val NavEmerald = Color(0xFF34D399)
+
+private enum class CenterPillMode {
+    ASSISTANT,
+    NAVIGATION,
+    MUSIC,
+}
 
 /**
  * Permanent flagship automotive Taskbar inspired by Android Auto Coolwalk and Apple CarPlay.
@@ -92,6 +99,7 @@ fun CarOsTaskbar(
     carLayoutMode: CarLayoutMode,
     mediaState: ControlPacket.MediaState,
     assistantState: ControlPacket.AssistantState = ControlPacket.AssistantState(),
+    navigationState: ControlPacket.NavigationState = ControlPacket.NavigationState(),
     micRmsLevel: Float = 0f,
     dockApps: List<DockAppEntry>,
     unreadNotificationCount: Int,
@@ -117,6 +125,10 @@ fun CarOsTaskbar(
         decodeWebpBitmap(mediaState.artworkBytes)
     }
 
+    val navIconBitmap = remember(navigationState.iconBytes) {
+        decodeWebpBitmap(navigationState.iconBytes)
+    }
+
     val decodedDockApps = remember(dockApps) {
         dockApps.take(3).map { entry ->
             entry to decodeWebpBitmap(entry.iconBytes)
@@ -131,14 +143,21 @@ fun CarOsTaskbar(
         }
     }
 
+    val onNavigationPillTap = {
+        val navPkg = navigationState.packageName.ifBlank { "com.google.android.apps.maps" }
+        onLaunchApp(TargetPane.ACTIVE, navPkg)
+    }
+
     when (position) {
         TaskbarPosition.BOTTOM -> BottomCarTaskbar(
             clockText = clockText,
             carLayoutMode = carLayoutMode,
             mediaState = mediaState,
             assistantState = assistantState,
+            navigationState = navigationState,
             micRmsLevel = micRmsLevel,
             artworkBitmap = artworkBitmap,
+            navIconBitmap = navIconBitmap,
             dockApps = decodedDockApps,
             unreadNotificationCount = unreadNotificationCount,
             hasRecentNotifications = hasRecentNotifications,
@@ -147,6 +166,7 @@ fun CarOsTaskbar(
             onDockAppTap = { pkg -> onLaunchApp(TargetPane.ACTIVE, pkg) },
             onDockAppLongPress = { pkg -> onLaunchApp(TargetPane.SECONDARY, pkg) },
             onMusicWidgetTap = onMusicWidgetTap,
+            onNavigationPillTap = onNavigationPillTap,
             onMediaAction = onMediaAction,
             onTriggerAssistant = onTriggerAssistant,
             onCancelAssistant = onCancelAssistant,
@@ -159,8 +179,10 @@ fun CarOsTaskbar(
             clockText = clockText,
             carLayoutMode = carLayoutMode,
             mediaState = mediaState,
+            navigationState = navigationState,
             assistantActive = assistantState.phase.isActive,
             artworkBitmap = artworkBitmap,
+            navIconBitmap = navIconBitmap,
             dockApps = decodedDockApps,
             unreadNotificationCount = unreadNotificationCount,
             hasRecentNotifications = hasRecentNotifications,
@@ -169,6 +191,7 @@ fun CarOsTaskbar(
             onDockAppTap = { pkg -> onLaunchApp(TargetPane.ACTIVE, pkg) },
             onDockAppLongPress = { pkg -> onLaunchApp(TargetPane.SECONDARY, pkg) },
             onMusicWidgetTap = onMusicWidgetTap,
+            onNavigationPillTap = onNavigationPillTap,
             onMediaAction = onMediaAction,
             onTriggerAssistant = onTriggerAssistant,
             onCycleLayoutMode = onCycleLayoutMode,
@@ -183,8 +206,10 @@ private fun BottomCarTaskbar(
     carLayoutMode: CarLayoutMode,
     mediaState: ControlPacket.MediaState,
     assistantState: ControlPacket.AssistantState,
+    navigationState: ControlPacket.NavigationState,
     micRmsLevel: Float,
     artworkBitmap: ImageBitmap?,
+    navIconBitmap: ImageBitmap?,
     dockApps: List<Pair<DockAppEntry, ImageBitmap?>>,
     unreadNotificationCount: Int,
     hasRecentNotifications: Boolean,
@@ -193,12 +218,19 @@ private fun BottomCarTaskbar(
     onDockAppTap: (String) -> Unit,
     onDockAppLongPress: (String) -> Unit,
     onMusicWidgetTap: () -> Unit,
+    onNavigationPillTap: () -> Unit,
     onMediaAction: (MediaAction) -> Unit,
     onTriggerAssistant: () -> Unit,
     onCancelAssistant: () -> Unit,
     onCycleLayoutMode: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
+    val centerPillMode = when {
+        assistantState.phase.isActive -> CenterPillMode.ASSISTANT
+        navigationState.shouldShowInPill -> CenterPillMode.NAVIGATION
+        else -> CenterPillMode.MUSIC
+    }
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -218,7 +250,11 @@ private fun BottomCarTaskbar(
                     Brush.horizontalGradient(
                         colors = listOf(
                             Color.White.copy(alpha = 0.06f),
-                            GlassColors.Accent.copy(alpha = 0.24f),
+                            if (centerPillMode == CenterPillMode.NAVIGATION) {
+                                NavEmerald.copy(alpha = 0.34f)
+                            } else {
+                                GlassColors.Accent.copy(alpha = 0.24f)
+                            },
                             Color.White.copy(alpha = 0.06f),
                         )
                     )
@@ -235,51 +271,75 @@ private fun BottomCarTaskbar(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                // 1. Settings & Clock compact cluster on the far LEFT (easy driver reach, zero dead zone!)
-                TaskbarClockSettingsPill(
-                    clockText = clockText,
-                    onClick = onOpenSettings,
-                )
-
-                // 2. Apps Grid launcher button (3×3 Coolwalk / CarPlay icon)
+                // 1. Apps Grid launcher button (far LEFT — effortless driver reach)
                 TaskbarIconButton(
                     icon = GlassIcons.AppsGrid,
                     contentDescription = "Apps",
                     tint = GlassColors.TextPrimary,
                     accent = false,
-                    size = 52.dp,
+                    size = 50.dp,
                     onClick = onAppsClick,
                 )
 
-                // 3. Live pinned app shortcuts (tap = open, long-press = open in split!)
+                // 2. Voice Assistant quick button (LEFT side beside Apps Grid)
+                TaskbarIconButton(
+                    icon = GlassIcons.Mic,
+                    contentDescription = if (assistantState.phase.isActive) "Finish or Cancel Assistant" else "Voice Assistant",
+                    tint = if (assistantState.phase.isActive) Color(0xFF041420) else GlassColors.Accent,
+                    accent = assistantState.phase.isActive,
+                    filledAccent = assistantState.phase.isActive,
+                    size = 48.dp,
+                    onClick = onTriggerAssistant,
+                )
+
+                // 3. Split Layout quick button (LEFT cluster)
+                TaskbarIconButton(
+                    icon = if (carLayoutMode.isVerticalSplit) GlassIcons.SplitStacked else GlassIcons.SplitScreen,
+                    contentDescription = "Split layout",
+                    tint = if (carLayoutMode.isSplit) GlassColors.Accent else GlassColors.TextPrimary,
+                    accent = carLayoutMode.isSplit,
+                    size = 48.dp,
+                    onClick = onCycleLayoutMode,
+                )
+
+                // 4. Live pinned app shortcuts (tap = open, long-press = open in split!)
                 dockApps.take(maxDockShortcuts).forEach { (entry, bmp) ->
                     DockAppShortcutButton(
                         entry = entry,
                         iconBitmap = bmp,
-                        size = 50.dp,
+                        size = 48.dp,
                         onTap = { onDockAppTap(entry.packageName) },
                         onLongPress = { onDockAppLongPress(entry.packageName) },
                     )
                 }
 
-                // 4. Hero Center Slot: Live Now Playing Music Widget <-> Option 2B Gemini Assistant Morph!
+                // 5. Hero Center Slot: Priority 1 Gemini Voice > Priority 2 Background Turn-by-Turn Nav > Priority 3 Now Playing
                 AnimatedContent(
-                    targetState = assistantState.phase.isActive,
+                    targetState = centerPillMode,
                     transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(140)) },
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight(),
-                    label = "taskbar_voice_morph",
-                ) { isAssistantActive ->
-                    if (isAssistantActive) {
-                        BottomAssistantMorphWidget(
+                    label = "taskbar_center_pill",
+                ) { mode ->
+                    when (mode) {
+                        CenterPillMode.ASSISTANT -> BottomAssistantMorphWidget(
                             assistantState = assistantState,
                             micRmsLevel = micRmsLevel,
                             onCancel = onCancelAssistant,
                             modifier = Modifier.fillMaxSize(),
                         )
-                    } else {
-                        BottomNowPlayingWidget(
+
+                        CenterPillMode.NAVIGATION -> BottomNavigationMorphWidget(
+                            navigationState = navigationState,
+                            navIconBitmap = navIconBitmap,
+                            mediaIsPlaying = mediaState.isPlaying,
+                            onOpenNavigation = onNavigationPillTap,
+                            onPlayPause = { onMediaAction(MediaAction.PLAY_PAUSE) },
+                            modifier = Modifier.fillMaxSize(),
+                        )
+
+                        CenterPillMode.MUSIC -> BottomNowPlayingWidget(
                             mediaState = mediaState,
                             artworkBitmap = artworkBitmap,
                             onWidgetTap = onMusicWidgetTap,
@@ -290,7 +350,7 @@ private fun BottomCarTaskbar(
                     }
                 }
 
-                // 5. Recent Alerts Bell with live unread cyan badge
+                // 6. Recent Alerts Bell with live unread cyan badge
                 TaskbarNotificationBellButton(
                     unreadCount = unreadNotificationCount,
                     hasRecent = hasRecentNotifications,
@@ -298,25 +358,10 @@ private fun BottomCarTaskbar(
                     onClick = onOpenNotifications,
                 )
 
-                // 6. Split Layout quick button
-                TaskbarIconButton(
-                    icon = if (carLayoutMode.isVerticalSplit) GlassIcons.SplitStacked else GlassIcons.SplitScreen,
-                    contentDescription = "Split layout",
-                    tint = if (carLayoutMode.isSplit) GlassColors.Accent else GlassColors.TextPrimary,
-                    accent = carLayoutMode.isSplit,
-                    size = 48.dp,
-                    onClick = onCycleLayoutMode,
-                )
-
-                // 7. Voice Assistant quick button (glows active cyan while Gemini session is live)
-                TaskbarIconButton(
-                    icon = GlassIcons.Mic,
-                    contentDescription = if (assistantState.phase.isActive) "Cancel Assistant" else "Voice Assistant",
-                    tint = if (assistantState.phase.isActive) Color(0xFF041420) else GlassColors.Accent,
-                    accent = assistantState.phase.isActive,
-                    filledAccent = assistantState.phase.isActive,
-                    size = 48.dp,
-                    onClick = onTriggerAssistant,
+                // 7. Clock & Settings compact cluster on the RIGHT (inset safely inside the 36dp dead-zone margin)
+                TaskbarClockSettingsPill(
+                    clockText = clockText,
+                    onClick = onOpenSettings,
                 )
             }
         }
@@ -329,8 +374,10 @@ private fun SideCarTaskbar(
     clockText: String,
     carLayoutMode: CarLayoutMode,
     mediaState: ControlPacket.MediaState,
+    navigationState: ControlPacket.NavigationState,
     assistantActive: Boolean,
     artworkBitmap: ImageBitmap?,
+    navIconBitmap: ImageBitmap?,
     dockApps: List<Pair<DockAppEntry, ImageBitmap?>>,
     unreadNotificationCount: Int,
     hasRecentNotifications: Boolean,
@@ -339,6 +386,7 @@ private fun SideCarTaskbar(
     onDockAppTap: (String) -> Unit,
     onDockAppLongPress: (String) -> Unit,
     onMusicWidgetTap: () -> Unit,
+    onNavigationPillTap: () -> Unit,
     onMediaAction: (MediaAction) -> Unit,
     onTriggerAssistant: () -> Unit,
     onCycleLayoutMode: () -> Unit,
@@ -426,17 +474,27 @@ private fun SideCarTaskbar(
                 )
             }
 
-            // Middle: Compact Now Playing Art Card + 2 Dock Apps
+            // Middle: Live Background Navigation Tile OR Compact Now Playing Art Card + 2 Dock Apps
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                SideNowPlayingTile(
-                    mediaState = mediaState,
-                    artworkBitmap = artworkBitmap,
-                    onWidgetTap = onMusicWidgetTap,
-                    onPlayPause = { onMediaAction(MediaAction.PLAY_PAUSE) },
-                )
+                if (navigationState.shouldShowInPill) {
+                    SideNavigationTile(
+                        navigationState = navigationState,
+                        navIconBitmap = navIconBitmap,
+                        mediaIsPlaying = mediaState.isPlaying,
+                        onOpenNavigation = onNavigationPillTap,
+                        onPlayPause = { onMediaAction(MediaAction.PLAY_PAUSE) },
+                    )
+                } else {
+                    SideNowPlayingTile(
+                        mediaState = mediaState,
+                        artworkBitmap = artworkBitmap,
+                        onWidgetTap = onMusicWidgetTap,
+                        onPlayPause = { onMediaAction(MediaAction.PLAY_PAUSE) },
+                    )
+                }
 
                 dockApps.take(2).forEach { (entry, bmp) ->
                     DockAppShortcutButton(
@@ -666,6 +724,240 @@ internal fun VoiceWaveVisualizer(
                     .background(barColors[idx]),
             )
         }
+    }
+}
+
+/**
+ * Style A Live Background Turn-by-Turn Navigation Pill:
+ * Replaces Now Playing whenever Google Maps / Waze is actively navigating in the background.
+ * Tap anywhere on the pill to jump straight back to Maps; quick Play/Pause stays 1 tap away.
+ */
+@Composable
+private fun BottomNavigationMorphWidget(
+    navigationState: ControlPacket.NavigationState,
+    navIconBitmap: ImageBitmap?,
+    mediaIsPlaying: Boolean,
+    onOpenNavigation: () -> Unit,
+    onPlayPause: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val fallbackArrow = remember(navigationState.instruction) {
+        resolveFallbackNavArrow(navigationState.instruction)
+    }
+
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(20.dp))
+            .background(
+                Brush.horizontalGradient(
+                    colors = listOf(Color(0xFF0C261F), Color(0xFF0D2024), Color(0xFF0E1824)),
+                )
+            )
+            .border(1.5.dp, NavEmerald.copy(alpha = 0.72f), RoundedCornerShape(20.dp))
+            .clickable(onClick = onOpenNavigation)
+            .padding(start = 8.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        // Emerald maneuver arrow badge (live Maps bitmap when available, crisp vector fallback otherwise)
+        Box(
+            modifier = Modifier
+                .size(46.dp)
+                .clip(RoundedCornerShape(13.dp))
+                .background(NavEmerald.copy(alpha = 0.18f))
+                .border(1.dp, NavEmerald.copy(alpha = 0.48f), RoundedCornerShape(13.dp)),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (navIconBitmap != null) {
+                Image(
+                    bitmap = navIconBitmap,
+                    contentDescription = "Next turn",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(6.dp),
+                )
+            } else {
+                Icon(
+                    imageVector = fallbackArrow,
+                    contentDescription = "Next turn",
+                    tint = NavEmerald,
+                    modifier = Modifier.size(25.dp),
+                )
+            }
+        }
+
+        Spacer(Modifier.width(10.dp))
+
+        // Distance + Street / Maneuver + ETA
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.Center,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (navigationState.distance.isNotBlank()) {
+                    Text(
+                        text = navigationState.distance,
+                        style = MaterialTheme.typography.titleMedium.copy(
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFeatureSettings = "tnum",
+                        ),
+                        color = NavEmerald,
+                        maxLines = 1,
+                    )
+                }
+                val primaryLine = navigationState.instruction.ifBlank {
+                    if (navigationState.distance.isNotBlank()) "Navigating" else "Google Maps"
+                }
+                Text(
+                    text = primaryLine,
+                    style = MaterialTheme.typography.titleMedium.copy(
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    ),
+                    color = GlassColors.TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+            }
+
+            val subLine = navigationState.etaSummary.ifBlank { "Tap to return to Maps" }
+            Text(
+                text = subLine,
+                style = MaterialTheme.typography.bodyMedium.copy(
+                    fontSize = 12.sp,
+                    fontFeatureSettings = "tnum",
+                ),
+                color = GlassColors.TextSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
+        Spacer(Modifier.width(6.dp))
+
+        // Style A quick Play/Pause circle so driver never loses 1-tap audio control during background nav
+        Surface(
+            modifier = Modifier.size(40.dp),
+            shape = CircleShape,
+            color = if (mediaIsPlaying) NavEmerald.copy(alpha = 0.18f) else Color.White.copy(alpha = 0.08f),
+            border = BorderStroke(
+                1.dp,
+                if (mediaIsPlaying) NavEmerald.copy(alpha = 0.45f) else Color.White.copy(alpha = 0.14f),
+            ),
+            onClick = onPlayPause,
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = if (mediaIsPlaying) GlassIcons.Pause else GlassIcons.PlayArrow,
+                    contentDescription = if (mediaIsPlaying) "Pause" else "Play",
+                    tint = if (mediaIsPlaying) NavEmerald else GlassColors.TextPrimary,
+                    modifier = Modifier.size(19.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SideNavigationTile(
+    navigationState: ControlPacket.NavigationState,
+    navIconBitmap: ImageBitmap?,
+    mediaIsPlaying: Boolean,
+    onOpenNavigation: () -> Unit,
+    onPlayPause: () -> Unit,
+) {
+    val fallbackArrow = remember(navigationState.instruction) {
+        resolveFallbackNavArrow(navigationState.instruction)
+    }
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(62.dp)
+                .clip(RoundedCornerShape(18.dp))
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(Color(0xFF0E2D24), Color(0xFF0B1C19)),
+                    )
+                )
+                .border(1.5.dp, NavEmerald.copy(alpha = 0.72f), RoundedCornerShape(18.dp))
+                .clickable(onClick = onOpenNavigation)
+                .padding(4.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+            ) {
+                if (navIconBitmap != null) {
+                    Image(
+                        bitmap = navIconBitmap,
+                        contentDescription = "Next turn",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.size(28.dp),
+                    )
+                } else {
+                    Icon(
+                        imageVector = fallbackArrow,
+                        contentDescription = "Next turn",
+                        tint = NavEmerald,
+                        modifier = Modifier.size(24.dp),
+                    )
+                }
+                val distLabel = navigationState.distance.ifBlank { "Maps" }
+                Text(
+                    text = distLabel,
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFeatureSettings = "tnum",
+                    ),
+                    color = NavEmerald,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+
+        Surface(
+            modifier = Modifier
+                .width(58.dp)
+                .height(30.dp),
+            shape = CircleShape,
+            color = if (mediaIsPlaying) NavEmerald.copy(alpha = 0.16f) else TaskbarCardBg,
+            border = BorderStroke(
+                1.dp,
+                if (mediaIsPlaying) NavEmerald.copy(alpha = 0.55f) else TaskbarBorder,
+            ),
+            onClick = onPlayPause,
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = if (mediaIsPlaying) GlassIcons.Pause else GlassIcons.PlayArrow,
+                    contentDescription = "Play/Pause",
+                    tint = if (mediaIsPlaying) NavEmerald else GlassColors.TextPrimary,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
+    }
+}
+
+private fun resolveFallbackNavArrow(instruction: String): ImageVector {
+    val lower = instruction.lowercase(Locale.US)
+    return when {
+        lower.contains("u-turn") || lower.contains("u turn") -> GlassIcons.UTurn
+        lower.contains("left") -> GlassIcons.TurnLeft
+        lower.contains("right") -> GlassIcons.TurnRight
+        lower.contains("straight") || lower.contains("continue") || lower.contains("head ") -> GlassIcons.StraightArrow
+        else -> GlassIcons.NavigationPin
     }
 }
 

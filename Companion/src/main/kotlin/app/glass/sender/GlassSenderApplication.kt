@@ -10,6 +10,10 @@ class GlassSenderApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        hostManager = SenderHostManager(this)
+        // Keep the isolated :carhome UI process lightweight — TCP servers & Shizuku run only in the main process.
+        val procName = getProcessName().orEmpty()
+        if (!procName.endsWith(":carhome")) {
+            hostManager = SenderHostManager(this)
+        }
     }
 }

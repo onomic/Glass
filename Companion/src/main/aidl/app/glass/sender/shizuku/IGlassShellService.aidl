@@ -26,4 +26,7 @@ interface IGlassShellService {
     void ensureAssistantAudioAudible();
     boolean setPipSuppressedForPackages(in String[] packages, boolean suppress);
     String getTopPackageOnDisplay(int displayId);
+    boolean setForceResizableActivities(boolean enabled);
+    boolean setNavigationRoutingGuard(boolean enabled);
+    void updateActiveCarDisplays(in int[] displayIds);
 }

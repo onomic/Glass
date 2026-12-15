@@ -10,11 +10,13 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.hardware.display.DisplayManager
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.util.Log
+import android.view.Display
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -149,6 +151,33 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
                     return START_NOT_STICKY
                 }
                 serviceScope.launch { startCarDisplayPipeline() }
+                return START_NOT_STICKY
+            }
+
+            ACTION_LAUNCH_FROM_HOME -> {
+                val pkg = intent.getStringExtra(EXTRA_LAUNCH_PACKAGE).orEmpty()
+                val cls = intent.getStringExtra(EXTRA_LAUNCH_CLASS).orEmpty()
+                val displayId = intent.getIntExtra(EXTRA_TARGET_DISPLAY_ID, -1)
+                if (pkg.isNotBlank() && cls.isNotBlank()) {
+                    serviceScope.launch {
+                        launchAppOnCarDisplay(pkg, cls, displayId)
+                    }
+                }
+                return START_NOT_STICKY
+            }
+
+            ACTION_TOGGLE_PIN -> {
+                val pkg = intent.getStringExtra(EXTRA_PIN_PACKAGE).orEmpty()
+                val effectivePins = intent.getStringArrayListExtra(EXTRA_PINNED_PACKAGES)?.toList().orEmpty()
+                if (pkg.isNotBlank()) {
+                    hostManager.preferences.togglePinnedPackage(pkg, effectivePins)
+                    broadcastCurrentPinsToCarHome()
+                }
+                return START_NOT_STICKY
+            }
+
+            ACTION_REQUEST_PINS -> {
+                broadcastCurrentPinsToCarHome()
                 return START_NOT_STICKY
             }
 
@@ -372,6 +401,7 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
                 }
                 compositor?.triggerRedraw()
                 encoder?.requestSyncFrame()
+                hostManager.onCarDisplayVisibilityChanged()
             }
         }
     }
@@ -416,12 +446,33 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
         if (slot in 0 until SLOT_COUNT) {
             slotPackages[slot] = if (isCarHome) "" else packageName
         }
-        return runCatching {
+        val ok = runCatching {
             svc.launchActivityOnDisplay(packageName, className, id, isCarHome)
         }.getOrDefault(false)
+        if (ok) {
+            hostManager.onCarDisplayVisibilityChanged()
+        }
+        return ok
     }
 
     override fun primaryCarDisplayId(): Int = slotDisplayIds[primarySlot]
+
+    override fun isPackageVisibleOnCarDisplay(packageName: String): Boolean {
+        if (packageName.isBlank()) return false
+        val svc = shellService ?: return false
+        val visibleSlots = buildList {
+            add(primarySlot)
+            if (currentSpec.isSplit) add(secondarySlot)
+            if (pipSlot in 0 until SLOT_COUNT) add(pipSlot)
+        }.distinct()
+        for (slot in visibleSlots) {
+            val id = slotDisplayIds[slot]
+            if (id <= 0) continue
+            val top = runCatching { svc.getTopPackageOnDisplay(id) }.getOrDefault("")
+            if (top == packageName) return true
+        }
+        return false
+    }
 
     override fun stopMirroring() {
         serviceScope.launch { stopAndFinish() }
@@ -461,7 +512,7 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
         if (slot !in 0 until SLOT_COUNT || slotDisplayIds[slot] <= 0) return null
         val livePkg = resolveLivePackageOnSlot(svc, slot)
         if (livePkg.isBlank() || livePkg == packageName || livePkg == incomingPackage) return null
-        if (livePkg !in VIDEO_PIP_PACKAGES) return null
+        if (livePkg !in AUTO_FLOAT_VIDEO_PACKAGES) return null
 
         // Auto-float if this video app is either actively playing media OR is a dedicated video player open on top
         val media = hostManager.mediaDockBridge.mediaState.value
@@ -620,8 +671,12 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
 
         shellService = svc
         runCatching { svc.registerClientToken(clientDeathToken) }
-        // Suppress broken non-decorated Android system PiP for video apps while Glass session is active
-        runCatching { svc.setPipSuppressedForPackages(VIDEO_PIP_PACKAGES.toTypedArray(), true) }
+        // Suppress broken non-decorated Android system PiP for Maps, Waze, browsers, video calls & video apps
+        runCatching { svc.setPipSuppressedForPackages(SYSTEM_PIP_GUARD_PACKAGES.toTypedArray(), true) }
+        // Allow stubborn portrait-locked apps to resize upright cleanly across horizontal Top/Bottom split panes
+        runCatching { svc.setForceResizableActivities(true) }
+        // Keep Google Maps anchored in Pane A when another app in Pane B fires a navigation deep-link
+        runCatching { svc.setNavigationRoutingGuard(true) }
         acquireWakeLock()
 
         val cfg = hostManager.currentSessionConfig()
@@ -684,9 +739,11 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
             }
 
             hostManager.attachMirrorSession(this)
+            syncActiveDisplaysToShellLocked(svc)
             hostManager.startCarAudioIfEnabled(svc)
             hostManager.setStreamState(StreamState.STREAMING)
             hostManager.publishPipState(currentPipState())
+            hostManager.onCarDisplayVisibilityChanged()
 
             delay(120L)
             svc.launchActivityOnDisplay(packageName, GlassCarHomeActivity::class.java.name, id0, true)
@@ -813,6 +870,10 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
                 dpi = spec.secondaryDpi,
                 launchCarHomeIfNew = true,
             )
+        } else if (secondarySlot != primarySlot && secondarySlot != pipSlot && slotDisplayIds[secondarySlot] > 0) {
+            // Cleanly release hidden secondary VirtualDisplay when returning Split -> Full so no zombie
+            // Maps/app task stays alive on an off-screen display and hijacks future intents!
+            releaseSlotLocked(svc, secondarySlot)
         }
 
         if (pipSlot in 0 until SLOT_COUNT && spec.pipRect != null) {
@@ -827,8 +888,36 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
             )
         }
 
+        syncActiveDisplaysToShellLocked(svc)
         comp.triggerRedraw()
         encoder?.requestSyncFrame()
+        hostManager.onCarDisplayVisibilityChanged()
+    }
+
+    private fun syncActiveDisplaysToShellLocked(svc: IGlassShellService) {
+        val activeIds = buildList {
+            if (slotDisplayIds[primarySlot] > 0) add(slotDisplayIds[primarySlot])
+            if (currentSpec.isSplit && slotDisplayIds[secondarySlot] > 0) add(slotDisplayIds[secondarySlot])
+            if (pipSlot in 0 until SLOT_COUNT && slotDisplayIds[pipSlot] > 0) add(slotDisplayIds[pipSlot])
+        }.distinct().toIntArray()
+        runCatching { svc.updateActiveCarDisplays(activeIds) }
+    }
+
+    private fun broadcastCurrentPinsToCarHome() {
+        val s = hostManager.preferences.settings.value
+        val intent = Intent(ACTION_PINS_UPDATED).apply {
+            setPackage(packageName)
+            putStringArrayListExtra(EXTRA_PINNED_PACKAGES, ArrayList(s.pinnedPackages))
+            putExtra(EXTRA_HAS_CUSTOM_PINS, s.hasCustomizedPins)
+        }
+        runCatching { sendBroadcast(intent) }
+    }
+
+    private fun broadcastFinishCarHome() {
+        val intent = Intent(ACTION_FINISH_CAR_HOME).apply {
+            setPackage(packageName)
+        }
+        runCatching { sendBroadcast(intent) }
     }
 
     private suspend fun ensureSlotBoundToBoundsLocked(
@@ -906,6 +995,7 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
         reconfigureJob = null
         inputInjector.cancelAllPointers()
         GlassCarHomeActivity.finishAllInstances()
+        broadcastFinishCarHome()
 
         val svc = shellService
         shellService = null
@@ -915,7 +1005,9 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
         }
         pipSlot = -1
         hostManager.stopCarAudio()
-        runCatching { svc?.setPipSuppressedForPackages(VIDEO_PIP_PACKAGES.toTypedArray(), false) }
+        runCatching { svc?.setNavigationRoutingGuard(false) }
+        runCatching { svc?.setForceResizableActivities(false) }
+        runCatching { svc?.setPipSuppressedForPackages(SYSTEM_PIP_GUARD_PACKAGES.toTypedArray(), false) }
         runCatching { svc?.releaseAllDisplays() }
 
         val comp = compositor
@@ -979,8 +1071,13 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
     }
 
     private fun buildNotification(): Notification {
+        // Anchor notification inflation strictly to DEFAULT_DISPLAY so VirtualDisplay DPI never shrinks it.
+        val dm = getSystemService(DisplayManager::class.java)
+        val defaultDisplay = dm?.getDisplay(Display.DEFAULT_DISPLAY)
+        val notifContext = if (defaultDisplay != null) createDisplayContext(defaultDisplay) else this
+
         val openAppIntent = PendingIntent.getActivity(
-            this,
+            notifContext,
             0,
             Intent(this, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -989,14 +1086,14 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
         )
 
         val stopIntent = PendingIntent.getService(
-            this,
+            notifContext,
             1,
             Intent(this, GlassCarDisplayService::class.java).apply { action = ACTION_STOP },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
 
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
+        return NotificationCompat.Builder(notifContext, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_glass)
             .setContentTitle("Glass Car Display Active")
             .setContentText("Native automotive display streaming to your car")
             .setOngoing(true)
@@ -1015,9 +1112,21 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
 
         const val ACTION_START = "app.glass.sender.action.START_CAR_DISPLAY"
         const val ACTION_STOP = "app.glass.sender.action.STOP_CAR_DISPLAY"
+        const val ACTION_LAUNCH_FROM_HOME = "app.glass.sender.action.LAUNCH_FROM_CAR_HOME"
+        const val ACTION_TOGGLE_PIN = "app.glass.sender.action.TOGGLE_CAR_HOME_PIN"
+        const val ACTION_REQUEST_PINS = "app.glass.sender.action.REQUEST_CAR_HOME_PINS"
+        const val ACTION_PINS_UPDATED = "app.glass.sender.action.CAR_HOME_PINS_UPDATED"
+        const val ACTION_FINISH_CAR_HOME = "app.glass.sender.action.FINISH_CAR_HOME"
 
-        // Video & streaming apps whose broken Android PiP is guarded & upgraded to Glass Native PiP
-        private val VIDEO_PIP_PACKAGES = setOf(
+        const val EXTRA_LAUNCH_PACKAGE = "extra_launch_package"
+        const val EXTRA_LAUNCH_CLASS = "extra_launch_class"
+        const val EXTRA_TARGET_DISPLAY_ID = "extra_target_display_id"
+        const val EXTRA_PIN_PACKAGE = "extra_pin_package"
+        const val EXTRA_PINNED_PACKAGES = "extra_pinned_packages"
+        const val EXTRA_HAS_CUSTOM_PINS = "extra_has_custom_pins"
+
+        // Video & streaming apps eligible to Auto-Float into Glass Native 16:9 Floating PiP
+        private val AUTO_FLOAT_VIDEO_PACKAGES = setOf(
             "com.google.android.youtube",
             "com.google.android.apps.youtube.kids",
             "com.mb.android",                     // Emby
@@ -1034,6 +1143,22 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
             "com.hulu.plus",                      // Hulu
             "com.max.android",                    // Max
             "com.wbd.stream",                     // Max (new pkg)
+        )
+
+        // All PiP-capable apps whose broken non-decorated Android PiP is suppressed while Car Display runs
+        // (Maps & Waze keep navigating in the background & feed the live Taskbar Navigation Pill!)
+        private val SYSTEM_PIP_GUARD_PACKAGES = AUTO_FLOAT_VIDEO_PACKAGES + setOf(
+            "com.google.android.apps.maps",       // Google Maps
+            "com.waze",                           // Waze
+            "com.android.chrome",                 // Chrome
+            "com.brave.browser",                  // Brave
+            "org.mozilla.firefox",                // Firefox
+            "com.microsoft.emmx",                 // Edge
+            "com.google.android.apps.tachyon",    // Google Meet / Duo
+            "com.whatsapp",                       // WhatsApp video calls
+            "org.telegram.messenger",             // Telegram
+            "com.discord",                        // Discord
+            "us.zoom.videomeetings",              // Zoom
         )
 
         private val ALWAYS_VIDEO_PACKAGES = setOf(
@@ -1054,6 +1179,33 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
         fun createStopIntent(context: Context): Intent =
             Intent(context, GlassCarDisplayService::class.java).apply {
                 action = ACTION_STOP
+            }
+
+        fun createLaunchFromHomeIntent(
+            context: Context,
+            packageName: String,
+            className: String,
+            targetDisplayId: Int,
+        ): Intent = Intent(context, GlassCarDisplayService::class.java).apply {
+            action = ACTION_LAUNCH_FROM_HOME
+            putExtra(EXTRA_LAUNCH_PACKAGE, packageName)
+            putExtra(EXTRA_LAUNCH_CLASS, className)
+            putExtra(EXTRA_TARGET_DISPLAY_ID, targetDisplayId)
+        }
+
+        fun createTogglePinIntent(
+            context: Context,
+            packageName: String,
+            effectivePins: List<String>,
+        ): Intent = Intent(context, GlassCarDisplayService::class.java).apply {
+            action = ACTION_TOGGLE_PIN
+            putExtra(EXTRA_PIN_PACKAGE, packageName)
+            putStringArrayListExtra(EXTRA_PINNED_PACKAGES, ArrayList(effectivePins))
+        }
+
+        fun createRequestPinsIntent(context: Context): Intent =
+            Intent(context, GlassCarDisplayService::class.java).apply {
+                action = ACTION_REQUEST_PINS
             }
     }
 }

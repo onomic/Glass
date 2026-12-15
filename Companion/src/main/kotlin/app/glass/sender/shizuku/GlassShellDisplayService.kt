@@ -17,8 +17,12 @@ import android.media.AudioPlaybackConfiguration
 import android.media.AudioRecord
 import android.media.AudioRecordingConfiguration
 import android.media.MediaRecorder
+import android.os.Binder
 import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
 import android.os.IBinder
+import android.os.Parcel
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.os.Process
@@ -34,6 +38,8 @@ import androidx.annotation.Keep
 import androidx.annotation.RequiresApi
 import java.io.FileOutputStream
 import java.lang.reflect.Method
+import java.lang.reflect.Proxy
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.system.exitProcess
 
@@ -70,12 +76,47 @@ class GlassShellDisplayService : IGlassShellService.Stub {
     private val inPhoneCallFlag = AtomicBoolean(false)
 
     private val pipLock = Any()
-    private val suppressedPipPackages = LinkedHashSet<String>()
+    private val suppressedPipPriorModes = LinkedHashMap<String, String>()
+
+    private val resizableLock = Any()
+    private var forceResizableApplied = false
+    private var priorForceResizable: String? = null
+    private var priorEnableNonResizableMw: String? = null
+
+    private val routingLock = Any()
+    private var routingThread: HandlerThread? = null
+    private var routingHandler: Handler? = null
+    private var activityControllerRegistered = false
+
+    @Volatile
+    private var navRoutingGuardEnabled = false
+
+    @Volatile
+    private var activeCarDisplayIds: IntArray = IntArray(0)
+
+    @Volatile
+    private var cachedMapsDisplayId: Int = -1
+
+    @Volatile
+    private var lastRoutedMapsUri: String = ""
+
+    @Volatile
+    private var lastRoutedMapsMs: Long = 0L
+
+    private val mapsTrackerRunnable = object : Runnable {
+        override fun run() {
+            if (!navRoutingGuardEnabled) return
+            refreshCachedMapsDisplayId()
+            routingHandler?.postDelayed(this, MAPS_DISPLAY_POLL_MS)
+        }
+    }
 
     private var linkedClientToken: IBinder? = null
     private val clientDeathRecipient = IBinder.DeathRecipient {
-        Log.w(TAG, "Client process died — releasing all Car VirtualDisplays, audio, and PiP guards")
+        Log.w(TAG, "Client process died — releasing all Car VirtualDisplays, audio, PiP, rotation, and routing guards")
         stopAudioCapture()
+        setNavigationRoutingGuard(false)
+        restoreForceResizableLocked()
         restoreAllSuppressedPip()
         synchronized(lock) {
             releaseAllDisplaysLocked()
@@ -158,11 +199,12 @@ class GlassShellDisplayService : IGlassShellService.Stub {
             ensureDefaultDisplayInteractive()
 
             val flagTiers = listOf(
-                // Tier 1: Trusted touch-capable display in DisplayGroup 0 (interactive immediately!)
+                // Tier 1: Trusted touch-capable display in DisplayGroup 0 (interactive immediately!).
+                // NEVER set VIRTUAL_DISPLAY_FLAG_ROTATES_WITH_CONTENT (1 << 7): in wide Top/Bottom
+                // split panes, portrait-locked apps would otherwise rotate the VirtualDisplay 90° sideways!
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
                     DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
                     FLAG_SUPPORTS_TOUCH or
-                    FLAG_ROTATES_WITH_CONTENT or
                     FLAG_DESTROY_CONTENT_ON_REMOVAL or
                     FLAG_TRUSTED or
                     FLAG_TOUCH_FEEDBACK_DISABLED,
@@ -171,7 +213,6 @@ class GlassShellDisplayService : IGlassShellService.Stub {
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
                     DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
                     FLAG_SUPPORTS_TOUCH or
-                    FLAG_ROTATES_WITH_CONTENT or
                     FLAG_DESTROY_CONTENT_ON_REMOVAL or
                     FLAG_TRUSTED,
 
@@ -179,7 +220,6 @@ class GlassShellDisplayService : IGlassShellService.Stub {
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
                     DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
                     FLAG_SUPPORTS_TOUCH or
-                    FLAG_DESTROY_CONTENT_ON_REMOVAL or
                     FLAG_TRUSTED,
             )
 
@@ -190,9 +230,10 @@ class GlassShellDisplayService : IGlassShellService.Stub {
                         slotDisplays.put(slot, vd)
                         val displayId = vd.display.displayId
                         applyLocalImePolicy(displayId)
+                        applyUprightOrientationLock(displayId)
                         Log.i(
                             TAG,
-                            "Created slot=$slot VirtualDisplay id=$displayId (${width}x$height @ ${dpi}dpi, tier=${index + 1}, defaultGroup, noSysDecor)",
+                            "Created slot=$slot VirtualDisplay id=$displayId (${width}x$height @ ${dpi}dpi, tier=${index + 1}, uprightLock, defaultGroup, noSysDecor)",
                         )
                         return displayId
                     }
@@ -217,7 +258,9 @@ class GlassShellDisplayService : IGlassShellService.Stub {
             return try {
                 vd.resize(width, height, dpi)
                 vd.surface = surface
-                Log.i(TAG, "Resized slot=$slot id=${vd.display.displayId} -> ${width}x$height @ ${dpi}dpi")
+                val displayId = vd.display.displayId
+                applyUprightOrientationLock(displayId)
+                Log.i(TAG, "Resized slot=$slot id=$displayId -> ${width}x$height @ ${dpi}dpi")
                 true
             } catch (e: Exception) {
                 Log.e(TAG, "resizeSlotDisplay($slot) failed: ${e.message}", e)
@@ -233,6 +276,8 @@ class GlassShellDisplayService : IGlassShellService.Stub {
     }
 
     override fun releaseAllDisplays() {
+        setNavigationRoutingGuard(false)
+        restoreForceResizableLocked()
         restoreAllSuppressedPip()
         synchronized(lock) {
             releaseAllDisplaysLocked()
@@ -495,7 +540,14 @@ class GlassShellDisplayService : IGlassShellService.Stub {
                 ctx.startActivity(intent, options.toBundle())
                 true
             }.getOrDefault(false)
-            if (started) return true
+            if (started) {
+                if (packageName == MAPS_PACKAGE) {
+                    cachedMapsDisplayId = displayId
+                } else if (cachedMapsDisplayId == displayId) {
+                    routingHandler?.postDelayed({ refreshCachedMapsDisplayId() }, 250L)
+                }
+                return true
+            }
         }
 
         // Shell `am start --display <id>` fallback
@@ -750,18 +802,119 @@ class GlassShellDisplayService : IGlassShellService.Stub {
         if (packages.isNullOrEmpty()) return true
         val cleaned = packages.map { it.trim() }.filter { it.matches(PACKAGE_NAME_REGEX) }.distinct()
         if (cleaned.isEmpty()) return true
-        val mode = if (suppress) "deny" else "allow"
-        val ok = runAppOpsPipBatch(cleaned, mode)
-        if (ok) {
+        return if (suppress) {
+            val pm = shellContext?.packageManager
+            val installed = if (pm != null) {
+                cleaned.filter { pkg ->
+                    runCatching { pm.getPackageInfo(pkg, 0); true }.getOrDefault(false)
+                }
+            } else {
+                cleaned
+            }
+            if (installed.isEmpty()) return true
+
+            val unchecked = synchronized(pipLock) {
+                installed.filterNot { suppressedPipPriorModes.containsKey(it) }
+            }
+            if (unchecked.isEmpty()) return true
+
+            val queriedModes = queryAppOpsPipModesBatch(unchecked)
+            val toDeny = mutableListOf<String>()
             synchronized(pipLock) {
-                if (suppress) {
-                    suppressedPipPackages.addAll(cleaned)
-                } else {
-                    suppressedPipPackages.removeAll(cleaned.toSet())
+                for (pkg in unchecked) {
+                    if (suppressedPipPriorModes.containsKey(pkg)) continue
+                    // When an app has never had its PiP setting changed, Android's `appops get` prints
+                    // "No operations." — meaning it uses the default allowed mode ("default"), NOT missing!
+                    val prior = queriedModes[pkg] ?: "default"
+                    if (prior != "deny" && prior != "ignore") {
+                        suppressedPipPriorModes[pkg] = prior
+                        toDeny.add(pkg)
+                    }
                 }
             }
+            if (toDeny.isEmpty()) {
+                true
+            } else {
+                val ok = runAppOpsPipBatch(toDeny.associateWith { "deny" })
+                Log.i(TAG, "Suppressed system PiP (ok=$ok) for ${toDeny.size} packages: ${toDeny.joinToString(",")}")
+                ok
+            }
+        } else {
+            val restoreMap = LinkedHashMap<String, String>()
+            synchronized(pipLock) {
+                for (pkg in cleaned) {
+                    val prior = suppressedPipPriorModes.remove(pkg) ?: continue
+                    restoreMap[pkg] = prior
+                }
+            }
+            if (restoreMap.isEmpty()) true else runAppOpsPipBatch(restoreMap)
         }
-        return ok
+    }
+
+    override fun setForceResizableActivities(enabled: Boolean): Boolean {
+        return synchronized(resizableLock) {
+            if (enabled) {
+                if (forceResizableApplied) return@synchronized true
+                priorForceResizable = readGlobalSetting(SETTING_FORCE_RESIZABLE)
+                priorEnableNonResizableMw = readGlobalSetting(SETTING_ENABLE_NON_RESIZABLE_MW)
+                val ok1 = writeGlobalSetting(SETTING_FORCE_RESIZABLE, "1")
+                val ok2 = writeGlobalSetting(SETTING_ENABLE_NON_RESIZABLE_MW, "1")
+                forceResizableApplied = ok1 || ok2
+                Log.i(
+                    TAG,
+                    "Session force-resizable enabled (ok=$forceResizableApplied, prior=$priorForceResizable/$priorEnableNonResizableMw)",
+                )
+                forceResizableApplied
+            } else {
+                restoreForceResizableLocked()
+                true
+            }
+        }
+    }
+
+    override fun setNavigationRoutingGuard(enabled: Boolean): Boolean {
+        synchronized(routingLock) {
+            if (!enabled) {
+                navRoutingGuardEnabled = false
+                cachedMapsDisplayId = -1
+                routingHandler?.removeCallbacksAndMessages(null)
+                if (activityControllerRegistered) {
+                    setSystemActivityController(null)
+                    activityControllerRegistered = false
+                    Log.i(TAG, "Unregistered Maps split-screen intent routing guard")
+                }
+                routingThread?.quitSafely()
+                routingThread = null
+                routingHandler = null
+                return true
+            }
+
+            if (routingThread == null) {
+                val t = HandlerThread("GlassMapsRouter").apply { start() }
+                routingThread = t
+                routingHandler = Handler(t.looper)
+            }
+            navRoutingGuardEnabled = true
+            if (!activityControllerRegistered) {
+                val proxy = buildActivityControllerProxy()
+                activityControllerRegistered = proxy != null && setSystemActivityController(proxy)
+                Log.i(TAG, "Maps split-screen intent routing guard active=$activityControllerRegistered")
+            }
+            routingHandler?.removeCallbacks(mapsTrackerRunnable)
+            routingHandler?.post(mapsTrackerRunnable)
+            return activityControllerRegistered
+        }
+    }
+
+    override fun updateActiveCarDisplays(displayIds: IntArray?) {
+        val cleaned = displayIds?.filter { it > 0 }?.distinct()?.toIntArray() ?: IntArray(0)
+        activeCarDisplayIds = cleaned
+        if (cachedMapsDisplayId !in cleaned) {
+            cachedMapsDisplayId = -1
+        }
+        if (navRoutingGuardEnabled) {
+            routingHandler?.post { refreshCachedMapsDisplayId() }
+        }
     }
 
     @SuppressLint("PrivateApi")
@@ -804,6 +957,8 @@ class GlassShellDisplayService : IGlassShellService.Stub {
 
     override fun destroy() {
         stopAudioCapture()
+        setNavigationRoutingGuard(false)
+        restoreForceResizableLocked()
         restoreAllSuppressedPip()
         synchronized(lock) {
             linkedClientToken?.let { old ->
@@ -817,18 +972,67 @@ class GlassShellDisplayService : IGlassShellService.Stub {
 
     private fun restoreAllSuppressedPip() {
         val toRestore = synchronized(pipLock) {
-            val copy = suppressedPipPackages.toList()
-            suppressedPipPackages.clear()
+            val copy = LinkedHashMap(suppressedPipPriorModes)
+            suppressedPipPriorModes.clear()
             copy
         }
         if (toRestore.isNotEmpty()) {
-            runAppOpsPipBatch(toRestore, "allow")
-            Log.i(TAG, "Restored system PiP appops for ${toRestore.size} packages")
+            runAppOpsPipBatch(toRestore)
+            Log.i(TAG, "Restored original system PiP appops for ${toRestore.size} packages")
         }
     }
 
-    private fun runAppOpsPipBatch(packages: List<String>, mode: String): Boolean = runCatching {
-        val script = packages.joinToString("; ") { pkg ->
+    private fun queryAppOpsPipModesBatch(packages: List<String>): Map<String, String> {
+        if (packages.isEmpty()) return emptyMap()
+        val result = LinkedHashMap<String, String>(packages.size)
+        runCatching {
+            val script = packages.joinToString("; ") { pkg ->
+                "echo __GLASS_PKG__:$pkg; appops get $pkg PICTURE_IN_PICTURE 2>&1"
+            }
+            val proc = ProcessBuilder("sh", "-c", script)
+                .redirectErrorStream(true)
+                .start()
+            val output = proc.inputStream.bufferedReader().use { it.readText() }
+            proc.waitFor()
+
+            var currentPkg: String? = null
+            val currentBuf = StringBuilder()
+
+            fun flushCurrent() {
+                val pkg = currentPkg ?: return
+                val text = currentBuf.toString()
+                if (text.contains("No package", ignoreCase = true) ||
+                    text.contains("Unknown package", ignoreCase = true)
+                ) {
+                    return
+                }
+                val match = APPOPS_MODE_REGEX.find(text)?.groupValues?.getOrNull(1)?.lowercase(Locale.US)
+                val mode = when (match) {
+                    "allow", "default", "ignore", "deny", "foreground" -> match
+                    else -> "default"
+                }
+                result[pkg] = mode
+            }
+
+            output.lineSequence().forEach { line ->
+                if (line.startsWith("__GLASS_PKG__:")) {
+                    flushCurrent()
+                    currentPkg = line.removePrefix("__GLASS_PKG__:").trim()
+                    currentBuf.setLength(0)
+                } else {
+                    currentBuf.append(line).append('\n')
+                }
+            }
+            flushCurrent()
+        }.onFailure {
+            Log.w(TAG, "queryAppOpsPipModesBatch failed, defaulting to suppress all installed: ${it.message}")
+        }
+        return result
+    }
+
+    private fun runAppOpsPipBatch(packageModes: Map<String, String>): Boolean = runCatching {
+        if (packageModes.isEmpty()) return@runCatching true
+        val script = packageModes.entries.joinToString("; ") { (pkg, mode) ->
             "appops set $pkg PICTURE_IN_PICTURE $mode 2>/dev/null || true"
         }
         val proc = ProcessBuilder("sh", "-c", script)
@@ -836,6 +1040,290 @@ class GlassShellDisplayService : IGlassShellService.Stub {
             .start()
         proc.waitFor() == 0
     }.getOrDefault(false)
+
+    private fun restoreForceResizableLocked() {
+        synchronized(resizableLock) {
+            if (!forceResizableApplied) return
+            forceResizableApplied = false
+            restoreGlobalSetting(SETTING_FORCE_RESIZABLE, priorForceResizable)
+            restoreGlobalSetting(SETTING_ENABLE_NON_RESIZABLE_MW, priorEnableNonResizableMw)
+            priorForceResizable = null
+            priorEnableNonResizableMw = null
+            Log.i(TAG, "Restored original global resizability settings")
+        }
+    }
+
+    private fun readGlobalSetting(key: String): String? = runCatching {
+        val proc = ProcessBuilder("settings", "get", "global", key)
+            .redirectErrorStream(true)
+            .start()
+        val raw = proc.inputStream.bufferedReader().use { it.readText() }.trim()
+        proc.waitFor()
+        if (raw.isEmpty() || raw.equals("null", ignoreCase = true)) null else raw
+    }.getOrNull()
+
+    private fun writeGlobalSetting(key: String, value: String): Boolean = runCatching {
+        val proc = ProcessBuilder("settings", "put", "global", key, value)
+            .redirectErrorStream(true)
+            .start()
+        proc.waitFor() == 0
+    }.getOrDefault(false)
+
+    private fun restoreGlobalSetting(key: String, priorValue: String?) {
+        runCatching {
+            val cmd = if (priorValue == null) {
+                listOf("settings", "delete", "global", key)
+            } else {
+                listOf("settings", "put", "global", key, priorValue)
+            }
+            val proc = ProcessBuilder(cmd).redirectErrorStream(true).start()
+            proc.waitFor()
+        }
+    }
+
+    /**
+     * Zero-deadlock Split-Screen Google Maps Deep-Link Router:
+     *
+     * Runs purely off in-memory cached state inside ATMS's synchronous `activityStarting` callback
+     * (NEVER making Binder calls back into ATMS on that thread). When another app (e.g., Instacart
+     * Shopper in Pane B) fires a `geo:` / `google.navigation:` / `maps.google.com` intent while
+     * Google Maps is already open in Pane A, we block the cross-display reparent and re-dispatch
+     * that exact intent asynchronously onto Pane A's displayId — keeping Pane B untouched and
+     * preventing Pane A from dropping to Car Home or losing the destination on density recreation.
+     */
+    private fun handleActivityStartingFast(intent: Intent?, pkg: String?): Boolean {
+        if (!navRoutingGuardEnabled || pkg != MAPS_PACKAGE || intent == null) return true
+        if (intent.getBooleanExtra(EXTRA_GLASS_ROUTED, false)) return true
+        if (!isMapsNavigationDeepLink(intent)) return true
+
+        val displays = activeCarDisplayIds
+        if (displays.isEmpty()) return true
+
+        val mapsDisplay = cachedMapsDisplayId
+        val targetDisplayId = when {
+            mapsDisplay > 0 && mapsDisplay in displays -> mapsDisplay
+            displays.size == 1 -> displays[0]
+            else -> return true
+        }
+
+        val dataKey = intent.dataString.orEmpty()
+        val now = SystemClock.uptimeMillis()
+        if (dataKey.isNotEmpty() && dataKey == lastRoutedMapsUri && (now - lastRoutedMapsMs) < MAPS_ROUTE_DEDUP_MS) {
+            return true
+        }
+        lastRoutedMapsUri = dataKey
+        lastRoutedMapsMs = now
+
+        val cloned = Intent(intent).apply {
+            putExtra(EXTRA_GLASS_ROUTED, true)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        routingHandler?.postDelayed({
+            dispatchMapsDeepLinkOnDisplay(cloned, targetDisplayId)
+        }, MAPS_REDISPATCH_DELAY_MS)
+        Log.i(TAG, "Routing Maps deep link directly to Car Display $targetDisplayId (${dataKey.take(64)})")
+        return false
+    }
+
+    private fun isMapsNavigationDeepLink(intent: Intent): Boolean {
+        val action = intent.action.orEmpty()
+        if (action == Intent.ACTION_MAIN) return false
+        val uri = intent.data ?: return false
+        val scheme = uri.scheme?.lowercase(Locale.US).orEmpty()
+        if (scheme == "geo" || scheme == "google.navigation" || scheme == "google.streetview") {
+            return true
+        }
+        if (scheme == "http" || scheme == "https") {
+            val host = uri.host?.lowercase(Locale.US).orEmpty()
+            val path = uri.path?.lowercase(Locale.US).orEmpty()
+            if (host == "maps.app.goo.gl" || host.startsWith("maps.google.")) return true
+            if (host == "goo.gl" && path.startsWith("/maps")) return true
+            if (host.contains("google.") && path.startsWith("/maps")) return true
+        }
+        return false
+    }
+
+    private fun dispatchMapsDeepLinkOnDisplay(intent: Intent, displayId: Int) {
+        if (displayId <= 0) return
+        val ctx = shellContext
+        val started = if (ctx != null) {
+            runCatching {
+                val options = ActivityOptions.makeBasic().apply {
+                    launchDisplayId = displayId
+                }
+                ctx.startActivity(intent, options.toBundle())
+                true
+            }.onFailure {
+                Log.w(TAG, "Direct Maps deep-link dispatch to display $displayId failed: ${it.message}")
+            }.getOrDefault(false)
+        } else {
+            false
+        }
+        if (started) {
+            cachedMapsDisplayId = displayId
+            return
+        }
+        val uriStr = intent.dataString ?: return
+        runCatching {
+            val proc = ProcessBuilder(
+                "am",
+                "start",
+                "--display",
+                displayId.toString(),
+                "-a",
+                intent.action ?: Intent.ACTION_VIEW,
+                "-d",
+                uriStr,
+                "-p",
+                MAPS_PACKAGE,
+                "--ez",
+                EXTRA_GLASS_ROUTED,
+                "true",
+            ).redirectErrorStream(true).start()
+            proc.waitFor()
+            cachedMapsDisplayId = displayId
+        }.onFailure {
+            Log.w(TAG, "am start fallback for Maps deep link failed: ${it.message}")
+        }
+    }
+
+    private fun refreshCachedMapsDisplayId() {
+        val displays = activeCarDisplayIds
+        if (displays.isEmpty()) {
+            cachedMapsDisplayId = -1
+            return
+        }
+        var foundDisplay = -1
+        for (id in displays) {
+            val top = getTopPackageOnDisplay(id)
+            if (top == MAPS_PACKAGE) {
+                foundDisplay = id
+                break
+            }
+        }
+        cachedMapsDisplayId = foundDisplay
+    }
+
+    @SuppressLint("PrivateApi")
+    private fun buildActivityControllerProxy(): Any? = runCatching {
+        val ifaceCls = Class.forName("android.app.IActivityController")
+        val stubCls = Class.forName("android.app.IActivityController\$Stub")
+        val descriptor = "android.app.IActivityController"
+
+        fun txCode(fieldName: String, fallback: Int): Int = runCatching {
+            stubCls.getDeclaredField(fieldName).apply { isAccessible = true }.getInt(null)
+        }.getOrDefault(fallback)
+
+        val codeStarting = txCode("TRANSACTION_activityStarting", IBinder.FIRST_CALL_TRANSACTION)
+        val codeResuming = txCode("TRANSACTION_activityResuming", IBinder.FIRST_CALL_TRANSACTION + 1)
+        val codeCrashed = txCode("TRANSACTION_appCrashed", IBinder.FIRST_CALL_TRANSACTION + 2)
+        val codeEarlyAnr = txCode("TRANSACTION_appEarlyNotResponding", IBinder.FIRST_CALL_TRANSACTION + 3)
+        val codeAnr = txCode("TRANSACTION_appNotResponding", IBinder.FIRST_CALL_TRANSACTION + 4)
+        val codeSysAnr = txCode("TRANSACTION_systemNotResponding", IBinder.FIRST_CALL_TRANSACTION + 5)
+
+        val binder = object : Binder() {
+            override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
+                return when (code) {
+                    IBinder.INTERFACE_TRANSACTION -> {
+                        reply?.writeString(descriptor)
+                        true
+                    }
+                    codeStarting -> {
+                        data.enforceInterface(descriptor)
+                        val intent = if (data.readInt() != 0) Intent.CREATOR.createFromParcel(data) else null
+                        val pkg = data.readString()
+                        val allow = runCatching { handleActivityStartingFast(intent, pkg) }.getOrDefault(true)
+                        reply?.writeNoException()
+                        reply?.writeInt(if (allow) 1 else 0)
+                        true
+                    }
+                    codeResuming -> {
+                        data.enforceInterface(descriptor)
+                        reply?.writeNoException()
+                        reply?.writeInt(1)
+                        true
+                    }
+                    codeCrashed -> {
+                        data.enforceInterface(descriptor)
+                        reply?.writeNoException()
+                        reply?.writeInt(1)
+                        true
+                    }
+                    codeEarlyAnr -> {
+                        data.enforceInterface(descriptor)
+                        reply?.writeNoException()
+                        reply?.writeInt(0)
+                        true
+                    }
+                    codeAnr -> {
+                        data.enforceInterface(descriptor)
+                        reply?.writeNoException()
+                        reply?.writeInt(0)
+                        true
+                    }
+                    codeSysAnr -> {
+                        data.enforceInterface(descriptor)
+                        reply?.writeNoException()
+                        reply?.writeInt(-1)
+                        true
+                    }
+                    else -> super.onTransact(code, data, reply, flags)
+                }
+            }
+        }
+
+        Proxy.newProxyInstance(ifaceCls.classLoader, arrayOf(ifaceCls)) { _, method, args ->
+            when (method.name) {
+                "asBinder" -> binder
+                "activityStarting" -> {
+                    val intent = args?.getOrNull(0) as? Intent
+                    val pkg = args?.getOrNull(1) as? String
+                    runCatching { handleActivityStartingFast(intent, pkg) }.getOrDefault(true)
+                }
+                "activityResuming", "appCrashed" -> true
+                "appEarlyNotResponding", "appNotResponding" -> 0
+                "systemNotResponding" -> -1
+                "equals" -> false
+                "hashCode" -> System.identityHashCode(binder)
+                "toString" -> "GlassMapsRoutingController"
+                else -> null
+            }
+        }
+    }.onFailure {
+        Log.w(TAG, "Unable to construct IActivityController proxy: ${it.message}")
+    }.getOrNull()
+
+    @SuppressLint("PrivateApi")
+    private fun setSystemActivityController(controller: Any?): Boolean {
+        val ifaceCls = runCatching { Class.forName("android.app.IActivityController") }.getOrNull()
+            ?: return false
+        val atmOk = runCatching {
+            val atmCls = Class.forName("android.app.ActivityTaskManager")
+            val atm = atmCls.getMethod("getService").invoke(null) ?: return@runCatching false
+            val setMethod = atm.javaClass.getMethod(
+                "setActivityController",
+                ifaceCls,
+                Boolean::class.javaPrimitiveType,
+            )
+            setMethod.invoke(atm, controller, false)
+            true
+        }.getOrDefault(false)
+        if (atmOk) return true
+
+        return runCatching {
+            val amCls = Class.forName("android.app.ActivityManager")
+            val am = amCls.getMethod("getService").invoke(null) ?: return@runCatching false
+            val setMethod = am.javaClass.getMethod(
+                "setActivityController",
+                ifaceCls,
+                Boolean::class.javaPrimitiveType,
+            )
+            setMethod.invoke(am, controller, false)
+            true
+        }.onFailure {
+            Log.w(TAG, "setActivityController(${controller != null}) unavailable: ${it.message}")
+        }.getOrDefault(false)
+    }
 
     @SuppressLint("PrivateApi")
     private fun resolveRecordingPackage(cfg: AudioRecordingConfiguration): String = runCatching {
@@ -962,6 +1450,79 @@ class GlassShellDisplayService : IGlassShellService.Stub {
         }
     }
 
+    /**
+     * Permanently locks a Car VirtualDisplay upright at ROTATION_0 and tells WindowManager to
+     * ignore app-requested fixed orientations (e.g., portrait-only phone apps inside wide
+     * Top/Bottom split panes) so apps never render 90° sideways.
+     */
+    @SuppressLint("PrivateApi")
+    private fun applyUprightOrientationLock(displayId: Int) {
+        if (displayId <= 0) return
+        var fixedApplied = false
+        var frozenApplied = false
+        var ignoreApplied = false
+
+        runCatching {
+            val wmg = Class.forName("android.view.WindowManagerGlobal")
+            val wmService = wmg.getMethod("getWindowManagerService").invoke(null) ?: return@runCatching
+            val cls = wmService.javaClass
+
+            fixedApplied = runCatching {
+                cls.getMethod(
+                    "setFixedToUserRotation",
+                    Int::class.javaPrimitiveType,
+                    Int::class.javaPrimitiveType,
+                ).invoke(wmService, displayId, FIXED_TO_USER_ROTATION_ENABLED)
+                true
+            }.getOrDefault(false)
+
+            frozenApplied = runCatching {
+                cls.getMethod(
+                    "freezeDisplayRotation",
+                    Int::class.javaPrimitiveType,
+                    Int::class.javaPrimitiveType,
+                    String::class.java,
+                ).invoke(wmService, displayId, Surface.ROTATION_0, "GlassCarDisplay")
+                true
+            }.getOrElse {
+                runCatching {
+                    cls.getMethod(
+                        "freezeDisplayRotation",
+                        Int::class.javaPrimitiveType,
+                        Int::class.javaPrimitiveType,
+                    ).invoke(wmService, displayId, Surface.ROTATION_0)
+                    true
+                }.getOrDefault(false)
+            }
+
+            ignoreApplied = runCatching {
+                cls.getMethod(
+                    "setIgnoreOrientationRequest",
+                    Int::class.javaPrimitiveType,
+                    Boolean::class.javaPrimitiveType,
+                ).invoke(wmService, displayId, true)
+                true
+            }.getOrDefault(false)
+        }
+
+        // Shell `wm` fallback if any hidden WindowManager signature varied across OEM ROMs
+        if (!fixedApplied || !frozenApplied || !ignoreApplied) {
+            runCatching {
+                val cmds = buildList {
+                    if (!fixedApplied) add("wm set-fix-to-user-rotation -d $displayId enabled 2>/dev/null || true")
+                    if (!frozenApplied) add("wm user-rotation -d $displayId lock 0 2>/dev/null || true")
+                    if (!ignoreApplied) add("wm set-ignore-orientation-request -d $displayId true 2>/dev/null || true")
+                }
+                if (cmds.isNotEmpty()) {
+                    val proc = ProcessBuilder("sh", "-c", cmds.joinToString("; "))
+                        .redirectErrorStream(true)
+                        .start()
+                    proc.waitFor()
+                }
+            }
+        }
+    }
+
     private fun resolveShellContext(base: Context): Context {
         if (base.packageName == SHELL_PACKAGE) return base
         return runCatching {
@@ -986,13 +1547,16 @@ class GlassShellDisplayService : IGlassShellService.Stub {
         private const val INJECT_INPUT_EVENT_MODE_WAIT_FOR_RESULT = 1
 
         private const val FLAG_SUPPORTS_TOUCH = 1 shl 6
-        private const val FLAG_ROTATES_WITH_CONTENT = 1 shl 7
         private const val FLAG_DESTROY_CONTENT_ON_REMOVAL = 1 shl 8
         private const val FLAG_TRUSTED = 1 shl 10
         private const val FLAG_TOUCH_FEEDBACK_DISABLED = 1 shl 13
         private const val DISPLAY_IME_POLICY_LOCAL = 0
+        private const val FIXED_TO_USER_ROTATION_ENABLED = 2
         private const val TOUCH_WARN_THROTTLE_MS = 1_000L
         private const val CALL_MODE_POLL_MS = 500L
+        private const val MAPS_DISPLAY_POLL_MS = 1_200L
+        private const val MAPS_REDISPATCH_DELAY_MS = 35L
+        private const val MAPS_ROUTE_DEDUP_MS = 600L
         private const val AUDIO_SOURCE_HOTWORD = 1999
         private const val STREAM_ASSISTANT_HIDDEN = 11
         private const val PLAYER_STATE_STARTED = 2
@@ -1000,7 +1564,12 @@ class GlassShellDisplayService : IGlassShellService.Stub {
         private const val ASSISTANT_AUDIO_LISTENING = 1
         private const val ASSISTANT_AUDIO_SPEAKING = 3
         private const val GLASS_SENDER_PACKAGE = "app.glass.sender"
+        private const val MAPS_PACKAGE = "com.google.android.apps.maps"
+        private const val EXTRA_GLASS_ROUTED = "app.glass.extra.ROUTED_ON_CAR_DISPLAY"
+        private const val SETTING_FORCE_RESIZABLE = "force_resizable_activities"
+        private const val SETTING_ENABLE_NON_RESIZABLE_MW = "enable_non_resizable_multi_window"
         private val PACKAGE_NAME_REGEX = Regex("^[a-zA-Z0-9._]+$")
+        private val APPOPS_MODE_REGEX = Regex("PICTURE_IN_PICTURE:\\s*([a-zA-Z]+)", RegexOption.IGNORE_CASE)
         private val ASSISTANT_PACKAGES = setOf(
             "com.google.android.googlequicksearchbox",
             "com.google.android.apps.bard",

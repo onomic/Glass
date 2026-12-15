@@ -39,7 +39,7 @@
             </intent-filter>
         </activity>
 
-        <!-- Native automotive launcher displayed inside the virtual Car Display (supports dual split panes) -->
+        <!-- Native automotive launcher isolated in :carhome so low-DPI VirtualDisplays never shrink main-process notifications/UI -->
         <activity
             android:name=".carhome.GlassCarHomeActivity"
             android:autoRemoveFromRecents="true"
@@ -47,6 +47,7 @@
             android:excludeFromRecents="true"
             android:exported="true"
             android:launchMode="standard"
+            android:process=":carhome"
             android:resizeableActivity="true"
             android:taskAffinity="app.glass.carhome"
             android:theme="@style/Theme.GlassSender" />

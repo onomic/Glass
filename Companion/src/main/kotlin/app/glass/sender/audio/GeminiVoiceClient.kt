@@ -89,7 +89,7 @@ object GeminiVoiceClient {
         "gemini-2.5-flash-preview-tts",
     )
     private const val CONNECT_TIMEOUT_MS = 5_000
-    private const val READ_TIMEOUT_MS = 14_000
+    private const val READ_TIMEOUT_MS = 22_000
     private const val MODEL_COOLDOWN_MS = 5 * 60 * 1_000L // Skip 404/429 models for 5 min
     private val RATE_REGEX = Regex("rate=(\\d+)", RegexOption.IGNORE_CASE)
     private val modelCooldownUntilMs = ConcurrentHashMap<String, Long>()
@@ -239,7 +239,7 @@ object GeminiVoiceClient {
             If only silence, road noise, or unintelligible audio is present, return {"transcript": ""}.
         """.trimIndent()
 
-        val body = buildAudioRequestJson(prompt = prompt, wavBase64 = wavB64, maxTokens = 160)
+        val body = buildAudioRequestJson(prompt = prompt, wavBase64 = wavB64, maxTokens = 512)
         return postWithModelWaterfall(cleanKey, body, TRANSCRIBE_MODEL_WATERFALL).map { (_, rawText) ->
             val json = parseJsonLenient(rawText)
             json?.optString("transcript", "")?.trim().orEmpty()
@@ -285,13 +285,13 @@ object GeminiVoiceClient {
             - CALL: target = contact name or phone number
             - LAYOUT: target = one of "full", "split", "stacked", "swap", "float_pip", "close_pip"
             - OPEN_APP: target = exact app name from installed apps when user asks to open an app
-            - SPEAK_ONLY: general questions, facts, advice, math, jokes, conversation. Keep spokenReply brief (<= 35 words), friendly, and plain text (no markdown, no asterisks, no bullet lists).
+            - SPEAK_ONLY: general questions, facts, advice, math, jokes, conversation. Keep spokenReply brief (<= 45 words), friendly, and plain text (no markdown, no asterisks, no bullet lists).
             If only silence/noise is heard, set transcript="" and spokenReply="".
 
             Installed apps on phone: $appHint
         """.trimIndent()
 
-        val body = buildAudioRequestJson(prompt = prompt, wavBase64 = wavB64, maxTokens = 260)
+        val body = buildAudioRequestJson(prompt = prompt, wavBase64 = wavB64, maxTokens = 512)
         return postWithModelWaterfall(cleanKey, body, ASSISTANT_MODEL_WATERFALL).map { (_, rawText) ->
             val json = parseJsonLenient(rawText)
             if (json == null) {

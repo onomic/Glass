@@ -24,6 +24,7 @@ enum class ControlPacketType(val wireId: Byte) {
     SESSION_CONFIG(0x21),
     LAYOUT_CONFIG(0x22),
     SWAP_PANES(0x23),
+    VOICE_CONFIG(0x24),
     HEARTBEAT_PING(0x30),
     HEARTBEAT_PONG(0x31),
     SENDER_STATUS(0x40),
@@ -34,7 +35,8 @@ enum class ControlPacketType(val wireId: Byte) {
     ASSISTANT_STATE(0x45),
     VOICE_TRANSCRIPT(0x46),
     PIP_STATE(0x47),
-    SPEAK_STATE(0x48);
+    SPEAK_STATE(0x48),
+    NAVIGATION_STATE(0x49);
 
     companion object {
         fun fromWireId(id: Byte): ControlPacketType =
@@ -153,6 +155,21 @@ enum class VoiceTranscriptError(val wireId: Byte) {
     companion object {
         fun fromWireId(id: Byte): VoiceTranscriptError =
             entries.firstOrNull { it.wireId == id } ?: UNAVAILABLE
+    }
+}
+
+enum class VoicePauseMode(
+    val wireId: Byte,
+    val label: String,
+    val subtitle: String,
+) {
+    FAST(0x00, "Fast", "1.2s pause · quick commands"),
+    NATURAL(0x01, "Natural", "2.2s pause · full sentences"),
+    MANUAL(0x02, "Manual", "Tap Mic / Done when finished");
+
+    companion object {
+        fun fromWireId(id: Byte): VoicePauseMode =
+            entries.firstOrNull { it.wireId == id } ?: NATURAL
     }
 }
 
@@ -400,6 +417,13 @@ sealed class ControlPacket {
         override val packetType: ControlPacketType = ControlPacketType.SWAP_PANES
     }
 
+    /** Receiver -> Sender voice pause tolerance preference (Fast / Natural / Manual). */
+    data class VoiceConfig(
+        val pauseMode: VoicePauseMode = VoicePauseMode.NATURAL,
+    ) : ControlPacket() {
+        override val packetType: ControlPacketType = ControlPacketType.VOICE_CONFIG
+    }
+
     data class HeartbeatPing(
         val timestampMs: Long,
     ) : ControlPacket() {
@@ -560,6 +584,50 @@ sealed class ControlPacket {
     ) : ControlPacket() {
         override val packetType: ControlPacketType = ControlPacketType.SPEAK_STATE
     }
+
+    /**
+     * Sender -> Receiver live turn-by-turn navigation guidance extracted from Google Maps / Waze
+     * ongoing navigation notifications so the Car Taskbar center pill shows live next-turn
+     * directions whenever Maps is navigating in the background.
+     */
+    data class NavigationState(
+        val active: Boolean = false,
+        val inBackground: Boolean = false,
+        val packageName: String = "",
+        val distance: String = "",
+        val instruction: String = "",
+        val etaSummary: String = "",
+        val iconBytes: ByteArray = ByteArray(0),
+    ) : ControlPacket() {
+        override val packetType: ControlPacketType = ControlPacketType.NAVIGATION_STATE
+
+        val shouldShowInPill: Boolean
+            get() = active && inBackground &&
+                (distance.isNotBlank() || instruction.isNotBlank() || etaSummary.isNotBlank())
+
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is NavigationState) return false
+            return active == other.active &&
+                inBackground == other.inBackground &&
+                packageName == other.packageName &&
+                distance == other.distance &&
+                instruction == other.instruction &&
+                etaSummary == other.etaSummary &&
+                iconBytes.contentEquals(other.iconBytes)
+        }
+
+        override fun hashCode(): Int {
+            var result = active.hashCode()
+            result = 31 * result + inBackground.hashCode()
+            result = 31 * result + packageName.hashCode()
+            result = 31 * result + distance.hashCode()
+            result = 31 * result + instruction.hashCode()
+            result = 31 * result + etaSummary.hashCode()
+            result = 31 * result + iconBytes.contentHashCode()
+            return result
+        }
+    }
 }
 
 /**
@@ -586,7 +654,10 @@ object ControlFraming {
     private const val FLAG_PIP_ACTIVE = 0x01
     private const val FLAG_SPEAK_DUCK_MEDIA = 0x01
     private const val FLAG_SPEAK_ACTIVE = 0x01
+    private const val FLAG_NAV_ACTIVE = 0x01
+    private const val FLAG_NAV_IN_BACKGROUND = 0x02
     private const val PIP_COMMAND_PAYLOAD_SIZE = 2
+    private const val VOICE_CONFIG_PAYLOAD_SIZE = 1
 
     fun write(output: DataOutputStream, packet: ControlPacket, flush: Boolean = true) {
         val payload = encodePayload(packet)
@@ -729,6 +800,8 @@ object ControlFraming {
         }.array()
 
         ControlPacket.SwapPanes -> ByteArray(0)
+
+        is ControlPacket.VoiceConfig -> byteArrayOf(packet.pauseMode.wireId)
 
         is ControlPacket.HeartbeatPing -> ByteBuffer.allocate(HEARTBEAT_PAYLOAD_SIZE).apply {
             putLong(packet.timestampMs)
@@ -905,6 +978,36 @@ object ControlFraming {
                 put(idBytes)
             }.array()
         }
+
+        is ControlPacket.NavigationState -> {
+            var flags = 0
+            if (packet.active) flags = flags or FLAG_NAV_ACTIVE
+            if (packet.inBackground) flags = flags or FLAG_NAV_IN_BACKGROUND
+            val pkgBytes = truncateUtf8(packet.packageName, GlassConstants.MAX_MEDIA_TEXT_BYTES)
+            val distBytes = truncateUtf8(packet.distance, GlassConstants.MAX_DEVICE_NAME_BYTES)
+            val instrBytes = truncateUtf8(packet.instruction, GlassConstants.MAX_MEDIA_TEXT_BYTES)
+            val etaBytes = truncateUtf8(packet.etaSummary, GlassConstants.MAX_MEDIA_TEXT_BYTES)
+            val iconBytes = if (packet.iconBytes.size <= GlassConstants.MAX_NAV_ICON_BYTES) {
+                packet.iconBytes
+            } else {
+                ByteArray(0)
+            }
+            val totalSize = 1 + 2 + pkgBytes.size + 2 + distBytes.size +
+                2 + instrBytes.size + 2 + etaBytes.size + 4 + iconBytes.size
+            ByteBuffer.allocate(totalSize).apply {
+                put(flags.toByte())
+                putShort(pkgBytes.size.toShort())
+                put(pkgBytes)
+                putShort(distBytes.size.toShort())
+                put(distBytes)
+                putShort(instrBytes.size.toShort())
+                put(instrBytes)
+                putShort(etaBytes.size.toShort())
+                put(etaBytes)
+                putInt(iconBytes.size)
+                put(iconBytes)
+            }.array()
+        }
     }
 
     private fun decodePayload(type: ControlPacketType, payload: ByteArray): ControlPacket = when (type) {
@@ -1051,6 +1154,13 @@ object ControlFraming {
         ControlPacketType.SWAP_PANES -> {
             requireExactSize(type, payload, 0)
             ControlPacket.SwapPanes
+        }
+
+        ControlPacketType.VOICE_CONFIG -> {
+            requireExactSize(type, payload, VOICE_CONFIG_PAYLOAD_SIZE)
+            ControlPacket.VoiceConfig(
+                pauseMode = VoicePauseMode.fromWireId(payload[0]),
+            )
         }
 
         ControlPacketType.HEARTBEAT_PING -> {
@@ -1278,6 +1388,36 @@ object ControlFraming {
             ControlPacket.SpeakState(
                 requestId = reqId,
                 speaking = (flags and FLAG_SPEAK_ACTIVE) != 0,
+            )
+        }
+
+        ControlPacketType.NAVIGATION_STATE -> {
+            val buf = ByteBuffer.wrap(payload)
+            if (buf.remaining() < 13) {
+                throw ProtocolException("NAVIGATION_STATE payload too short: ${payload.size}")
+            }
+            val flags = buf.get().toInt() and 0xFF
+            val pkg = readUtf8Short(buf, GlassConstants.MAX_MEDIA_TEXT_BYTES, "nav.packageName")
+            val dist = readUtf8Short(buf, GlassConstants.MAX_DEVICE_NAME_BYTES, "nav.distance")
+            val instr = readUtf8Short(buf, GlassConstants.MAX_MEDIA_TEXT_BYTES, "nav.instruction")
+            val eta = readUtf8Short(buf, GlassConstants.MAX_MEDIA_TEXT_BYTES, "nav.etaSummary")
+            if (buf.remaining() < 4) {
+                throw ProtocolException("NAVIGATION_STATE missing icon length")
+            }
+            val iconLen = buf.int
+            if (iconLen < 0 || iconLen > GlassConstants.MAX_NAV_ICON_BYTES || buf.remaining() != iconLen) {
+                throw ProtocolException("Invalid NAVIGATION_STATE icon length: $iconLen")
+            }
+            val iconBytes = ByteArray(iconLen)
+            if (iconLen > 0) buf.get(iconBytes)
+            ControlPacket.NavigationState(
+                active = (flags and FLAG_NAV_ACTIVE) != 0,
+                inBackground = (flags and FLAG_NAV_IN_BACKGROUND) != 0,
+                packageName = pkg,
+                distance = dist,
+                instruction = instr,
+                etaSummary = eta,
+                iconBytes = iconBytes,
             )
         }
     }

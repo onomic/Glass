@@ -21,6 +21,7 @@ import app.glass.protocol.StreamState
 import app.glass.protocol.TargetPane
 import app.glass.protocol.TouchAction
 import app.glass.protocol.VideoRect
+import app.glass.protocol.VoicePauseMode
 import app.glass.protocol.VoiceSessionMode
 import app.glass.protocol.VoiceTranscriptError
 import app.glass.receiver.audio.AudioClient
@@ -97,6 +98,7 @@ data class ReceiverUiState(
     val voiceReplyState: VoiceReplyUiState = VoiceReplyUiState(),
     val pipState: ControlPacket.PipState = ControlPacket.PipState(),
     val phoneSpeakState: ControlPacket.SpeakState = ControlPacket.SpeakState(),
+    val navigationState: ControlPacket.NavigationState = ControlPacket.NavigationState(),
     val dockApps: List<DockAppEntry> = emptyList(),
     val activeNotification: ControlPacket.CarNotification? = null,
     val recentNotifications: List<ControlPacket.CarNotification> = emptyList(),
@@ -116,6 +118,7 @@ private data class VoiceAndPipSlice(
     val voiceReply: VoiceReplyUiState,
     val pip: ControlPacket.PipState,
     val phoneSpeak: ControlPacket.SpeakState,
+    val navigation: ControlPacket.NavigationState,
 )
 
 private data class ConnectionTarget(
@@ -144,6 +147,7 @@ class ReceiverConnectionManager(context: Context) {
     private val _voiceReplyState = MutableStateFlow(VoiceReplyUiState())
     private val _pipState = MutableStateFlow(ControlPacket.PipState())
     private val _phoneSpeakState = MutableStateFlow(ControlPacket.SpeakState())
+    private val _navigationState = MutableStateFlow(ControlPacket.NavigationState())
     private val _dockApps = MutableStateFlow<List<DockAppEntry>>(emptyList())
     private val _activeNotification = MutableStateFlow<ControlPacket.CarNotification?>(null)
     private val _recentNotifications = MutableStateFlow<List<ControlPacket.CarNotification>>(emptyList())
@@ -235,8 +239,9 @@ class ReceiverConnectionManager(context: Context) {
                 _voiceReplyState,
                 _pipState,
                 _phoneSpeakState,
-            ) { assist, reply, pip, speak ->
-                VoiceAndPipSlice(assist, reply, pip, speak)
+                _navigationState,
+            ) { assist, reply, pip, speak, nav ->
+                VoiceAndPipSlice(assist, reply, pip, speak, nav)
             }
             combine(
                 _linkState,
@@ -272,6 +277,7 @@ class ReceiverConnectionManager(context: Context) {
                     voiceReplyState = extra.voiceReply,
                     pipState = extra.pip,
                     phoneSpeakState = extra.phoneSpeak,
+                    navigationState = extra.navigation,
                     dockApps = dockApps,
                     activeNotification = values[7] as ControlPacket.CarNotification?,
                     recentNotifications = recent,
@@ -442,6 +448,7 @@ class ReceiverConnectionManager(context: Context) {
         _voiceReplyState.value = VoiceReplyUiState()
         _pipState.value = ControlPacket.PipState()
         _phoneSpeakState.value = ControlPacket.SpeakState()
+        _navigationState.value = ControlPacket.NavigationState()
         _activeNotification.value = null
         _recentNotifications.value = emptyList()
         _unreadNotificationKeys.value = emptySet()
@@ -563,6 +570,11 @@ class ReceiverConnectionManager(context: Context) {
 
     fun setCarMicNoiseFilter(enabled: Boolean) {
         preferences.setCarMicNoiseFilter(enabled)
+    }
+
+    fun setVoicePauseMode(mode: VoicePauseMode) {
+        preferences.setVoicePauseMode(mode)
+        sendCurrentVoiceConfig()
     }
 
     fun hasMicPermission(): Boolean = carMicStreamer.hasRecordPermission()
@@ -788,7 +800,11 @@ class ReceiverConnectionManager(context: Context) {
         chimePlayer.playWakeChime()
         _assistantState.value = ControlPacket.AssistantState(
             phase = AssistantPhase.LISTENING,
-            subtitle = if (canUseCarMic) "Car Mic · Listening…" else "Listening…",
+            subtitle = when {
+                settings.voicePauseMode == VoicePauseMode.MANUAL -> "Listening · Tap Mic when done"
+                canUseCarMic -> "Car Mic · Listening…"
+                else -> "Listening…"
+            },
             carMicInjected = canUseCarMic,
         )
 
@@ -1111,6 +1127,13 @@ class ReceiverConnectionManager(context: Context) {
         }
     }
 
+    private fun sendCurrentVoiceConfig() {
+        val pauseMode = preferences.settings.value.voicePauseMode
+        scope.launch {
+            controlClient.send(ControlPacket.VoiceConfig(pauseMode = pauseMode))
+        }
+    }
+
     fun setManualIp(ip: String) {
         preferences.setManualIp(ip)
         pinnedTarget = null
@@ -1214,6 +1237,7 @@ class ReceiverConnectionManager(context: Context) {
                                 preferences.setLastConnectedHost(target.hostIp)
                                 _linkState.value = ReceiverLinkState.Connected(info)
                                 sendCurrentLayoutConfig()
+                                sendCurrentVoiceConfig()
                             },
                             onSessionUpdated = { updated ->
                                 _linkState.value = ReceiverLinkState.Connected(updated)
@@ -1260,6 +1284,9 @@ class ReceiverConnectionManager(context: Context) {
                                     }
                                 }
                             },
+                            onNavigationState = { nav ->
+                                _navigationState.value = nav
+                            },
                         )
                     } catch (e: CancellationException) {
                         throw e
@@ -1271,6 +1298,7 @@ class ReceiverConnectionManager(context: Context) {
                         pinnedTarget = null
                         _activeNotification.value = null
                         _phoneSpeakState.value = ControlPacket.SpeakState()
+                        _navigationState.value = ControlPacket.NavigationState()
                         break
                     }
                 }

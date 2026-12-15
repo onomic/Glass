@@ -590,6 +590,62 @@ object GlassIcons {
         }
     }
 
+    val TurnRight: ImageVector by lazy {
+        strokeIcon("TurnRight") {
+            moveTo(9f, 19.5f)
+            lineTo(9f, 9.5f)
+            arcTo(3f, 3f, 0f, false, true, 12f, 6.5f)
+            lineTo(18.5f, 6.5f)
+            moveTo(15f, 3.5f)
+            lineTo(18.5f, 6.5f)
+            lineTo(15f, 9.5f)
+        }
+    }
+
+    val TurnLeft: ImageVector by lazy {
+        strokeIcon("TurnLeft") {
+            moveTo(15f, 19.5f)
+            lineTo(15f, 9.5f)
+            arcTo(3f, 3f, 0f, false, false, 12f, 6.5f)
+            lineTo(5.5f, 6.5f)
+            moveTo(9f, 3.5f)
+            lineTo(5.5f, 6.5f)
+            lineTo(9f, 9.5f)
+        }
+    }
+
+    val StraightArrow: ImageVector by lazy {
+        strokeIcon("StraightArrow") {
+            moveTo(12f, 20f)
+            lineTo(12f, 4.5f)
+            moveTo(8f, 8.5f)
+            lineTo(12f, 4.5f)
+            lineTo(16f, 8.5f)
+        }
+    }
+
+    val UTurn: ImageVector by lazy {
+        strokeIcon("UTurn") {
+            moveTo(17f, 19.5f)
+            lineTo(17f, 9.5f)
+            arcTo(4.5f, 4.5f, 0f, false, false, 8f, 9.5f)
+            lineTo(8f, 16.5f)
+            moveTo(5f, 13.5f)
+            lineTo(8f, 16.5f)
+            lineTo(11f, 13.5f)
+        }
+    }
+
+    val NavigationPin: ImageVector by lazy {
+        strokeIcon("NavigationPin") {
+            moveTo(12f, 3.5f)
+            lineTo(19f, 20f)
+            lineTo(12f, 16.5f)
+            lineTo(5f, 20f)
+            close()
+        }
+    }
+
     private fun strokeIcon(
         name: String,
         block: PathBuilder.() -> Unit,

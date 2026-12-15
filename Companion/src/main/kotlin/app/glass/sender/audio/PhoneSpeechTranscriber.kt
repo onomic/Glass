@@ -16,6 +16,7 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.util.Log
 import app.glass.protocol.GlassConstants
+import app.glass.protocol.VoicePauseMode
 import app.glass.protocol.VoiceTranscriptError
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -69,6 +70,7 @@ class PhoneSpeechTranscriber(
         sampleRate: Int = GlassConstants.DEFAULT_MIC_SAMPLE_RATE,
         channels: Int = GlassConstants.DEFAULT_MIC_CHANNELS,
         useDirectAudioSourcePipe: Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU,
+        pauseMode: VoicePauseMode = VoicePauseMode.NATURAL,
     ): Boolean {
         cancel()
 
@@ -97,7 +99,7 @@ class PhoneSpeechTranscriber(
         }
 
         if (pipeWrite != null) {
-            startPipeWriter(pipeWrite, targetKey)
+            startPipeWriter(pipeWrite, targetKey, pauseMode)
         }
 
         // Wait briefly for the first live Car Mic PCM chunk from TCP 52704 before launching SpeechRecognizer
@@ -114,7 +116,7 @@ class PhoneSpeechTranscriber(
                 runCatching { pipeRead?.close() }
                 return@launch
             }
-            launchRecognizerOnMain(targetKey, sampleRate, channels, usePipe, pipeRead)
+            launchRecognizerOnMain(targetKey, sampleRate, channels, usePipe, pipeRead, pauseMode)
         }
 
         // Safety cap so a hung recognizer never leaves the driver stuck in Listening
@@ -138,6 +140,7 @@ class PhoneSpeechTranscriber(
         channels: Int,
         usePipe: Boolean,
         pipeRead: ParcelFileDescriptor?,
+        pauseMode: VoicePauseMode,
     ) {
         mainHandler.post {
             if (!active.get()) {
@@ -206,12 +209,20 @@ class PhoneSpeechTranscriber(
                 override fun onEvent(eventType: Int, params: Bundle?) = Unit
             })
 
+            val silenceMs = when (pauseMode) {
+                VoicePauseMode.FAST -> 1_350L
+                VoicePauseMode.NATURAL -> 2_400L
+                VoicePauseMode.MANUAL -> 12_000L
+            }
             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
                 putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, appContext.packageName)
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, silenceMs)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, silenceMs)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 2_000L)
                 if (usePipe && pipeRead != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, pipeRead)
                     putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, channels)
@@ -266,7 +277,21 @@ class PhoneSpeechTranscriber(
         cleanupResources()
     }
 
-    private fun startPipeWriter(pipeWrite: ParcelFileDescriptor, targetKey: String) {
+    private fun startPipeWriter(
+        pipeWrite: ParcelFileDescriptor,
+        targetKey: String,
+        pauseMode: VoicePauseMode,
+    ) {
+        val endSilenceMs = when (pauseMode) {
+            VoicePauseMode.FAST -> 1_350L
+            VoicePauseMode.NATURAL -> 2_400L
+            VoicePauseMode.MANUAL -> Long.MAX_VALUE
+        }
+        val initialTimeoutMs = if (pauseMode == VoicePauseMode.MANUAL) {
+            MAX_SESSION_DURATION_MS
+        } else {
+            INITIAL_SPEECH_TIMEOUT_MS
+        }
         writerJob = scope.launch(Dispatchers.IO) {
             var heardSpeech = false
             var lastSpeechMs = SystemClock.elapsedRealtime()
@@ -279,11 +304,11 @@ class PhoneSpeechTranscriber(
                         if (chunk === EOF_SENTINEL) break
                         if (chunk == null) {
                             val now = SystemClock.elapsedRealtime()
-                            if (heardSpeech && (now - lastSpeechMs) >= END_OF_SPEECH_SILENCE_MS) {
+                            if (heardSpeech && pauseMode != VoicePauseMode.MANUAL && (now - lastSpeechMs) >= endSilenceMs) {
                                 Log.d(TAG, "Auto-VAD silence after speech (queue idle); closing PCM pipe")
                                 break
                             }
-                            if (!heardSpeech && (now - startMs) >= INITIAL_SPEECH_TIMEOUT_MS) {
+                            if (!heardSpeech && (now - startMs) >= initialTimeoutMs) {
                                 Log.d(TAG, "Initial speech timeout; closing PCM pipe")
                                 break
                             }
@@ -296,10 +321,10 @@ class PhoneSpeechTranscriber(
                         if (peak >= SPEECH_PEAK_THRESHOLD) {
                             heardSpeech = true
                             lastSpeechMs = now
-                        } else if (heardSpeech && (now - lastSpeechMs) >= END_OF_SPEECH_SILENCE_MS) {
+                        } else if (heardSpeech && pauseMode != VoicePauseMode.MANUAL && (now - lastSpeechMs) >= endSilenceMs) {
                             Log.d(TAG, "Auto-VAD silence detected after speech; sending pipe EOF")
                             break
-                        } else if (!heardSpeech && (now - startMs) >= INITIAL_SPEECH_TIMEOUT_MS) {
+                        } else if (!heardSpeech && (now - startMs) >= initialTimeoutMs) {
                             Log.d(TAG, "No speech detected within timeout; sending pipe EOF")
                             break
                         }
@@ -425,10 +450,9 @@ class PhoneSpeechTranscriber(
     companion object {
         private const val TAG = "GlassPhoneSTT"
         private const val MAX_QUEUED_CHUNKS = 200 // 4 seconds burst cushion
-        private const val SPEECH_PEAK_THRESHOLD = 900
-        private const val END_OF_SPEECH_SILENCE_MS = 1_500L
-        private const val INITIAL_SPEECH_TIMEOUT_MS = 6_500L
-        private const val MAX_SESSION_DURATION_MS = 15_000L
+        private const val SPEECH_PEAK_THRESHOLD = 750
+        private const val INITIAL_SPEECH_TIMEOUT_MS = 8_000L
+        private const val MAX_SESSION_DURATION_MS = 45_000L
         private const val FINALIZE_GRACE_MS = 2_200L
         private val EOF_SENTINEL = ByteArray(0)
     }

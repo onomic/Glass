@@ -68,6 +68,7 @@ class ControlClient(
         onVoiceTranscript: (ControlPacket.VoiceTranscript) -> Unit = {},
         onPipState: (ControlPacket.PipState) -> Unit = {},
         onSpeakState: (ControlPacket.SpeakState) -> Unit = {},
+        onNavigationState: (ControlPacket.NavigationState) -> Unit = {},
     ) = withContext(Dispatchers.IO) {
         val socket = Socket()
         try {
@@ -187,6 +188,10 @@ class ControlClient(
 
                             is ControlPacket.SpeakState -> {
                                 onSpeakState(packet)
+                            }
+
+                            is ControlPacket.NavigationState -> {
+                                onNavigationState(packet)
                             }
 
                             else -> Unit

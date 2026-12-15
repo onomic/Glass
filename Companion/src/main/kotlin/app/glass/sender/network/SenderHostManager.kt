@@ -76,6 +76,10 @@ class SenderHostManager(context: Context) {
     private val networkMonitor = LocalNetworkMonitor(appContext)
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var networkPollJob: Job? = null
+    private var navVisibilityJob: Job? = null
+
+    @Volatile
+    private var lastPublishedNavState: ControlPacket.NavigationState = ControlPacket.NavigationState()
 
     private val _networkSnapshot = MutableStateFlow(networkMonitor.snapshot())
     private val _streamState = MutableStateFlow(StreamState.IDLE)
@@ -181,6 +185,10 @@ class SenderHostManager(context: Context) {
 
             override fun onSwapPanes() {
                 mirrorSession?.swapPanes()
+            }
+
+            override fun onVoiceConfig(config: ControlPacket.VoiceConfig) {
+                voiceCoordinator.setVoicePauseMode(config.pauseMode)
             }
 
             override fun onRequestKeyframe() {
@@ -401,6 +409,44 @@ class SenderHostManager(context: Context) {
             mirrorSession?.currentPipState()?.let { pip ->
                 controlServer.sendPacket(pip)
             }
+            GlassNotificationListenerService.refreshActiveNavigation()
+            publishEffectiveNavigationState(force = true)
+        }
+    }
+
+    fun onCarDisplayVisibilityChanged() {
+        scope.launch(Dispatchers.IO) {
+            delay(180L)
+            publishEffectiveNavigationState(force = false)
+        }
+    }
+
+    private fun updateNavVisibilityPoller(navActive: Boolean) {
+        if (!navActive) {
+            navVisibilityJob?.cancel()
+            navVisibilityJob = null
+            return
+        }
+        if (navVisibilityJob?.isActive == true) return
+        navVisibilityJob = scope.launch(Dispatchers.IO) {
+            while (isActive && GlassNotificationListenerService.rawNavigationState.value.active) {
+                delay(NAV_VISIBILITY_POLL_MS)
+                publishEffectiveNavigationState(force = false)
+            }
+        }
+    }
+
+    private suspend fun publishEffectiveNavigationState(force: Boolean) {
+        val raw = GlassNotificationListenerService.rawNavigationState.value
+        val effective = if (!raw.active) {
+            ControlPacket.NavigationState(active = false)
+        } else {
+            val visibleOnCar = mirrorSession?.isPackageVisibleOnCarDisplay(raw.packageName) == true
+            raw.copy(inBackground = !visibleOnCar)
+        }
+        if (force || effective != lastPublishedNavState) {
+            lastPublishedNavState = effective
+            controlServer.sendPacket(effective)
         }
     }
 
@@ -425,6 +471,13 @@ class SenderHostManager(context: Context) {
                 controlServer.sendPacket(ControlPacket.CarNotificationDismiss(key))
             }
         }
+        GlassNotificationListenerService.onNavigationStateChanged = { nav ->
+            updateNavVisibilityPoller(nav.active)
+            scope.launch(Dispatchers.IO) {
+                publishEffectiveNavigationState(force = false)
+            }
+        }
+        GlassNotificationListenerService.refreshActiveNavigation()
         networkCallback = networkMonitor.registerChangeCallback { refreshNetwork() }
         networkPollJob = scope.launch {
             while (isActive) {
@@ -632,6 +685,8 @@ class SenderHostManager(context: Context) {
         mirrorSession = null
         networkPollJob?.cancel()
         networkPollJob = null
+        navVisibilityJob?.cancel()
+        navVisibilityJob = null
         networkMonitor.unregisterChangeCallback(networkCallback)
         networkCallback = null
         discoveryResponder.stop()
@@ -642,6 +697,7 @@ class SenderHostManager(context: Context) {
         controlServer.stop()
         GlassNotificationListenerService.onCarNotificationPosted = null
         GlassNotificationListenerService.onCarNotificationRemoved = null
+        GlassNotificationListenerService.onNavigationStateChanged = null
         mediaDockBridge.stop()
         shizukuController.unbind()
     }
@@ -685,5 +741,6 @@ class SenderHostManager(context: Context) {
     companion object {
         private const val TAG = "GlassSenderHostMgr"
         private const val NETWORK_POLL_INTERVAL_MS = 3_000L
+        private const val NAV_VISIBILITY_POLL_MS = 1_500L
     }
 }

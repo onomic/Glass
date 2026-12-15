@@ -1,14 +1,18 @@
 package app.glass.sender.carhome
 
 import android.app.ActivityOptions
+import android.content.BroadcastReceiver
 import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color as AndroidColor
 import android.graphics.drawable.Drawable
 import android.os.Bundle
+import androidx.core.content.ContextCompat
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -85,12 +89,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
-import app.glass.sender.GlassSenderApplication
+import app.glass.sender.data.SenderPreferences
 import app.glass.sender.ui.components.CompanionIcons
 import app.glass.sender.ui.theme.CompanionColors
 import app.glass.sender.ui.theme.GlassSenderTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -112,8 +117,25 @@ data class CarAppEntry(
  */
 class GlassCarHomeActivity : ComponentActivity() {
 
-    private val hostManager by lazy {
-        (application as GlassSenderApplication).hostManager
+    private val localPinnedPackages = MutableStateFlow<List<String>>(emptyList())
+    private val localHasCustomPins = MutableStateFlow(false)
+
+    private val carHomeReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                GlassCarDisplayService.ACTION_FINISH_CAR_HOME -> {
+                    runCatching { finishAndRemoveTask() }
+                }
+                GlassCarDisplayService.ACTION_PINS_UPDATED -> {
+                    val pins = intent.getStringArrayListExtra(GlassCarDisplayService.EXTRA_PINNED_PACKAGES)
+                        ?.toList()
+                        .orEmpty()
+                    val custom = intent.getBooleanExtra(GlassCarDisplayService.EXTRA_HAS_CUSTOM_PINS, false)
+                    localPinnedPackages.value = pins
+                    localHasCustomPins.value = custom
+                }
+            }
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -125,8 +147,23 @@ class GlassCarHomeActivity : ComponentActivity() {
         )
         hideSystemBarsForCarDisplay()
 
+        // Seed initial favorites directly from disk, then subscribe for live cross-process sync from main process.
+        val initialPrefs = runCatching { SenderPreferences(this).settings.value }.getOrNull()
+        if (initialPrefs != null) {
+            localPinnedPackages.value = initialPrefs.pinnedPackages
+            localHasCustomPins.value = initialPrefs.hasCustomizedPins
+        }
+
+        val filter = IntentFilter().apply {
+            addAction(GlassCarDisplayService.ACTION_FINISH_CAR_HOME)
+            addAction(GlassCarDisplayService.ACTION_PINS_UPDATED)
+        }
+        ContextCompat.registerReceiver(this, carHomeReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        runCatching { startService(GlassCarDisplayService.createRequestPinsIntent(this)) }
+
         setContent {
-            val settings by hostManager.preferences.settings.collectAsState()
+            val savedPins by localPinnedPackages.collectAsState()
+            val hasCustomizedPins by localHasCustomPins.collectAsState()
             var installedApps by remember { mutableStateOf<List<CarAppEntry>>(emptyList()) }
             var showAllApps by rememberSaveable { mutableStateOf(false) }
             var isSearchOpen by rememberSaveable { mutableStateOf(false) }
@@ -149,9 +186,9 @@ class GlassCarHomeActivity : ComponentActivity() {
                 }
             }
 
-            val effectivePins = remember(installedApps, settings.pinnedPackages, settings.hasCustomizedPins) {
-                if (settings.hasCustomizedPins) {
-                    settings.pinnedPackages
+            val effectivePins = remember(installedApps, savedPins, hasCustomizedPins) {
+                if (hasCustomizedPins) {
+                    savedPins
                 } else {
                     pickDefaultDrivingPins(installedApps)
                 }
@@ -184,14 +221,35 @@ class GlassCarHomeActivity : ComponentActivity() {
                         launchAppOnThisDisplay(entry)
                     },
                     onTogglePin = { entry ->
-                        hostManager.preferences.togglePinnedPackage(entry.packageName, effectivePins)
+                        val updated = if (entry.packageName in effectivePins) {
+                            effectivePins.filterNot { it == entry.packageName }
+                        } else {
+                            effectivePins + entry.packageName
+                        }
+                        localPinnedPackages.value = updated
+                        localHasCustomPins.value = true
+                        runCatching {
+                            startService(
+                                GlassCarDisplayService.createTogglePinIntent(
+                                    context = this@GlassCarHomeActivity,
+                                    packageName = entry.packageName,
+                                    effectivePins = effectivePins,
+                                )
+                            )
+                        }
                     },
                 )
             }
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        runCatching { startService(GlassCarDisplayService.createRequestPinsIntent(this)) }
+    }
+
     override fun onDestroy() {
+        runCatching { unregisterReceiver(carHomeReceiver) }
         unregisterInstance(this)
         super.onDestroy()
     }
@@ -212,12 +270,17 @@ class GlassCarHomeActivity : ComponentActivity() {
 
     private fun launchAppOnThisDisplay(entry: CarAppEntry) {
         val currentDisplayId = display?.displayId ?: 0
-        val launchedViaShell = hostManager.launchAppOnCarDisplay(
-            packageName = entry.packageName,
-            className = entry.activityClassName,
-            targetDisplayId = currentDisplayId,
-        )
-        if (launchedViaShell) return
+        val launchedViaService = runCatching {
+            startService(
+                GlassCarDisplayService.createLaunchFromHomeIntent(
+                    context = this,
+                    packageName = entry.packageName,
+                    className = entry.activityClassName,
+                    targetDisplayId = currentDisplayId,
+                )
+            ) != null
+        }.getOrDefault(false)
+        if (launchedViaService) return
 
         runCatching {
             val intent = Intent(Intent.ACTION_MAIN).apply {

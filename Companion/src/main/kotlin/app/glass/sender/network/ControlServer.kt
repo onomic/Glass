@@ -45,6 +45,7 @@ interface ControlServerListener {
     fun onSessionConfig(config: ControlPacket.SessionConfig) {}
     fun onLayoutConfig(config: ControlPacket.LayoutConfig) {}
     fun onSwapPanes() {}
+    fun onVoiceConfig(config: ControlPacket.VoiceConfig) {}
     fun onRequestKeyframe() {}
     fun onNavCommand(action: NavAction) {}
     fun onMediaCommand(action: MediaAction) {}
@@ -257,6 +258,14 @@ class ControlServer(
                             safeNotify("onSwapPanes") { listener.onSwapPanes() }
                         }
 
+                        is ControlPacket.VoiceConfig -> {
+                            connectedState = connectedState.copy(
+                                lastControlSummary = "Voice pause: ${packet.pauseMode.label}",
+                            )
+                            _state.value = connectedState
+                            safeNotify("onVoiceConfig") { listener.onVoiceConfig(packet) }
+                        }
+
                         ControlPacket.RequestKeyframe -> {
                             connectedState = connectedState.copy(
                                 lastControlSummary = "Keyframe requested",
@@ -349,7 +358,8 @@ class ControlServer(
                         is ControlPacket.AssistantState,
                         is ControlPacket.VoiceTranscript,
                         is ControlPacket.PipState,
-                        is ControlPacket.SpeakState -> Unit
+                        is ControlPacket.SpeakState,
+                        is ControlPacket.NavigationState -> Unit
                     }
                 }
             } catch (e: SocketTimeoutException) {

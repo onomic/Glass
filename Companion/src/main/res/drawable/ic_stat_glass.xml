@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Clean 24dp monochrome stacked-glass notification silhouette -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1.9"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M5,7.5h10a2,2 0 0,1 2,2v9a2,2 0 0,1 -2,2h-10a2,2 0 0,1 -2,-2v-9a2,2 0 0,1 2,-2z" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1.9"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M7.5,7.5v-2a2,2 0 0,1 2,-2h9.5a2,2 0 0,1 2,2v9a2,2 0 0,1 -2,2h-2" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1.7"
+        android:strokeLineCap="round"
+        android:pathData="M6.5,12.5 L11.5,10 M6.5,16 L13.5,12.5" />
+</vector>

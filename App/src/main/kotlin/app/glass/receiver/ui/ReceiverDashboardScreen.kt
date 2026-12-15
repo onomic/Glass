@@ -65,6 +65,7 @@ import app.glass.protocol.ControlPacket
 import app.glass.protocol.NavAction
 import app.glass.protocol.QualityPreset
 import app.glass.protocol.StreamState
+import app.glass.protocol.VoicePauseMode
 import app.glass.receiver.audio.CarMicTelemetry
 import app.glass.receiver.data.NOTIFICATION_DURATION_STAY
 import app.glass.receiver.data.SWC_KEY_DISABLED
@@ -100,6 +101,7 @@ fun ReceiverDashboardScreen(
     onSetCarMicGain: (Float) -> Unit,
     onToggleCarMicVoiceRecSource: (Boolean) -> Unit,
     onToggleCarMicNoiseFilter: (Boolean) -> Unit,
+    onSetVoicePauseMode: (VoicePauseMode) -> Unit,
     onTestCarMic: (playBackSample: Boolean) -> Unit,
     onStopCarMicTest: () -> Unit,
     onToggleShowNotifications: (Boolean) -> Unit,
@@ -343,12 +345,14 @@ fun ReceiverDashboardScreen(
             carMicGain = uiState.settings.carMicGain,
             carMicUseVoiceRecSource = uiState.settings.carMicUseVoiceRecSource,
             carMicNoiseFilter = uiState.settings.carMicNoiseFilter,
+            voicePauseMode = uiState.settings.voicePauseMode,
             carMicTelemetryFlow = carMicTelemetryFlow,
             wifiLinkSummary = uiState.gatewaySnapshot.transportLabel,
             onToggleCarMic = onToggleCarMic,
             onSetCarMicGain = onSetCarMicGain,
             onToggleCarMicVoiceRecSource = onToggleCarMicVoiceRecSource,
             onToggleCarMicNoiseFilter = onToggleCarMicNoiseFilter,
+            onSetVoicePauseMode = onSetVoicePauseMode,
             onTestCarMic = onTestCarMic,
             swcVoiceKeyCode = uiState.settings.swcVoiceKeyCode,
             swcPlayPauseKeyCode = uiState.settings.swcPlayPauseKeyCode,
@@ -845,12 +849,14 @@ internal fun ReceiverSettingsSheet(
     carMicGain: Float,
     carMicUseVoiceRecSource: Boolean,
     carMicNoiseFilter: Boolean,
+    voicePauseMode: VoicePauseMode = VoicePauseMode.NATURAL,
     carMicTelemetryFlow: StateFlow<CarMicTelemetry>,
     wifiLinkSummary: String = "",
     onToggleCarMic: (Boolean) -> Unit,
     onSetCarMicGain: (Float) -> Unit,
     onToggleCarMicVoiceRecSource: (Boolean) -> Unit,
     onToggleCarMicNoiseFilter: (Boolean) -> Unit,
+    onSetVoicePauseMode: (VoicePauseMode) -> Unit = {},
     onTestCarMic: (playBackSample: Boolean) -> Unit,
     swcVoiceKeyCode: Int,
     swcPlayPauseKeyCode: Int,
@@ -1154,6 +1160,33 @@ internal fun ReceiverSettingsSheet(
                                         label = label,
                                         selected = kotlin.math.abs(carMicGain - g) < 0.05f,
                                         onClick = { onSetCarMicGain(g) },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                            }
+                            // Voice Pause Tolerance (Fast 1.2s / Natural 2.2s / Manual Tap-to-Finish)
+                            Spacer(Modifier.height(4.dp))
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    text = "Voice Pause Tolerance",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = GlassColors.TextSecondary,
+                                )
+                                Text(
+                                    text = voicePauseMode.subtitle,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = GlassColors.TextTertiary,
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                VoicePauseMode.entries.forEach { mode ->
+                                    LayoutOptionButton(
+                                        label = mode.label,
+                                        selected = voicePauseMode == mode,
+                                        onClick = { onSetVoicePauseMode(mode) },
                                         modifier = Modifier.weight(1f),
                                     )
                                 }

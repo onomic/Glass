@@ -39,6 +39,7 @@ object GlassConstants {
     const val MAX_DOCK_ICON_BYTES: Int = 16 * 1024
     const val MAX_NOTIFICATION_TEXT_BYTES: Int = 512
     const val MAX_NOTIFICATION_ICON_BYTES: Int = 24 * 1024
+    const val MAX_NAV_ICON_BYTES: Int = 16 * 1024
     const val MAX_VOICE_TRANSCRIPT_BYTES: Int = 512
     const val MAX_SMART_REPLIES: Int = 4
 

@@ -15,6 +15,11 @@ import android.os.SystemClock
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.util.Log
+import android.view.View
+import android.view.ViewGroup
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.TextView
 import androidx.core.app.NotificationCompat
 import app.glass.protocol.ControlPacket
 import app.glass.protocol.GlassConstants
@@ -23,6 +28,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.io.ByteArrayOutputStream
+import java.util.Locale
 
 /**
  * Privileged Notification Listener Service powering:
@@ -37,6 +43,7 @@ class GlassNotificationListenerService : NotificationListenerService() {
         _isConnected.value = true
         Log.i(TAG, "GlassNotificationListenerService connected")
         onConnectionChanged?.invoke(true)
+        scanActiveNavigationInternal()
     }
 
     override fun onListenerDisconnected() {
@@ -45,6 +52,7 @@ class GlassNotificationListenerService : NotificationListenerService() {
             activeInstance = null
         }
         _isConnected.value = false
+        clearActiveNavigation()
         Log.i(TAG, "GlassNotificationListenerService disconnected")
         onConnectionChanged?.invoke(false)
     }
@@ -58,6 +66,10 @@ class GlassNotificationListenerService : NotificationListenerService() {
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         if (sbn == null) return
+        if (sbn.packageName in NAV_PACKAGES) {
+            runCatching { maybeHandleNavigationNotification(sbn) }
+                .onFailure { Log.d(TAG, "Nav notification parse skipped: ${it.message}") }
+        }
         val callback = onCarNotificationPosted ?: return
         runCatching {
             val packet = buildCarNotification(sbn) ?: return
@@ -69,8 +81,226 @@ class GlassNotificationListenerService : NotificationListenerService() {
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
         val key = sbn?.key ?: return
+        if (key == activeNavigationKey) {
+            clearActiveNavigation()
+        }
         removeCached(key)
         onCarNotificationRemoved?.invoke(key)
+    }
+
+    private fun scanActiveNavigationInternal() {
+        val active = runCatching { activeNotifications }.getOrNull() ?: return
+        var found = false
+        for (sbn in active) {
+            if (sbn.packageName in NAV_PACKAGES) {
+                val handled = runCatching { maybeHandleNavigationNotification(sbn) }.getOrDefault(false)
+                if (handled) {
+                    found = true
+                    break
+                }
+            }
+        }
+        if (!found && activeNavigationKey != null) {
+            clearActiveNavigation()
+        }
+    }
+
+    private fun maybeHandleNavigationNotification(sbn: StatusBarNotification): Boolean {
+        val pkg = sbn.packageName ?: return false
+        val notif = sbn.notification ?: return false
+        val flags = notif.flags
+        val isOngoing = sbn.isOngoing ||
+            (flags and Notification.FLAG_ONGOING_EVENT) != 0 ||
+            (flags and Notification.FLAG_FOREGROUND_SERVICE) != 0 ||
+            notif.category == Notification.CATEGORY_NAVIGATION
+        if (!isOngoing) return false
+
+        val extras = notif.extras ?: Bundle.EMPTY
+        var rawTitle = cleanNavLine(extras.getCharSequence(Notification.EXTRA_TITLE)?.toString())
+        var rawText = cleanNavLine(
+            (extras.getCharSequence(Notification.EXTRA_BIG_TEXT) ?: extras.getCharSequence(Notification.EXTRA_TEXT))?.toString()
+        )
+        var rawSubText = cleanNavLine(extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString())
+        var remoteDrawable: Drawable? = null
+
+        if (rawTitle.isBlank() && rawText.isBlank()) {
+            val remoteExtracted = extractFromRemoteViews(notif)
+            if (remoteExtracted != null) {
+                val lines = remoteExtracted.first
+                rawTitle = lines.getOrNull(0).orEmpty()
+                rawText = lines.getOrNull(1).orEmpty()
+                if (rawSubText.isBlank()) {
+                    rawSubText = lines.getOrNull(2).orEmpty()
+                }
+                remoteDrawable = remoteExtracted.second
+            }
+        }
+
+        val combinedLower = "$rawTitle $rawText $rawSubText".lowercase(Locale.US)
+        if (combinedLower.isBlank()) return false
+        if (combinedLower.contains("downloading") ||
+            combinedLower.contains("offline map") ||
+            combinedLower.contains("updating map")
+        ) {
+            return false
+        }
+
+        val hasExitNavAction = notif.actions.orEmpty().any { act ->
+            val t = act.title?.toString()?.lowercase(Locale.US).orEmpty()
+            t.contains("exit") || t.contains("stop") || t.contains("mute")
+        }
+        val looksLikeNav = notif.category == Notification.CATEGORY_NAVIGATION ||
+            hasExitNavAction ||
+            NAV_CUE_REGEX.containsMatchIn(combinedLower) ||
+            ETA_REGEX.containsMatchIn(combinedLower)
+        if (!looksLikeNav) return false
+
+        val (distance, instruction, eta) = parseNavigationFields(rawTitle, rawText, rawSubText)
+        if (distance.isBlank() && instruction.isBlank() && eta.isBlank()) return false
+
+        val iconBytes = extractNavIconBytes(notif, remoteDrawable)
+        val nextState = ControlPacket.NavigationState(
+            active = true,
+            inBackground = false, // SenderHostManager stamps live visibility before pushing to car
+            packageName = pkg,
+            distance = distance,
+            instruction = instruction,
+            etaSummary = eta,
+            iconBytes = iconBytes,
+        )
+
+        activeNavigationKey = sbn.key
+        if (_rawNavigationState.value != nextState) {
+            _rawNavigationState.value = nextState
+            onNavigationStateChanged?.invoke(nextState)
+        }
+        return true
+    }
+
+    private fun clearActiveNavigation() {
+        activeNavigationKey = null
+        val idle = ControlPacket.NavigationState(active = false)
+        if (_rawNavigationState.value != idle) {
+            _rawNavigationState.value = idle
+            onNavigationStateChanged?.invoke(idle)
+        }
+    }
+
+    private fun parseNavigationFields(
+        rawTitle: String,
+        rawText: String,
+        rawSubText: String,
+    ): Triple<String, String, String> {
+        var distance = ""
+        var instruction = ""
+        var eta = rawSubText
+
+        when {
+            isShortDistance(rawTitle) -> {
+                distance = rawTitle
+                instruction = rawText
+            }
+            rawTitle.isNotBlank() && LEADING_DISTANCE_REGEX.containsMatchIn(rawTitle) -> {
+                val match = LEADING_DISTANCE_REGEX.find(rawTitle)
+                if (match != null) {
+                    distance = match.groupValues[1].trim()
+                    val rest = match.groupValues[2].trim()
+                    instruction = rest.ifBlank { rawText }
+                    if (eta.isBlank() && rest.isNotBlank() && rawText.isNotBlank()) {
+                        eta = rawText
+                    }
+                } else {
+                    instruction = rawTitle
+                }
+            }
+            isShortDistance(rawText) -> {
+                distance = rawText
+                instruction = rawTitle
+            }
+            eta.isBlank() && looksLikeEta(rawText) -> {
+                instruction = rawTitle
+                eta = rawText
+            }
+            else -> {
+                instruction = listOf(rawTitle, rawText).filter { it.isNotBlank() }.joinToString(" · ")
+            }
+        }
+
+        if (eta.equals(instruction, ignoreCase = true) || eta.equals(distance, ignoreCase = true)) {
+            eta = ""
+        }
+        return Triple(distance, instruction, eta)
+    }
+
+    private fun isShortDistance(value: String): Boolean =
+        value.isNotBlank() && value.length <= 18 && SHORT_DISTANCE_REGEX.matches(value)
+
+    private fun looksLikeEta(value: String): Boolean =
+        value.isNotBlank() && ETA_REGEX.containsMatchIn(value)
+
+    private fun cleanNavLine(raw: String?): String =
+        raw.orEmpty().replace(Regex("\\s+"), " ").trim()
+
+    @Suppress("DEPRECATION")
+    private fun extractFromRemoteViews(notif: Notification): Pair<List<String>, Drawable?>? = runCatching {
+        val rv = notif.bigContentView ?: notif.contentView ?: return@runCatching null
+        val root = FrameLayout(this)
+        val inflated = rv.apply(this, root)
+        val texts = ArrayList<String>(4)
+        var firstIcon: Drawable? = null
+
+        fun walk(v: View) {
+            when (v) {
+                is TextView -> {
+                    val t = cleanNavLine(v.text?.toString())
+                    if (t.isNotBlank() && !t.equals("Exit navigation", ignoreCase = true) &&
+                        !t.equals("Exit", ignoreCase = true) && t !in texts
+                    ) {
+                        texts.add(t)
+                    }
+                }
+                is ImageView -> {
+                    if (firstIcon == null && v.drawable != null) {
+                        firstIcon = v.drawable
+                    }
+                }
+                is ViewGroup -> {
+                    for (i in 0 until v.childCount) {
+                        walk(v.getChildAt(i))
+                    }
+                }
+            }
+        }
+        walk(inflated)
+        if (texts.isEmpty()) null else texts to firstIcon
+    }.getOrNull()
+
+    private fun extractNavIconBytes(notif: Notification, remoteFallback: Drawable?): ByteArray {
+        val drawable: Drawable? = runCatching {
+            notif.getLargeIcon()?.loadDrawable(this)
+        }.getOrNull() ?: remoteFallback
+
+        if (drawable == null) return ByteArray(0)
+        return runCatching {
+            val bmp = Bitmap.createBitmap(NAV_ICON_PX, NAV_ICON_PX, Bitmap.Config.ARGB_8888)
+            try {
+                val canvas = Canvas(bmp)
+                drawable.setBounds(0, 0, NAV_ICON_PX, NAV_ICON_PX)
+                drawable.draw(canvas)
+                val baos = ByteArrayOutputStream()
+                val format = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    Bitmap.CompressFormat.WEBP_LOSSY
+                } else {
+                    @Suppress("DEPRECATION")
+                    Bitmap.CompressFormat.WEBP
+                }
+                bmp.compress(format, NAV_ICON_QUALITY, baos)
+                val bytes = baos.toByteArray()
+                if (bytes.size <= GlassConstants.MAX_NAV_ICON_BYTES) bytes else ByteArray(0)
+            } finally {
+                bmp.recycle()
+            }
+        }.getOrDefault(ByteArray(0))
     }
 
     private fun buildCarNotification(sbn: StatusBarNotification): ControlPacket.CarNotification? {
@@ -270,6 +500,30 @@ class GlassNotificationListenerService : NotificationListenerService() {
         private const val DEDUP_WINDOW_MS = 3_000L
         private const val NOTIF_ICON_PX = 64
         private const val NOTIF_ICON_QUALITY = 78
+        private const val NAV_ICON_PX = 64
+        private const val NAV_ICON_QUALITY = 80
+
+        private val NAV_PACKAGES = setOf(
+            "com.google.android.apps.maps",
+            "com.waze",
+        )
+
+        private val SHORT_DISTANCE_REGEX = Regex(
+            "^\\d+(?:[.,]\\d+)?\\s*(?:m|km|ft|mi|yd|meters?|kilometers?|feet|miles?)\\b.*$",
+            RegexOption.IGNORE_CASE,
+        )
+        private val LEADING_DISTANCE_REGEX = Regex(
+            "^(\\d+(?:[.,]\\d+)?\\s*(?:m|km|ft|mi|yd))\\s*[·\\-–—:]\\s*(.+)$",
+            RegexOption.IGNORE_CASE,
+        )
+        private val ETA_REGEX = Regex(
+            "(?:\\b\\d+\\s*(?:min|mins|hr|hrs|h)\\b|\\b\\d{1,2}:\\d{2}\\b)",
+            RegexOption.IGNORE_CASE,
+        )
+        private val NAV_CUE_REGEX = Regex(
+            "\\b(?:turn|keep|merge|exit|roundabout|u-turn|head|continue|arrive|destination|toward|towards|ramp|stay|left|right)\\b",
+            RegexOption.IGNORE_CASE,
+        )
 
         private val IGNORED_PACKAGES = setOf(
             "android",
@@ -298,6 +552,12 @@ class GlassNotificationListenerService : NotificationListenerService() {
         private val _isConnected = MutableStateFlow(false)
         val isConnected: StateFlow<Boolean> = _isConnected.asStateFlow()
 
+        private val _rawNavigationState = MutableStateFlow(ControlPacket.NavigationState())
+        val rawNavigationState: StateFlow<ControlPacket.NavigationState> = _rawNavigationState.asStateFlow()
+
+        @Volatile
+        private var activeNavigationKey: String? = null
+
         @Volatile
         private var activeInstance: GlassNotificationListenerService? = null
 
@@ -309,6 +569,15 @@ class GlassNotificationListenerService : NotificationListenerService() {
 
         @Volatile
         var onCarNotificationRemoved: ((String) -> Unit)? = null
+
+        @Volatile
+        var onNavigationStateChanged: ((ControlPacket.NavigationState) -> Unit)? = null
+
+        fun refreshActiveNavigation() {
+            activeInstance?.let { inst ->
+                runCatching { inst.scanActiveNavigationInternal() }
+            }
+        }
 
         private val cacheLock = Any()
         private val actionCache = object : LinkedHashMap<String, CachedNotifAction>(MAX_CACHED_ACTIONS + 1, 0.75f, true) {
