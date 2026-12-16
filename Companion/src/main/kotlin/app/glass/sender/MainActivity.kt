@@ -30,6 +30,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -112,11 +114,44 @@ class MainActivity : ComponentActivity() {
                 }
                 val attrs = window.attributes
                 attrs.screenBrightness = if (blackoutActive) {
-                    0.01f
+                    // Pure 0-nit OLED Blackout (safe standard WindowManager API — never corrupts OxygenOS!)
+                    WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_OFF
                 } else {
                     WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
                 }
                 window.attributes = attrs
+
+                val insetsController = WindowInsetsControllerCompat(window, window.decorView)
+                insetsController.systemBarsBehavior =
+                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                if (blackoutActive) {
+                    insetsController.hide(WindowInsetsCompat.Type.systemBars())
+                } else {
+                    insetsController.show(WindowInsetsCompat.Type.systemBars())
+                }
+            }
+
+            // True Physical OLED Panel Off (Shizuku): when opted in, power off the phone's physical
+            // OLED panels while keeping PowerManager interactive so Car VirtualDisplays stay 60fps
+            // and native Phone Gemini runs invisibly on a dark phone screen!
+            val shouldPowerOffPhysicalPanel = blackoutActive &&
+                isStreaming &&
+                hostState.activeSessionMode == DisplayMode.CAR_DISPLAY &&
+                hostState.settings.physicalScreenOff
+
+            LaunchedEffect(shouldPowerOffPhysicalPanel) {
+                hostManager.setPhysicalPhoneScreenOff(shouldPowerOffPhysicalPanel)
+            }
+
+            // If the phone woke via physical Power button or car disconnect, exit blackout overlay cleanly
+            var prevPhysicalOffActive by remember { mutableStateOf(false) }
+            LaunchedEffect(hostState.physicalScreenOffActive) {
+                val nowActive = hostState.physicalScreenOffActive
+                if (prevPhysicalOffActive && !nowActive && blackoutActive && hostState.settings.physicalScreenOff) {
+                    blackoutActive = false
+                    autoBlackoutDismissedForSession = true
+                }
+                prevPhysicalOffActive = nowActive
             }
 
             // Reset session blackout dismissal when stream stops
@@ -127,6 +162,7 @@ class MainActivity : ComponentActivity() {
                     if (blackoutActive) {
                         blackoutActive = false
                     }
+                    hostManager.setPhysicalPhoneScreenOff(false)
                 }
             }
 
@@ -205,11 +241,29 @@ class MainActivity : ComponentActivity() {
                             autoBlackoutDismissedForSession = false
                         }
                     },
+                    onTogglePhysicalScreenOff = { enabled ->
+                        hostManager.setPhysicalScreenOff(enabled)
+                    },
                     onToggleWifiAudio = { enabled ->
                         hostManager.setWifiAudioEnabled(enabled)
                     },
+                    onToggleAutoOpenMaps = { enabled ->
+                        hostManager.setAutoOpenMapsOnStart(enabled)
+                    },
+                    onToggleMapsFreeDrive = { enabled ->
+                        hostManager.setMapsFreeDriveDefault(enabled)
+                    },
+                    onToggleYtmTabletStacked = { enabled ->
+                        hostManager.setYtmTabletStackedLayout(enabled)
+                    },
                     onSelectCarDpi = { dpi ->
                         hostManager.setCarDisplayDpi(dpi)
+                    },
+                    onSelectAssistantEngineMode = { mode ->
+                        hostManager.setAssistantEngineMode(mode)
+                    },
+                    onToggleAiSmartReplies = { enabled ->
+                        hostManager.setAiSmartRepliesEnabled(enabled)
                     },
                     onSaveGeminiApiKey = { key ->
                         hostManager.setGeminiApiKey(key)
@@ -323,6 +377,13 @@ class MainActivity : ComponentActivity() {
         hostManager.stopMirroring()
         startService(GlassCarDisplayService.createStopIntent(this))
         startService(GlassMirrorService.createStopIntent(this))
+    }
+
+    override fun onDestroy() {
+        if (isFinishing) {
+            hostManager.setPhysicalPhoneScreenOff(false)
+        }
+        super.onDestroy()
     }
 
     private fun queryReadiness(): SenderReadinessState {

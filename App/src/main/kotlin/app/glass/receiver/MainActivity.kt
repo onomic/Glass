@@ -1,9 +1,11 @@
 package app.glass.receiver
 
 import android.Manifest
+import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.KeyEvent
+import android.view.View
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -16,6 +18,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import app.glass.protocol.NavAction
@@ -105,6 +108,10 @@ class MainActivity : ComponentActivity() {
 
             val connected = uiState.linkState as? ReceiverLinkState.Connected
             val showVideo = connected != null && uiState.isVideoStreaming
+
+            LaunchedEffect(uiState.settings.immersiveMode) {
+                configureAutomotiveSystemBars(uiState.settings.immersiveMode)
+            }
 
             LaunchedEffect(showVideo) {
                 if (showVideo) {
@@ -197,6 +204,7 @@ class MainActivity : ComponentActivity() {
                         wifiBandLabel = uiState.gatewaySnapshot.wifiBandLabel,
                         showStatsHud = uiState.settings.showStatsHud,
                         taskbarPosition = uiState.settings.taskbarPosition,
+                        immersiveMode = uiState.settings.immersiveMode,
                         carLayoutMode = uiState.settings.carLayoutMode,
                         mediaState = uiState.mediaState,
                         assistantState = uiState.assistantState,
@@ -334,6 +342,8 @@ class MainActivity : ComponentActivity() {
                             onSelectPreset = { connectionManager.setQualityPreset(it) },
                             selectedTaskbarPosition = uiState.settings.taskbarPosition,
                             onSelectTaskbarPosition = { connectionManager.setTaskbarPosition(it) },
+                            immersiveMode = uiState.settings.immersiveMode,
+                            onToggleImmersiveMode = { connectionManager.setImmersiveMode(it) },
                             selectedCarLayoutMode = uiState.settings.carLayoutMode,
                             onSelectCarLayoutMode = { connectionManager.setCarLayoutMode(it) },
                             wifiAudioEnabled = uiState.settings.wifiAudioEnabled,
@@ -436,6 +446,7 @@ class MainActivity : ComponentActivity() {
                         onStopPhoneSpeak = { connectionManager.stopPhoneSpeak() },
                         onSelectPreset = { connectionManager.setQualityPreset(it) },
                         onSelectTaskbarPosition = { connectionManager.setTaskbarPosition(it) },
+                        onToggleImmersiveMode = { connectionManager.setImmersiveMode(it) },
                         onSelectCarLayoutMode = { connectionManager.setCarLayoutMode(it) },
                         onSetSwcVoiceKeyCode = { connectionManager.setSwcVoiceKeyCode(it) },
                         onSetSwcPlayPauseKeyCode = { connectionManager.setSwcPlayPauseKeyCode(it) },
@@ -479,14 +490,39 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * Hides only the top status bar while keeping the permanent FYT bottom dock
-     * (HOME / Volume / BACK) unobstructed on the 768x820 head unit viewport.
+     * Configures automotive system bars:
+     * - Standard mode: hides only the top status bar while keeping the permanent FYT bottom dock
+     *   (`HOME / Volume / BACK`) unobstructed.
+     * - Immersive Mode: hides BOTH top status bar and native bottom navigation bar with
+     *   `BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE` so swiping up from the bottom edge briefly
+     *   reveals the FYT dock anytime while Glass uses 100% of the screen.
      */
-    private fun configureAutomotiveSystemBars() {
+    @Suppress("DEPRECATION")
+    private fun configureAutomotiveSystemBars(
+        immersiveMode: Boolean = connectionManager.preferences.settings.value.immersiveMode,
+    ) {
+        WindowCompat.setDecorFitsSystemWindows(window, !immersiveMode)
         val controller = WindowInsetsControllerCompat(window, window.decorView)
         controller.systemBarsBehavior =
             WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        controller.hide(WindowInsetsCompat.Type.statusBars())
+        if (immersiveMode) {
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                window.decorView.systemUiVisibility =
+                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+                    View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+            }
+        } else {
+            controller.hide(WindowInsetsCompat.Type.statusBars())
+            controller.show(WindowInsetsCompat.Type.navigationBars())
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_FULLSCREEN
+            }
+        }
     }
 
     companion object {

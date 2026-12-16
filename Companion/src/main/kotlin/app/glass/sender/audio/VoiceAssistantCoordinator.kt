@@ -20,8 +20,11 @@ import app.glass.protocol.TargetPane
 import app.glass.protocol.VoicePauseMode
 import app.glass.protocol.VoiceSessionMode
 import app.glass.protocol.VoiceTranscriptError
+import app.glass.sender.data.AssistantEngineMode
+import app.glass.sender.media.GlassNotificationListenerService
 import app.glass.sender.media.MediaAndDockBridge
 import app.glass.sender.shizuku.ShizukuController
+import app.glass.sender.touch.GlassAccessibilityService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -58,7 +61,10 @@ class VoiceAssistantCoordinator(
     private val apiKeyProvider: () -> String,
     private val voiceNameProvider: () -> String,
     private val useGeminiTtsProvider: () -> Boolean,
+    private val assistantEngineModeProvider: () -> AssistantEngineMode = { AssistantEngineMode.NATIVE_GEMINI },
     private val primaryDisplayIdProvider: () -> Int,
+    private val activeDisplayIdProvider: () -> Int = primaryDisplayIdProvider,
+    private val visiblePackageDisplayIdProvider: (String) -> Int = { -1 },
     private val onLaunchApp: (TargetPane, String) -> Unit,
     private val onApplyLayoutMode: (CarLayoutMode) -> Unit,
     private val onSwapPanes: () -> Unit,
@@ -94,6 +100,19 @@ class VoiceAssistantCoordinator(
     private var assistantJob: Job? = null
     private var voiceReplyJob: Job? = null
     private var speakRequestJob: Job? = null
+    private var externalMonitorJob: Job? = null
+
+    @Volatile
+    private var externalAssistantActive: Boolean = false
+
+    @Volatile
+    private var externalAssistantTarget: ExternalAssistantTarget = ExternalAssistantTarget.NONE
+
+    private enum class ExternalAssistantTarget {
+        NONE,
+        MAPS,
+        PHONE_SYSTEM,
+    }
 
     @Volatile
     private var activeSpeakRequestId: String? = null
@@ -125,13 +144,16 @@ class VoiceAssistantCoordinator(
     }
 
     fun triggerAssistant() {
-        // If already listening, a second tap finishes speaking early and processes immediately!
+        // If already listening on Car Mic, a second tap finishes speaking early and processes immediately!
         if (currentAssistantPhase == AssistantPhase.LISTENING && activeCaptureStopSignal != null) {
             activeCaptureStopSignal?.complete(Unit)
             return
         }
-        // If already thinking or speaking, tapping again cancels cleanly
-        if (currentAssistantPhase == AssistantPhase.THINKING || currentAssistantPhase == AssistantPhase.SPEAKING) {
+        // If already listening on Native Gemini (Maps or Phone), or thinking/speaking, tapping again cancels cleanly
+        if ((currentAssistantPhase == AssistantPhase.LISTENING && externalAssistantActive) ||
+            currentAssistantPhase == AssistantPhase.THINKING ||
+            currentAssistantPhase == AssistantPhase.SPEAKING
+        ) {
             cancelAssistant()
             return
         }
@@ -140,6 +162,33 @@ class VoiceAssistantCoordinator(
         assistantJob = scope.launch(Dispatchers.IO) {
             stopNotificationReplyInternal(resumeMedia = false)
             voiceSpeaker.stop()
+
+            val engineMode = assistantEngineModeProvider()
+
+            // Native Gemini (Default):
+            // 1. When Google Maps is actively navigating on a Car Display, tap Maps' native
+            //    in-app Gemini button directly (zero phone popup, route-aware stops).
+            // 2. Everywhere else, trigger the phone's built-in system Gemini via KEYCODE_ASSIST
+            //    (exact same assistant as holding your phone's side button — full Google account,
+            //    weather, calendar, reminders, smart home — while Glass's taskbar pill mirrors
+            //    Listening / Thinking / Speaking live and OLED Screen Off keeps the phone dark!).
+            if (engineMode == AssistantEngineMode.NATIVE_GEMINI) {
+                if (tryTriggerNativeMapsGemini()) {
+                    externalAssistantTarget = ExternalAssistantTarget.MAPS
+                    externalAssistantActive = true
+                    publishAssistantState(AssistantPhase.LISTENING, "Gemini in Maps", false)
+                    return@launch
+                }
+                // Tell the Car Display immediately that native Phone Gemini is handling this turn
+                // (cancels CarMicStreamer before its 220ms wake-chime delay while Phone Gemini opens).
+                publishAssistantState(AssistantPhase.LISTENING, "Gemini · Listening…", false)
+                if (tryTriggerPhoneSystemGemini()) {
+                    externalAssistantTarget = ExternalAssistantTarget.PHONE_SYSTEM
+                    externalAssistantActive = true
+                    return@launch
+                }
+            }
+
             pauseMediaForVoiceIfPlaying()
 
             val apiKey = apiKeyProvider().trim()
@@ -187,7 +236,7 @@ class VoiceAssistantCoordinator(
                 VoiceSessionMode.ASSISTANT -> {
                     if (packet.active) {
                         triggerAssistant()
-                    } else if (currentAssistantPhase == AssistantPhase.LISTENING) {
+                    } else if (currentAssistantPhase == AssistantPhase.LISTENING && activeCaptureStopSignal != null) {
                         activeCaptureStopSignal?.complete(Unit)
                     } else {
                         stopAssistantInternal(sendIdle = true, resumeMedia = true)
@@ -287,7 +336,15 @@ class VoiceAssistantCoordinator(
         }
     }
 
+    fun onClientConnected() {
+        startExternalAssistantMonitor()
+    }
+
     fun onClientDisconnected() {
+        externalMonitorJob?.cancel()
+        externalMonitorJob = null
+        externalAssistantActive = false
+        externalAssistantTarget = ExternalAssistantTarget.NONE
         scope.launch(Dispatchers.IO) {
             speakRequestJob?.cancel()
             speakRequestJob = null
@@ -298,12 +355,101 @@ class VoiceAssistantCoordinator(
     }
 
     fun shutdown() {
+        externalMonitorJob?.cancel()
+        externalMonitorJob = null
+        externalAssistantActive = false
+        externalAssistantTarget = ExternalAssistantTarget.NONE
         speakRequestJob?.cancel()
         assistantJob?.cancel()
         voiceReplyJob?.cancel()
         fallbackTranscriber.cancel()
         voiceSpeaker.shutdown()
         carMicServer.setPcmSink(null, null)
+    }
+
+    /**
+     * Lightweight passive monitor that reflects native Gemini sessions (tapped inside Google Maps,
+     * triggered via Hybrid/Gemini-App handoff, or invoked via "Hey Google") right inside Glass's
+     * center taskbar pill (`Listening…` -> `Thinking…` -> `Gemini · Speaking`) using Shizuku's
+     * live `AudioManager` recording & `USAGE_ASSISTANT` playback inspection.
+     */
+    private fun startExternalAssistantMonitor() {
+        if (externalMonitorJob?.isActive == true) return
+        externalMonitorJob = scope.launch(Dispatchers.IO) {
+            var lastActiveMs = 0L
+            var sawListeningOrSpeaking = false
+            while (isActive) {
+                delay(EXTERNAL_MONITOR_POLL_MS)
+                // Never interfere while Glass's own voice capture or notification reply is active
+                if (assistantJob?.isActive == true || voiceReplyJob?.isActive == true) {
+                    externalAssistantActive = false
+                    sawListeningOrSpeaking = false
+                    continue
+                }
+                val svc = shizukuController.currentService() ?: continue
+                val audioState = runCatching { svc.getAssistantAudioState() }
+                    .getOrDefault(SHELL_STATE_IDLE)
+                val now = SystemClock.elapsedRealtime()
+
+                when (audioState) {
+                    SHELL_STATE_LISTENING -> {
+                        lastActiveMs = now
+                        sawListeningOrSpeaking = true
+                        externalAssistantActive = true
+                        if (currentAssistantPhase != AssistantPhase.LISTENING) {
+                            publishAssistantState(AssistantPhase.LISTENING, "Gemini · Listening…", false)
+                        }
+                    }
+
+                    SHELL_STATE_SPEAKING -> {
+                        lastActiveMs = now
+                        sawListeningOrSpeaking = true
+                        externalAssistantActive = true
+                        if (currentAssistantPhase != AssistantPhase.SPEAKING) {
+                            publishAssistantState(AssistantPhase.SPEAKING, "Speaking via Car Audio", false)
+                        }
+                    }
+
+                    else -> {
+                        if (externalAssistantActive) {
+                            val idleElapsed = if (lastActiveMs > 0L) now - lastActiveMs else 0L
+                            when {
+                                // Handed off from Hybrid/Gemini-App but native mic hasn't opened yet
+                                !sawListeningOrSpeaking && lastActiveMs == 0L -> {
+                                    lastActiveMs = now
+                                }
+                                !sawListeningOrSpeaking && idleElapsed >= EXTERNAL_HANDOFF_GRACE_MS -> {
+                                    externalAssistantActive = false
+                                    externalAssistantTarget = ExternalAssistantTarget.NONE
+                                    lastActiveMs = 0L
+                                    if (currentAssistantPhase != AssistantPhase.IDLE) {
+                                        publishAssistantState(AssistantPhase.IDLE, "", false)
+                                    }
+                                }
+                                // Just finished listening -> show Thinking… while native Gemini fetches answer
+                                currentAssistantPhase == AssistantPhase.LISTENING && sawListeningOrSpeaking -> {
+                                    publishAssistantState(AssistantPhase.THINKING, "Gemini · Thinking…", false)
+                                }
+                                currentAssistantPhase == AssistantPhase.THINKING && idleElapsed >= EXTERNAL_THINKING_TIMEOUT_MS -> {
+                                    externalAssistantActive = false
+                                    externalAssistantTarget = ExternalAssistantTarget.NONE
+                                    sawListeningOrSpeaking = false
+                                    lastActiveMs = 0L
+                                    publishAssistantState(AssistantPhase.IDLE, "", false)
+                                }
+                                currentAssistantPhase == AssistantPhase.SPEAKING && idleElapsed >= EXTERNAL_SPEAK_TAIL_MS -> {
+                                    externalAssistantActive = false
+                                    externalAssistantTarget = ExternalAssistantTarget.NONE
+                                    sawListeningOrSpeaking = false
+                                    lastActiveMs = 0L
+                                    publishAssistantState(AssistantPhase.IDLE, "", false)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private suspend fun runGeminiAssistantSession(apiKey: String) {
@@ -725,10 +871,27 @@ class VoiceAssistantCoordinator(
         activeCaptureStopSignal = null
         assistantFallbackDeferred?.complete("")
         assistantFallbackDeferred = null
+        val wasExternal = externalAssistantActive
+        val prevTarget = externalAssistantTarget
+        externalAssistantActive = false
+        externalAssistantTarget = ExternalAssistantTarget.NONE
         assistantJob?.cancel()
         assistantJob = null
         carMicServer.setPcmSink(null, null)
         voiceSpeaker.stop()
+        if (wasExternal && sendIdle) {
+            if (prevTarget == ExternalAssistantTarget.PHONE_SYSTEM) {
+                // Dismiss Phone System Gemini on Display 0 without pressing Back inside Maps/Music on Car Display!
+                runCatching { shizukuController.currentService()?.injectGlobalKeyEvent(android.view.KeyEvent.KEYCODE_BACK) }
+            } else {
+                val targetDisplay = visiblePackageDisplayIdProvider(MAPS_PACKAGE)
+                    .takeIf { it > 0 }
+                    ?: activeDisplayIdProvider()
+                if (targetDisplay > 0) {
+                    runCatching { shizukuController.currentService()?.injectKeyAction(android.view.KeyEvent.KEYCODE_BACK, targetDisplay) }
+                }
+            }
+        }
 
         if (sendIdle && wasActive) {
             publishAssistantState(AssistantPhase.IDLE, "", false)
@@ -804,8 +967,116 @@ class VoiceAssistantCoordinator(
         )
     }
 
+    private fun tryTriggerNativeMapsGemini(): Boolean {
+        val accessibility = GlassAccessibilityService.instance ?: return false
+        val nav = GlassNotificationListenerService.rawNavigationState.value
+        if (!nav.active || nav.packageName != MAPS_PACKAGE) return false
+        val mapsDisplayId = visiblePackageDisplayIdProvider(MAPS_PACKAGE)
+        if (mapsDisplayId <= 0) return false
+
+        val tapped = accessibility.tapMatchingNodeOnDisplay(
+            displayId = mapsDisplayId,
+            allowedPackages = setOf(MAPS_PACKAGE),
+            matchKeywords = MAPS_GEMINI_BUTTON_KEYWORDS,
+            excludeKeywords = MAPS_GEMINI_EXCLUDE_KEYWORDS,
+        )
+        if (tapped) {
+            Log.i(TAG, "Hybrid Assistant handed off to native Google Maps Gemini on display $mapsDisplayId")
+        }
+        return tapped
+    }
+
+    private suspend fun tryTriggerPhoneSystemGemini(): Boolean {
+        val svc = shizukuController.currentService() ?: shizukuController.ensureBound() ?: return false
+        val triggered = runCatching { svc.triggerVoiceAssistant() }.getOrDefault(false)
+        if (!triggered) return false
+
+        // Verify whether Gemini immediately opened the microphone (expected via SearchManager /
+        // KEYCODE_VOICE_ASSIST / non-keyboard KEYCODE_ASSIST). If Gemini opened its Display 0
+        // bottom sheet in idle/text mode on OxygenOS 16, auto-tap its Mic button via Accessibility!
+        val alreadyListening = runCatching { svc.getAssistantAudioState() == SHELL_STATE_LISTENING }
+            .getOrDefault(false)
+        if (!alreadyListening) {
+            val accessibility = GlassAccessibilityService.instance
+            if (accessibility != null) {
+                for (attempt in 0 until 4) {
+                    if (attempt > 0) delay(160L)
+                    if (runCatching { svc.getAssistantAudioState() == SHELL_STATE_LISTENING }.getOrDefault(false)) {
+                        break
+                    }
+                    val tapped = accessibility.tapMatchingNodeOnDisplay(
+                        displayId = 0,
+                        allowedPackages = PHONE_GEMINI_OVERLAY_PACKAGES,
+                        matchKeywords = PHONE_GEMINI_MIC_KEYWORDS,
+                        excludeKeywords = PHONE_GEMINI_MIC_EXCLUDES,
+                    )
+                    if (tapped) {
+                        Log.i(TAG, "Auto-tapped Phone Gemini mic button on Display 0 via Accessibility")
+                        break
+                    }
+                }
+            }
+        }
+        Log.i(TAG, "Triggered native Phone System Gemini via Shizuku")
+        return true
+    }
+
     companion object {
         private const val TAG = "GlassVoiceCoord"
+        private const val SHELL_STATE_IDLE = 0
+        private const val SHELL_STATE_LISTENING = 1
+        private const val SHELL_STATE_SPEAKING = 3
+        private const val EXTERNAL_MONITOR_POLL_MS = 280L
+        private const val EXTERNAL_HANDOFF_GRACE_MS = 4_000L
+        private const val EXTERNAL_THINKING_TIMEOUT_MS = 12_000L
+        private const val EXTERNAL_SPEAK_TAIL_MS = 700L
+        private const val MAPS_PACKAGE = "com.google.android.apps.maps"
+        private val PHONE_GEMINI_OVERLAY_PACKAGES = setOf(
+            "com.google.android.googlequicksearchbox",
+            "com.google.android.apps.bard",
+        )
+        private val PHONE_GEMINI_MIC_KEYWORDS = listOf(
+            "use microphone",
+            "voice input",
+            "ask with voice",
+            "microphone",
+            "speak",
+            "mic",
+        )
+        private val PHONE_GEMINI_MIC_EXCLUDES = listOf(
+            "live",
+            "close",
+            "back",
+            "keyboard",
+            "camera",
+            "gallery",
+            "photo",
+            "image",
+            "upload",
+            "attach",
+            "plus",
+            "mute",
+            "settings",
+        )
+        private val MAPS_GEMINI_BUTTON_KEYWORDS = listOf(
+            "ask gemini",
+            "gemini",
+            "voice commands",
+            "google assistant",
+            "assistant",
+            "voice search",
+            "microphone",
+        )
+        private val MAPS_GEMINI_EXCLUDE_KEYWORDS = listOf(
+            "mute",
+            "unmute",
+            "exit",
+            "close",
+            "stop navigation",
+            "report",
+            "re-center",
+            "recenter",
+        )
         private const val ASSISTANT_FALLBACK_KEY = "__glass_assistant_fallback__"
         private const val TRIM_PRE_PAD_BYTES = 6_400 // 200 ms @ 16 kHz 16-bit mono
         private const val TRIM_POST_PAD_BYTES = 9_600 // 300 ms @ 16 kHz 16-bit mono

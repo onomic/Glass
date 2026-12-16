@@ -44,6 +44,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -64,6 +65,7 @@ import androidx.compose.ui.unit.dp
 import app.glass.protocol.StreamState
 import app.glass.sender.audio.AudioCaptureHealth
 import app.glass.sender.audio.GlassGeminiVoice
+import app.glass.sender.data.AssistantEngineMode
 import app.glass.sender.data.DisplayMode
 import app.glass.sender.network.SenderHostUiState
 import app.glass.sender.shizuku.ShizukuStatus
@@ -90,8 +92,14 @@ fun SenderDashboardScreen(
     onSelectDisplayMode: (DisplayMode) -> Unit,
     onToggleAutoStart: (Boolean) -> Unit,
     onToggleAutoBlackout: (Boolean) -> Unit,
+    onTogglePhysicalScreenOff: (Boolean) -> Unit,
     onToggleWifiAudio: (Boolean) -> Unit,
+    onToggleAutoOpenMaps: (Boolean) -> Unit,
+    onToggleMapsFreeDrive: (Boolean) -> Unit,
+    onToggleYtmTabletStacked: (Boolean) -> Unit,
     onSelectCarDpi: (Int) -> Unit,
+    onSelectAssistantEngineMode: (AssistantEngineMode) -> Unit,
+    onToggleAiSmartReplies: (Boolean) -> Unit,
     onSaveGeminiApiKey: (String) -> Unit,
     onTestGeminiApiKey: (String, (Boolean, String) -> Unit) -> Unit,
     onSelectGeminiVoice: (String) -> Unit,
@@ -374,6 +382,11 @@ fun SenderDashboardScreen(
 
                         if (blackoutCountdownSec > 0) {
                             Spacer(Modifier.height(12.dp))
+                            val countdownLabel = if (hostState.settings.physicalScreenOff) {
+                                "Turning phone screen OFF in ${blackoutCountdownSec}s · Tap to stay on"
+                            } else {
+                                "Dimming to OLED Blackout in ${blackoutCountdownSec}s · Tap to stay bright"
+                            }
                             Surface(
                                 shape = CircleShape,
                                 color = CompanionColors.AccentSoft,
@@ -381,7 +394,7 @@ fun SenderDashboardScreen(
                                 onClick = onCancelAutoBlackout,
                             ) {
                                 Text(
-                                    text = "Dimming to OLED Blackout in ${blackoutCountdownSec}s · Tap to stay bright",
+                                    text = countdownLabel,
                                     style = MaterialTheme.typography.labelMedium,
                                     color = CompanionColors.TextPrimary,
                                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
@@ -435,7 +448,11 @@ fun SenderDashboardScreen(
                                     )
                                     Spacer(Modifier.width(10.dp))
                                     Text(
-                                        text = "Dash Blackout Mode",
+                                        text = if (selectedMode == DisplayMode.CAR_DISPLAY && hostState.settings.physicalScreenOff) {
+                                            "Turn Phone Screen Off"
+                                        } else {
+                                            "Dash Blackout Mode"
+                                        },
                                         style = MaterialTheme.typography.labelLarge,
                                         color = CompanionColors.TextPrimary,
                                     )
@@ -583,7 +600,11 @@ fun SenderDashboardScreen(
                                             color = CompanionColors.TextPrimary,
                                         )
                                         Text(
-                                            text = "Dim to pure black OLED after 10s to save battery and prevent Android sleep",
+                                            text = if (hostState.settings.physicalScreenOff) {
+                                                "Power off phone screen automatically 10s after Car Display starts"
+                                            } else {
+                                                "Dim to pure black OLED after 10s to save battery and prevent Android sleep"
+                                            },
                                             style = MaterialTheme.typography.bodyMedium,
                                             color = CompanionColors.TextSecondary,
                                         )
@@ -591,6 +612,146 @@ fun SenderDashboardScreen(
                                     Switch(
                                         checked = hostState.settings.autoDashBlackout,
                                         onCheckedChange = onToggleAutoBlackout,
+                                        colors = SwitchDefaults.colors(
+                                            checkedThumbColor = Color(0xFF031521),
+                                            checkedTrackColor = CompanionColors.Accent,
+                                            uncheckedThumbColor = CompanionColors.TextSecondary,
+                                            uncheckedTrackColor = CompanionColors.CardElevated,
+                                        ),
+                                    )
+                                }
+
+                                HorizontalDivider(color = CompanionColors.Hairline)
+
+                                // True Physical Screen Off via Shizuku (Android 15/16 cmd display power-off 0)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { onTogglePhysicalScreenOff(!hostState.settings.physicalScreenOff) }
+                                        .padding(horizontal = 18.dp, vertical = 14.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f).padding(end = 14.dp)) {
+                                        Text(
+                                            text = "True Phone Screen Off (Experimental)",
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = CompanionColors.TextPrimary,
+                                        )
+                                        Text(
+                                            text = "Powers off Display 0 via Android 15/16 shell command (also disables phone touch) · Press Power or disconnect to wake",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = CompanionColors.TextSecondary,
+                                        )
+                                    }
+                                    Switch(
+                                        checked = hostState.settings.physicalScreenOff,
+                                        onCheckedChange = onTogglePhysicalScreenOff,
+                                        colors = SwitchDefaults.colors(
+                                            checkedThumbColor = Color(0xFF031521),
+                                            checkedTrackColor = CompanionColors.Accent,
+                                            uncheckedThumbColor = CompanionColors.TextSecondary,
+                                            uncheckedTrackColor = CompanionColors.CardElevated,
+                                        ),
+                                    )
+                                }
+
+                                HorizontalDivider(color = CompanionColors.Hairline)
+
+                                // Auto-Open Google Maps on Start (Left / Primary pane, ON by default)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { onToggleAutoOpenMaps(!hostState.settings.autoOpenMapsOnStart) }
+                                        .padding(horizontal = 18.dp, vertical = 14.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f).padding(end = 14.dp)) {
+                                        Text(
+                                            text = "Auto-Open Google Maps",
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = CompanionColors.TextPrimary,
+                                        )
+                                        Text(
+                                            text = "Open Maps on the left/primary pane whenever Car Display starts",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = CompanionColors.TextSecondary,
+                                        )
+                                    }
+                                    Switch(
+                                        checked = hostState.settings.autoOpenMapsOnStart,
+                                        onCheckedChange = onToggleAutoOpenMaps,
+                                        colors = SwitchDefaults.colors(
+                                            checkedThumbColor = Color(0xFF031521),
+                                            checkedTrackColor = CompanionColors.Accent,
+                                            uncheckedThumbColor = CompanionColors.TextSecondary,
+                                            uncheckedTrackColor = CompanionColors.CardElevated,
+                                        ),
+                                    )
+                                }
+
+                                HorizontalDivider(color = CompanionColors.Hairline)
+
+                                // Default Maps to Free-Drive Mode (ON by default, never cancels active routes)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { onToggleMapsFreeDrive(!hostState.settings.mapsFreeDriveDefault) }
+                                        .padding(horizontal = 18.dp, vertical = 14.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f).padding(end = 14.dp)) {
+                                        Text(
+                                            text = "Maps Free-Drive Default",
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = CompanionColors.TextPrimary,
+                                        )
+                                        Text(
+                                            text = "Launch idle Maps into 3D Free-Drive (protects active routes)",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = CompanionColors.TextSecondary,
+                                        )
+                                    }
+                                    Switch(
+                                        checked = hostState.settings.mapsFreeDriveDefault,
+                                        onCheckedChange = onToggleMapsFreeDrive,
+                                        colors = SwitchDefaults.colors(
+                                            checkedThumbColor = Color(0xFF031521),
+                                            checkedTrackColor = CompanionColors.Accent,
+                                            uncheckedThumbColor = CompanionColors.TextSecondary,
+                                            uncheckedTrackColor = CompanionColors.CardElevated,
+                                        ),
+                                    )
+                                }
+
+                                HorizontalDivider(color = CompanionColors.Hairline)
+
+                                // YouTube Music Tablet Layout in Top/Bottom Split (sw600dp per-slot, ON by default)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { onToggleYtmTabletStacked(!hostState.settings.ytmTabletStackedLayout) }
+                                        .padding(horizontal = 18.dp, vertical = 14.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f).padding(end = 14.dp)) {
+                                        Text(
+                                            text = "YouTube Music Tablet Player",
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = CompanionColors.TextPrimary,
+                                        )
+                                        Text(
+                                            text = "Use two-column tablet layout in Top/Bottom split so controls stay visible",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = CompanionColors.TextSecondary,
+                                        )
+                                    }
+                                    Switch(
+                                        checked = hostState.settings.ytmTabletStackedLayout,
+                                        onCheckedChange = onToggleYtmTabletStacked,
                                         colors = SwitchDefaults.colors(
                                             checkedThumbColor = Color(0xFF031521),
                                             checkedTrackColor = CompanionColors.Accent,
@@ -639,15 +800,20 @@ fun SenderDashboardScreen(
                     }
                 }
 
-                // Glass Voice (Gemini 3.x Flash + Gemini 3.8 Flash TTS) Configuration Card
+                // Glass Voice (Gemini 2.5 Flash + Search Grounding + Streaming TTS) Configuration Card
                 GlassVoiceApiKeyCard(
                     savedApiKey = hostState.settings.geminiApiKey,
                     selectedVoiceName = hostState.settings.geminiVoiceName,
                     useGeminiTts = hostState.settings.useGeminiTts,
+                    assistantEngineMode = hostState.settings.assistantEngineMode,
+                    aiSmartRepliesEnabled = hostState.settings.aiSmartRepliesEnabled,
+                    accessibilityEnabled = readiness.accessibilityEnabled,
                     onSaveKey = onSaveGeminiApiKey,
                     onTestKey = onTestGeminiApiKey,
                     onSelectVoice = onSelectGeminiVoice,
                     onToggleUseGeminiTts = onToggleUseGeminiTts,
+                    onSelectAssistantEngineMode = onSelectAssistantEngineMode,
+                    onToggleAiSmartReplies = onToggleAiSmartReplies,
                     onPreviewVoice = onPreviewVoice,
                 )
 
@@ -749,45 +915,63 @@ fun SenderDashboardScreen(
             }
         }
 
-        // OLED Dash Blackout Overlay
+        // True Zero-Pixel AMOLED Dash Blackout Overlay (100% #000000 after 3s fade-out)
         AnimatedVisibility(
             visible = blackoutActive,
             enter = fadeIn(),
             exit = fadeOut(),
         ) {
+            var hintTrigger by remember { mutableStateOf(0) }
+            var showBlackoutHint by remember { mutableStateOf(true) }
+
+            LaunchedEffect(blackoutActive, hintTrigger) {
+                if (blackoutActive) {
+                    showBlackoutHint = true
+                    kotlinx.coroutines.delay(2_800L)
+                    showBlackoutHint = false
+                }
+            }
+
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(Color.Black)
                     .pointerInput(Unit) {
                         detectTapGestures(
+                            onTap = { hintTrigger++ },
                             onDoubleTap = { onBlackoutChange(false) },
                         )
                     },
                 contentAlignment = Alignment.Center,
             ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier.padding(32.dp),
+                AnimatedVisibility(
+                    visible = showBlackoutHint,
+                    enter = fadeIn(),
+                    exit = fadeOut(),
                 ) {
-                    Icon(
-                        imageVector = CompanionIcons.DarkMode,
-                        contentDescription = null,
-                        tint = Color.White.copy(alpha = 0.22f),
-                        modifier = Modifier.size(30.dp),
-                    )
-                    Spacer(Modifier.height(14.dp))
-                    Text(
-                        text = "Dash Blackout Active",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = Color.White.copy(alpha = 0.30f),
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        text = "Double-tap anywhere to wake screen",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = Color.White.copy(alpha = 0.20f),
-                    )
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier.padding(32.dp),
+                    ) {
+                        Icon(
+                            imageVector = CompanionIcons.DarkMode,
+                            contentDescription = null,
+                            tint = Color.White.copy(alpha = 0.22f),
+                            modifier = Modifier.size(30.dp),
+                        )
+                        Spacer(Modifier.height(14.dp))
+                        Text(
+                            text = "OLED Blackout Active",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = Color.White.copy(alpha = 0.30f),
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = "Double-tap anywhere to wake screen",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = Color.White.copy(alpha = 0.20f),
+                        )
+                    }
                 }
             }
         }
@@ -1006,10 +1190,15 @@ private fun GlassVoiceApiKeyCard(
     savedApiKey: String,
     selectedVoiceName: String,
     useGeminiTts: Boolean,
+    assistantEngineMode: AssistantEngineMode,
+    aiSmartRepliesEnabled: Boolean,
+    accessibilityEnabled: Boolean,
     onSaveKey: (String) -> Unit,
     onTestKey: (String, (Boolean, String) -> Unit) -> Unit,
     onSelectVoice: (String) -> Unit,
     onToggleUseGeminiTts: (Boolean) -> Unit,
+    onSelectAssistantEngineMode: (AssistantEngineMode) -> Unit,
+    onToggleAiSmartReplies: (Boolean) -> Unit,
     onPreviewVoice: (apiKey: String, voiceName: String, useGeminiTts: Boolean, onDone: () -> Unit) -> Unit,
 ) {
     var draftKey by rememberSaveable(savedApiKey) { mutableStateOf(savedApiKey) }
@@ -1057,15 +1246,15 @@ private fun GlassVoiceApiKeyCard(
                 ) {
                     Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
                         Text(
-                            text = "Gemini Flash Voice",
+                            text = "Gemini Voice, Replies & Readout",
                             style = MaterialTheme.typography.titleMedium,
                             color = CompanionColors.TextPrimary,
                         )
                         Text(
                             text = if (hasSavedKey) {
-                                "Active · auto-selects top free Flash (3.6 Flash → 3.5 Flash-Lite)"
+                                "Active · powers Voice Replies, AI Quick Replies & Message Listen TTS"
                             } else {
-                                "Paste a free Gemini API key (aistudio.google.com) for Car Mic voice"
+                                "Paste a free Gemini API key (aistudio.google.com) for Voice Replies & AI Quick Replies"
                             },
                             style = MaterialTheme.typography.bodyMedium,
                             color = CompanionColors.TextSecondary,
@@ -1192,6 +1381,92 @@ private fun GlassVoiceApiKeyCard(
 
                 HorizontalDivider(color = CompanionColors.Hairline)
 
+                // Assistant Mode selector (Native Gemini / Glass AI Fallback)
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "VOICE ASSISTANT ENGINE",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = CompanionColors.TextTertiary,
+                    )
+                    AssistantEngineMode.entries.forEach { mode ->
+                        val selected = assistantEngineMode == mode
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (selected) CompanionColors.AccentSoft else CompanionColors.CardElevated,
+                            border = BorderStroke(
+                                1.dp,
+                                if (selected) CompanionColors.Accent else CompanionColors.Hairline,
+                            ),
+                            onClick = { onSelectAssistantEngineMode(mode) },
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = mode.title,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = if (selected) CompanionColors.Accent else CompanionColors.TextPrimary,
+                                )
+                                Text(
+                                    text = mode.subtitle,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = CompanionColors.TextSecondary,
+                                )
+                            }
+                        }
+                    }
+                    if (!accessibilityEnabled && assistantEngineMode == AssistantEngineMode.NATIVE_GEMINI) {
+                        Text(
+                            text = "Tip: Enable Glass Accessibility below so Native Gemini can auto-tap Maps' in-app Gemini button while navigating (Phone Gemini still works via Shizuku either way).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = CompanionColors.Caution,
+                        )
+                    }
+                }
+
+                HorizontalDivider(color = CompanionColors.Hairline)
+
+                // AI Contextual Quick Replies Toggle
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onToggleAiSmartReplies(!aiSmartRepliesEnabled) }
+                        .padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text(
+                            text = "AI Contextual Quick Replies",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = CompanionColors.TextPrimary,
+                        )
+                        Text(
+                            text = if (aiSmartRepliesEnabled) {
+                                "Generates smart 1-tap reply chips from the full message conversation"
+                            } else {
+                                "Using standard Android / driving preset reply chips"
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = CompanionColors.TextSecondary,
+                        )
+                    }
+                    Switch(
+                        checked = aiSmartRepliesEnabled,
+                        onCheckedChange = onToggleAiSmartReplies,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color(0xFF031521),
+                            checkedTrackColor = CompanionColors.Accent,
+                            uncheckedThumbColor = CompanionColors.TextSecondary,
+                            uncheckedTrackColor = CompanionColors.CardElevated,
+                        ),
+                    )
+                }
+
+                HorizontalDivider(color = CompanionColors.Hairline)
+
                 // Unified Natural Voice TTS Toggle (Assistant + Listen + Reply Readback)
                 Row(
                     modifier = Modifier
@@ -1209,7 +1484,7 @@ private fun GlassVoiceApiKeyCard(
                         )
                         Text(
                             text = if (useGeminiTts) {
-                                "3.8 Flash TTS for Assistant, Listen & Reply Readback · Neural fallback offline"
+                                "Gemini 3.8 Flash TTS for Assistant, Listen & Reply Readback · Neural fallback offline"
                             } else {
                                 "Using on-device Neural TTS (fast & offline)"
                             },

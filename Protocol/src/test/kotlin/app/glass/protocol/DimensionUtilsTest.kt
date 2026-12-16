@@ -138,4 +138,66 @@ class DimensionUtilsTest {
         assertTrue(withPip.hasPip)
         assertEquals(bl, withPip.pipRect)
     }
+
+    @Test
+    fun supersamplesVirtualDisplayToPhoneNativeDpiWhilePreservingLogicalDp() {
+        // Subaru 768×738 Side-by-Side 50/50 on a 480 dpi OnePlus Open phone
+        val base = DimensionUtils.computeSplitLayoutSpec(
+            canvasWidth = 768,
+            canvasHeight = 738,
+            layoutMode = CarLayoutMode.SPLIT_50_50,
+            fullDpi = 220,
+            hostDensityDpi = 0,
+        )
+        val supersampled = DimensionUtils.computeSplitLayoutSpec(
+            canvasWidth = 768,
+            canvasHeight = 738,
+            layoutMode = CarLayoutMode.SPLIT_50_50,
+            fullDpi = 220,
+            hostDensityDpi = 480,
+        )
+        // H.264 canvas card geometry stays identical
+        assertEquals(base.primaryRect, supersampled.primaryRect)
+        assertEquals(base.secondaryRect, supersampled.secondaryRect)
+        // VirtualDisplay matches host phone DPI exactly (eliminating React Native font blowup!)
+        assertEquals(480, supersampled.primaryDpi)
+        assertEquals(480, supersampled.secondaryDpi)
+        assertEquals(0, supersampled.primaryDisplayWidth % 2)
+        assertEquals(0, supersampled.primaryDisplayHeight % 2)
+
+        // Logical dp width matches within 2 dp
+        val baseDpW = base.primaryRect.width * 160f / base.primaryDpi
+        val superDpW = supersampled.primaryDisplayWidth * 160f / supersampled.primaryDpi
+        assertTrue("Logical dp drifted: $baseDpW vs $superDpW", kotlin.math.abs(baseDpW - superDpW) < 2.0f)
+
+        // Pixel Tablet portrait 768×1200 Stacked 50/50 with per-slot sw600dp for YouTube Music
+        val stackedTablet = DimensionUtils.computeSplitLayoutSpec(
+            canvasWidth = 768,
+            canvasHeight = 1200,
+            layoutMode = CarLayoutMode.STACK_50_50,
+            fullDpi = 220,
+            hostDensityDpi = 480,
+            secondaryMinSmallestWidthDp = 608,
+        )
+        val secMinDpTablet = minOf(stackedTablet.secondaryDisplayWidth, stackedTablet.secondaryDisplayHeight) *
+            160f / stackedTablet.secondaryDpi
+        assertTrue("Expected Pixel Tablet YTM pane sw >= 600dp, got $secMinDpTablet", secMinDpTablet >= 600f)
+        // Primary Maps pane stays larger (normal automotive DPI, NOT shrunk!)
+        val priMinDpTablet = minOf(stackedTablet.primaryDisplayWidth, stackedTablet.primaryDisplayHeight) *
+            160f / stackedTablet.primaryDpi
+        assertTrue("Expected Primary Maps pane to keep normal driving scale (< 560dp), got $priMinDpTablet", priMinDpTablet < 560f)
+
+        // Subaru 768×738 Stacked 50/50 with per-slot sw600dp for YouTube Music
+        val stackedSubaru = DimensionUtils.computeSplitLayoutSpec(
+            canvasWidth = 768,
+            canvasHeight = 738,
+            layoutMode = CarLayoutMode.STACK_50_50,
+            fullDpi = 220,
+            hostDensityDpi = 480,
+            secondaryMinSmallestWidthDp = 608,
+        )
+        val secMinDpSubaru = minOf(stackedSubaru.secondaryDisplayWidth, stackedSubaru.secondaryDisplayHeight) *
+            160f / stackedSubaru.secondaryDpi
+        assertTrue("Expected Subaru YTM pane sw >= 600dp, got $secMinDpSubaru", secMinDpSubaru >= 600f)
+    }
 }

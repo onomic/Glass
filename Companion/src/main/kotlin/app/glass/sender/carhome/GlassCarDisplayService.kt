@@ -6,8 +6,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.hardware.display.DisplayManager
@@ -34,8 +36,10 @@ import app.glass.sender.GlassSenderApplication
 import app.glass.sender.MainActivity
 import app.glass.sender.R
 import app.glass.sender.data.DisplayMode
+import app.glass.sender.media.GlassNotificationListenerService
 import app.glass.sender.shizuku.IGlassShellService
 import app.glass.sender.touch.CarDisplayInputInjector
+import app.glass.sender.video.DisplayGeometryHelper
 import app.glass.sender.video.H264ScreenEncoder
 import app.glass.sender.video.MirrorSessionController
 import app.glass.sender.video.SplitScreenGlCompositor
@@ -121,6 +125,23 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
     private var wakeLock: PowerManager.WakeLock? = null
     private var screenDimWakeLock: PowerManager.WakeLock? = null
     private var reconfigureJob: Job? = null
+    private var screenOnReceiverRegistered = false
+
+    // OnePlus / OxygenOS backlight failsafe: if the user presses the physical Power button while
+    // the OLED panel was powered off via SurfaceControl, ensure POWER_MODE_NORMAL + backlight wake.
+    private val screenOnReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != Intent.ACTION_SCREEN_ON) return
+            val svc = shellService ?: return
+            serviceScope.launch(Dispatchers.IO) {
+                val wasForcedOff = runCatching { svc.isPhysicalDisplayOff() }.getOrDefault(false)
+                if (wasForcedOff) {
+                    runCatching { svc.setPhysicalDisplayPower(true) }
+                    hostManager.onPhysicalScreenWokenExternally()
+                }
+            }
+        }
+    }
 
     private val inputInjector by lazy {
         CarDisplayInputInjector(
@@ -136,6 +157,15 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
     override fun onCreate() {
         super.onCreate()
         ensureNotificationChannel()
+        runCatching {
+            ContextCompat.registerReceiver(
+                this,
+                screenOnReceiver,
+                IntentFilter(Intent.ACTION_SCREEN_ON),
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+            screenOnReceiverRegistered = true
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -191,6 +221,10 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        if (screenOnReceiverRegistered) {
+            runCatching { unregisterReceiver(screenOnReceiver) }
+            screenOnReceiverRegistered = false
+        }
         serviceScope.cancel()
         tearDownLocked()
         super.onDestroy()
@@ -225,6 +259,8 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
                 val tmp = primarySlot
                 primarySlot = secondarySlot
                 secondarySlot = tmp
+                val cfg = currentConfig ?: hostManager.currentSessionConfig()
+                currentSpec = computeSpec(cfg, currentLayoutConfig, currentFullDpi)
                 applyLayoutInPlaceLocked()
             }
         }
@@ -373,8 +409,18 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
 
                 inputInjector.setActivePane(visualPane)
 
+                val incomingPkg = if (isCarHomeTarget) "" else packageName
+                val prevSlotPkg = slotPackages[targetSlot]
+                slotPackages[targetSlot] = incomingPkg
+                if (currentSpec.isVerticalSplit &&
+                    (prevSlotPkg in TABLET_STACKED_MEDIA_PACKAGES) != (incomingPkg in TABLET_STACKED_MEDIA_PACKAGES)
+                ) {
+                    val cfg = currentConfig ?: hostManager.currentSessionConfig()
+                    currentSpec = computeSpec(cfg, currentLayoutConfig, currentFullDpi)
+                    applyLayoutInPlaceLocked()
+                }
+
                 if (isCarHomeTarget) {
-                    slotPackages[targetSlot] = ""
                     runCatching {
                         svc.launchActivityOnDisplay(
                             this@GlassCarDisplayService.packageName,
@@ -383,20 +429,33 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
                             true,
                         )
                     }
+                } else if (packageName == MAPS_PACKAGE) {
+                    launchMapsSmartOnSlotLocked(
+                        svc = svc,
+                        slot = targetSlot,
+                        displayId = displayId,
+                        allowFreeDrive = hostManager.preferences.settings.value.mapsFreeDriveDefault,
+                    )
                 } else {
-                    val component = hostManager.mediaDockBridge.resolveLaunchActivity(packageName)
-                    if (component != null) {
-                        slotPackages[targetSlot] = component.packageName
-                        runCatching {
-                            svc.launchActivityOnDisplay(
-                                component.packageName,
-                                component.className,
-                                displayId,
-                                false,
-                            )
+                    val launchedMediaSession = hostManager.mediaDockBridge.tryLaunchActiveSessionOnDisplay(
+                        packageName = packageName,
+                        displayId = displayId,
+                    )
+                    if (!launchedMediaSession) {
+                        val component = hostManager.mediaDockBridge.resolveLaunchActivity(packageName)
+                        if (component != null) {
+                            slotPackages[targetSlot] = component.packageName
+                            runCatching {
+                                svc.launchActivityOnDisplay(
+                                    component.packageName,
+                                    component.className,
+                                    displayId,
+                                    false,
+                                )
+                            }
+                        } else {
+                            Log.w(TAG, "No launcher component found for package $packageName")
                         }
-                    } else {
-                        Log.w(TAG, "No launcher component found for package $packageName")
                     }
                 }
                 compositor?.triggerRedraw()
@@ -409,6 +468,10 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
     override fun applyCarDisplayDpi(dpi: Int) {
         if (dpi == currentFullDpi) return
         currentFullDpi = dpi
+        scheduleUpdate()
+    }
+
+    override fun refreshLayout() {
         scheduleUpdate()
     }
 
@@ -432,6 +495,16 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
 
     override fun onClientDisconnected() {
         inputInjector.cancelAllPointers()
+        // Automatically wake the physical phone screen the moment the car head unit disconnects!
+        val svc = shellService
+        if (svc != null) {
+            serviceScope.launch(Dispatchers.IO) {
+                if (runCatching { svc.isPhysicalDisplayOff() }.getOrDefault(false)) {
+                    runCatching { svc.setPhysicalDisplayPower(true) }
+                    hostManager.onPhysicalScreenWokenExternally()
+                }
+            }
+        }
     }
 
     override fun launchAppOnCarDisplay(packageName: String, className: String, targetDisplayId: Int): Boolean {
@@ -444,7 +517,26 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
         val isCarHome = className == GlassCarHomeActivity::class.java.name
         val slot = slotForDisplayId(id)
         if (slot in 0 until SLOT_COUNT) {
-            slotPackages[slot] = if (isCarHome) "" else packageName
+            val incomingPkg = if (isCarHome) "" else packageName
+            val prevSlotPkg = slotPackages[slot]
+            slotPackages[slot] = incomingPkg
+            if (currentSpec.isVerticalSplit &&
+                (prevSlotPkg in TABLET_STACKED_MEDIA_PACKAGES) != (incomingPkg in TABLET_STACKED_MEDIA_PACKAGES)
+            ) {
+                scheduleUpdate()
+            }
+        }
+        if (!isCarHome && packageName == MAPS_PACKAGE && slot in 0 until SLOT_COUNT) {
+            val ok = launchMapsSmartOnSlotLocked(
+                svc = svc,
+                slot = slot,
+                displayId = id,
+                allowFreeDrive = hostManager.preferences.settings.value.mapsFreeDriveDefault,
+            )
+            if (ok) {
+                hostManager.onCarDisplayVisibilityChanged()
+            }
+            return ok
         }
         val ok = runCatching {
             svc.launchActivityOnDisplay(packageName, className, id, isCarHome)
@@ -457,9 +549,15 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
 
     override fun primaryCarDisplayId(): Int = slotDisplayIds[primarySlot]
 
-    override fun isPackageVisibleOnCarDisplay(packageName: String): Boolean {
-        if (packageName.isBlank()) return false
-        val svc = shellService ?: return false
+    override fun activeCarDisplayId(): Int {
+        val activePane = if (currentSpec.isSplit) inputInjector.activeVisualPane else VisualPane.PRIMARY
+        val id = resolveDisplayIdForVisualPane(activePane)
+        return if (id > 0) id else slotDisplayIds[primarySlot]
+    }
+
+    override fun findVisiblePackageDisplayId(packageName: String): Int {
+        if (packageName.isBlank()) return -1
+        val svc = shellService ?: return -1
         val visibleSlots = buildList {
             add(primarySlot)
             if (currentSpec.isSplit) add(secondarySlot)
@@ -469,10 +567,13 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
             val id = slotDisplayIds[slot]
             if (id <= 0) continue
             val top = runCatching { svc.getTopPackageOnDisplay(id) }.getOrDefault("")
-            if (top == packageName) return true
+            if (top == packageName) return id
         }
-        return false
+        return -1
     }
+
+    override fun isPackageVisibleOnCarDisplay(packageName: String): Boolean =
+        findVisiblePackageDisplayId(packageName) > 0
 
     override fun stopMirroring() {
         serviceScope.launch { stopAndFinish() }
@@ -496,6 +597,42 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
             if (i != primarySlot && i != secondarySlot && i != pipSlot) return i
         }
         return -1
+    }
+
+    private fun launchMapsSmartOnSlotLocked(
+        svc: IGlassShellService,
+        slot: Int,
+        displayId: Int,
+        allowFreeDrive: Boolean,
+    ): Boolean {
+        val component = hostManager.mediaDockBridge.resolveLaunchActivity(MAPS_PACKAGE) ?: return false
+        val navState = GlassNotificationListenerService.rawNavigationState.value
+        val hasActiveMapsRoute = navState.active && navState.packageName == MAPS_PACKAGE
+        val alreadyTopHere = runCatching { svc.getTopPackageOnDisplay(displayId) == MAPS_PACKAGE }
+            .getOrDefault(false)
+
+        slotPackages[slot] = MAPS_PACKAGE
+
+        // Launch Free-Drive ONLY when enabled AND no turn-by-turn route is active AND Maps isn't already focused here
+        // (protects active routes and prevents wiping out a destination search the driver is typing!).
+        if (allowFreeDrive && !hasActiveMapsRoute && !alreadyTopHere) {
+            val freeDriveOk = runCatching {
+                svc.launchUriOnDisplay(MAPS_FREE_DRIVE_URI, MAPS_PACKAGE, displayId)
+            }.getOrDefault(false)
+            if (freeDriveOk) {
+                Log.i(TAG, "Launched Google Maps in Free-Drive mode on display $displayId")
+                return true
+            }
+        }
+
+        val ok = runCatching {
+            svc.launchActivityOnDisplay(component.packageName, component.className, displayId, false)
+        }.getOrDefault(false)
+        Log.i(
+            TAG,
+            "Launched Google Maps standard on display $displayId (freeDrive=$allowFreeDrive, activeRoute=$hasActiveMapsRoute, ok=$ok)",
+        )
+        return ok
     }
 
     private fun resolveLivePackageOnSlot(svc: IGlassShellService, slot: Int): String {
@@ -709,13 +846,12 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
             val surfaces = glComp.start()
             compositor = glComp
 
-            // Create Primary VirtualDisplay
-            val pRect = spec.primaryRect
+            // Create Primary VirtualDisplay (supersampled to Phone Native DPI to eliminate React Native font clipping!)
             val id0 = svc.createSlotDisplay(
                 primarySlot,
                 "GlassCarSlot$primarySlot",
-                pRect.width,
-                pRect.height,
+                spec.primaryDisplayWidth,
+                spec.primaryDisplayHeight,
                 spec.primaryDpi,
                 surfaces[primarySlot],
             )
@@ -730,8 +866,8 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
                 val id1 = svc.createSlotDisplay(
                     secondarySlot,
                     "GlassCarSlot$secondarySlot",
-                    sRect.width,
-                    sRect.height,
+                    spec.secondaryDisplayWidth,
+                    spec.secondaryDisplayHeight,
                     spec.secondaryDpi,
                     surfaces[secondarySlot],
                 )
@@ -746,7 +882,22 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
             hostManager.onCarDisplayVisibilityChanged()
 
             delay(120L)
-            svc.launchActivityOnDisplay(packageName, GlassCarHomeActivity::class.java.name, id0, true)
+            val startSettings = hostManager.preferences.settings.value
+            val autoMapsLaunched = if (startSettings.autoOpenMapsOnStart) {
+                // Launch Google Maps directly on Primary (Left/Top) without racing GlassCarHomeActivity
+                // 90 ms beforehand (which can steal focus or stall Maps' cold-start UI).
+                launchMapsSmartOnSlotLocked(
+                    svc = svc,
+                    slot = primarySlot,
+                    displayId = id0,
+                    allowFreeDrive = startSettings.mapsFreeDriveDefault,
+                )
+            } else {
+                false
+            }
+            if (!autoMapsLaunched) {
+                svc.launchActivityOnDisplay(packageName, GlassCarHomeActivity::class.java.name, id0, true)
+            }
             if (spec.isSplit && slotDisplayIds[secondarySlot] > 0) {
                 delay(80L)
                 svc.launchActivityOnDisplay(
@@ -757,6 +908,7 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
                 )
             }
             glComp.triggerRedraw()
+            hostManager.onCarDisplayVisibilityChanged()
 
             Log.i(
                 TAG,
@@ -853,8 +1005,8 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
             svc = svc,
             comp = comp,
             slot = primarySlot,
-            width = spec.primaryRect.width,
-            height = spec.primaryRect.height,
+            width = spec.primaryDisplayWidth,
+            height = spec.primaryDisplayHeight,
             dpi = spec.primaryDpi,
             launchCarHomeIfNew = true,
         )
@@ -865,8 +1017,8 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
                 svc = svc,
                 comp = comp,
                 slot = secondarySlot,
-                width = sRect.width,
-                height = sRect.height,
+                width = spec.secondaryDisplayWidth,
+                height = spec.secondaryDisplayHeight,
                 dpi = spec.secondaryDpi,
                 launchCarHomeIfNew = true,
             )
@@ -881,9 +1033,9 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
                 svc = svc,
                 comp = comp,
                 slot = pipSlot,
-                width = GlassConstants.PIP_DISPLAY_WIDTH,
-                height = GlassConstants.PIP_DISPLAY_HEIGHT,
-                dpi = GlassConstants.PIP_DISPLAY_DPI,
+                width = spec.pipDisplayWidth,
+                height = spec.pipDisplayHeight,
+                dpi = spec.pipDisplayDpi,
                 launchCarHomeIfNew = false,
             )
         }
@@ -963,12 +1115,27 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
         layoutCfg: ControlPacket.LayoutConfig,
         fullDpi: Int,
     ): SplitLayoutSpec {
+        val hostDpi = runCatching {
+            DisplayGeometryHelper.queryDefaultDisplay(this).densityDpi
+        }.getOrDefault(0)
         val canvas = DimensionUtils.computeCarDisplaySize(
             maxWidth = sessionCfg.maxWidth,
             maxHeight = sessionCfg.maxHeight,
             viewportWidth = layoutCfg.viewportWidth,
             viewportHeight = layoutCfg.viewportHeight,
         )
+        val ytmTabletMode = layoutCfg.layoutMode.isVerticalSplit &&
+            hostManager.preferences.settings.value.ytmTabletStackedLayout
+        val primaryMinSw = if (ytmTabletMode && slotPackages[primarySlot] in TABLET_STACKED_MEDIA_PACKAGES) {
+            TABLET_STACKED_MIN_SW_DP
+        } else {
+            0
+        }
+        val secondaryMinSw = if (ytmTabletMode && slotPackages[secondarySlot] in TABLET_STACKED_MEDIA_PACKAGES) {
+            TABLET_STACKED_MIN_SW_DP
+        } else {
+            0
+        }
         return DimensionUtils.computeSplitLayoutSpec(
             canvasWidth = canvas.width,
             canvasHeight = canvas.height,
@@ -976,6 +1143,9 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
             fullDpi = fullDpi,
             pipActive = pipSlot in 0 until SLOT_COUNT,
             pipCorner = pipCorner,
+            hostDensityDpi = hostDpi,
+            primaryMinSmallestWidthDp = primaryMinSw,
+            secondaryMinSmallestWidthDp = secondaryMinSw,
         )
     }
 
@@ -1005,6 +1175,8 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
         }
         pipSlot = -1
         hostManager.stopCarAudio()
+        runCatching { svc?.setPhysicalDisplayPower(true) }
+        hostManager.onPhysicalScreenWokenExternally()
         runCatching { svc?.setNavigationRoutingGuard(false) }
         runCatching { svc?.setForceResizableActivities(false) }
         runCatching { svc?.setPipSuppressedForPackages(SYSTEM_PIP_GUARD_PACKAGES.toTypedArray(), false) }
@@ -1109,6 +1281,13 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
         private const val NOTIFICATION_ID = 5272
         private const val SLOT_COUNT = 3
         private const val MAX_WAKELOCK_MS = 6L * 60L * 60L * 1000L
+
+        private const val MAPS_PACKAGE = "com.google.android.apps.maps"
+        private const val MAPS_FREE_DRIVE_URI = "google.navigation:/?free=1&mode=d&entry=fnls"
+        private const val TABLET_STACKED_MIN_SW_DP = 608
+        private val TABLET_STACKED_MEDIA_PACKAGES = setOf(
+            "com.google.android.apps.youtube.music",
+        )
 
         const val ACTION_START = "app.glass.sender.action.START_CAR_DISPLAY"
         const val ACTION_STOP = "app.glass.sender.action.STOP_CAR_DISPLAY"

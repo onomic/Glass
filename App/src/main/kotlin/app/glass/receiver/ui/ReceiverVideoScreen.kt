@@ -105,6 +105,7 @@ fun ReceiverVideoScreen(
     wifiBandLabel: String,
     showStatsHud: Boolean,
     taskbarPosition: TaskbarPosition,
+    immersiveMode: Boolean = false,
     carLayoutMode: CarLayoutMode,
     mediaState: ControlPacket.MediaState,
     assistantState: ControlPacket.AssistantState,
@@ -229,6 +230,7 @@ fun ReceiverVideoScreen(
         }
         CarOsTaskbar(
             position = taskbarPosition,
+            immersiveMode = immersiveMode,
             carLayoutMode = carLayoutMode,
             mediaState = mediaState,
             assistantState = assistantState,
@@ -291,6 +293,7 @@ private fun VideoCanvasContainer(
     wifiBandLabel: String,
     showStatsHud: Boolean,
     taskbarPosition: TaskbarPosition,
+    immersiveMode: Boolean = false,
     carLayoutMode: CarLayoutMode,
     mediaIsPlaying: Boolean,
     assistantState: ControlPacket.AssistantState,

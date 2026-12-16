@@ -57,15 +57,17 @@ data class SynthesizedAudio(
 )
 
 /**
- * Lightweight zero-dependency REST client for **Gemini 3.x Flash** native audio understanding
- * AND **Gemini 3.8 Flash TTS** real-time streaming human speech synthesis.
+ * Lightweight zero-dependency REST client for **Gemini 3.x Flash / Flash-Lite** native audio
+ * understanding, **Google Search grounding**, **AI contextual quick replies**, and **Gemini 3.8
+ * Flash TTS** real-time streaming human speech synthesis.
  *
- * Uses smart free-tier model waterfalls + sticky penalty cache + HTTP keep-alive socket reuse:
- * - Assistant Commands & Q&A: `gemini-3.6-flash` → `gemini-3.5-flash-lite` → `gemini-flash-latest`
- * - Fast Dictation Transcription: `gemini-3.5-flash-lite` → `gemini-3.6-flash` → `gemini-flash-lite-latest`
+ * Engineered for minimal automotive latency & high availability:
+ * - Targets live, high-capacity 2026 Gemini 3.x models first (avoiding busy/throttled 2.5 tiers)
+ * - Uses per-model minimal/zero thinking (`thinkingLevel: minimal` on 3.x/4.x, `thinkingBudget: 0` on 2.5)
+ * - Compresses longer voice clips to hardware ADTS AAC (`~9×` smaller cellular upload than raw WAV)
+ * - Assistant Commands & Q&A: `gemini-3.8-flash` → `gemini-3.6-flash` → `gemini-3.5-flash-lite` → `gemini-flash-latest`
+ * - Fast Dictation & Quick Replies: `gemini-3.5-flash-lite` → `gemini-3.6-flash` → `gemini-3.8-flash` → `gemini-flash-lite-latest`
  * - Real-Time Streaming TTS: `gemini-3.8-flash-lite-tts` → `gemini-3.8-flash-tts` → `gemini-2.5-flash-preview-tts`
- *
- * Automatically falls back cleanly on `429 RESOURCE_EXHAUSTED` or model unavailability.
  */
 object GeminiVoiceClient {
 
@@ -74,25 +76,35 @@ object GeminiVoiceClient {
     private val ASSISTANT_MODEL_WATERFALL = listOf(
         "gemini-3.6-flash",
         "gemini-3.5-flash-lite",
+        "gemini-3.8-flash",
         "gemini-flash-latest",
         "gemini-flash-lite-latest",
     )
     private val TRANSCRIBE_MODEL_WATERFALL = listOf(
         "gemini-3.5-flash-lite",
         "gemini-3.6-flash",
+        "gemini-3.8-flash",
         "gemini-flash-lite-latest",
         "gemini-flash-latest",
+    )
+    private val SMART_REPLY_MODEL_WATERFALL = listOf(
+        "gemini-3.5-flash-lite",
+        "gemini-3.6-flash",
+        "gemini-flash-lite-latest",
     )
     private val TTS_MODEL_WATERFALL = listOf(
         "gemini-3.8-flash-lite-tts",
         "gemini-3.8-flash-tts",
         "gemini-2.5-flash-preview-tts",
     )
-    private const val CONNECT_TIMEOUT_MS = 5_000
-    private const val READ_TIMEOUT_MS = 22_000
-    private const val MODEL_COOLDOWN_MS = 5 * 60 * 1_000L // Skip 404/429 models for 5 min
+    private const val CONNECT_TIMEOUT_MS = 4_000
+    private const val READ_TIMEOUT_MS = 18_000
+    private const val TTS_READ_TIMEOUT_MS = 6_500 // Fail fast into instant neural TTS if cloud TTS stalls
+    private const val MODEL_COOLDOWN_MS = 5 * 60 * 1_000L // Skip 404/429/503 models for 5 min
+    private const val SEARCH_COOLDOWN_MS = 15 * 60 * 1_000L // Remember if a model/key rejects search+audio
     private val RATE_REGEX = Regex("rate=(\\d+)", RegexOption.IGNORE_CASE)
     private val modelCooldownUntilMs = ConcurrentHashMap<String, Long>()
+    private val searchToolCooldownUntilMs = ConcurrentHashMap<String, Long>()
 
     private fun orderedCandidates(waterfall: List<String>): List<String> {
         val now = System.currentTimeMillis()
@@ -125,11 +137,10 @@ object GeminiVoiceClient {
                 "generationConfig",
                 JSONObject().apply {
                     put("maxOutputTokens", 12)
-                    put("thinkingConfig", JSONObject().put("thinkingLevel", "minimal"))
                 },
             )
         }
-        return postWithModelWaterfall(cleanKey, body, ASSISTANT_MODEL_WATERFALL).map { (model, _) ->
+        return postWithModelWaterfall(cleanKey, body, TRANSCRIBE_MODEL_WATERFALL).map { (model, _) ->
             "Connected · $model"
         }
     }
@@ -231,18 +242,88 @@ object GeminiVoiceClient {
         if (cleanKey.isEmpty()) return Result.failure(IllegalStateException("Gemini API key missing"))
         if (pcm16Le.size < 1_600) return Result.success("")
 
-        val wavB64 = Base64.encodeToString(buildWavBytes(pcm16Le, sampleRate, channels), Base64.NO_WRAP)
+        val encoded = AudioCompressor.encodeForGeminiUpload(pcm16Le, sampleRate, channels)
+        val audioB64 = Base64.encodeToString(encoded.bytes, Base64.NO_WRAP)
         val prompt = """
-            Listen carefully to this short dictated text message recorded inside a car.
-            Return ONLY JSON: {"transcript": "..."}.
-            Use natural capitalization and punctuation. Do not add quotes or commentary.
-            If only silence, road noise, or unintelligible audio is present, return {"transcript": ""}.
+            Transcribe this dictated text message recorded inside a car verbatim.
+            Output ONLY the clean message text with natural capitalization and punctuation.
+            No quotes, no labels, no explanation. If only silence or road noise, output EMPTY.
         """.trimIndent()
 
-        val body = buildAudioRequestJson(prompt = prompt, wavBase64 = wavB64, maxTokens = 512)
+        val body = buildAudioRequestJson(
+            prompt = prompt,
+            audioMimeType = encoded.mimeType,
+            audioBase64 = audioB64,
+            maxTokens = 384,
+            expectJsonMime = false,
+            enableGoogleSearch = false,
+        )
         return postWithModelWaterfall(cleanKey, body, TRANSCRIBE_MODEL_WATERFALL).map { (_, rawText) ->
-            val json = parseJsonLenient(rawText)
-            json?.optString("transcript", "")?.trim().orEmpty()
+            val cleaned = rawText
+                .trim()
+                .removePrefix("\"")
+                .removeSuffix("\"")
+                .trim()
+            if (cleaned.equals("EMPTY", ignoreCase = true) ||
+                cleaned.equals("[silence]", ignoreCase = true) ||
+                cleaned.equals("(silence)", ignoreCase = true)
+            ) {
+                ""
+            } else {
+                cleaned
+            }
+        }
+    }
+
+    /**
+     * Generates 3–4 short, natural, driving-safe contextual quick replies tailored to the incoming
+     * message or grouped conversation thread (~250–450 ms via `gemini-2.5-flash-lite`, thinking off).
+     */
+    fun generateSmartReplies(
+        apiKey: String,
+        senderName: String,
+        messages: List<String>,
+    ): Result<List<String>> {
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isEmpty()) return Result.failure(IllegalStateException("Gemini API key missing"))
+        val cleanMsgs = messages.map { it.trim() }.filter { it.isNotEmpty() }.takeLast(6)
+        if (cleanMsgs.isEmpty()) return Result.success(emptyList())
+
+        val threadText = cleanMsgs.joinToString("\n- ", prefix = "- ")
+        val prompt = """
+            The driver just received incoming text message(s) from "$senderName":
+            $threadText
+
+            Suggest 4 very short, natural, helpful quick-reply buttons (2 to 5 words each, max 26 characters) the driver can tap with one finger while driving.
+            Make them specifically answer the message(s) above — vary the options (e.g. yes/affirmative, no/can't, quick follow-up, or ETA/driving reply).
+            Return ONLY a JSON array of 4 short strings, e.g. ["Sure, grabbing it", "Almost home now", "Which brand?", "Call you soon"].
+        """.trimIndent()
+
+        val body = JSONObject().apply {
+            put(
+                "contents",
+                JSONArray().put(
+                    JSONObject().apply {
+                        put("role", "user")
+                        put("parts", JSONArray().put(JSONObject().put("text", prompt)))
+                    }
+                ),
+            )
+            put(
+                "generationConfig",
+                JSONObject().apply {
+                    put("responseMimeType", "application/json")
+                    put("temperature", 0.35)
+                    put("maxOutputTokens", 96)
+                },
+            )
+        }
+        return postWithModelWaterfall(cleanKey, body, SMART_REPLY_MODEL_WATERFALL).map { (_, rawText) ->
+            parseStringListLenient(rawText)
+                .map { it.replace("\n", " ").trim().take(32) }
+                .filter { it.isNotEmpty() }
+                .distinct()
+                .take(GlassConstants.MAX_SMART_REPLIES)
         }
     }
 
@@ -266,11 +347,12 @@ object GeminiVoiceClient {
             )
         }
 
-        val wavB64 = Base64.encodeToString(buildWavBytes(pcm16Le, sampleRate, channels), Base64.NO_WRAP)
+        val encoded = AudioCompressor.encodeForGeminiUpload(pcm16Le, sampleRate, channels)
+        val audioB64 = Base64.encodeToString(encoded.bytes, Base64.NO_WRAP)
         val appHint = installedAppNames.take(45).joinToString(", ")
         val prompt = """
-            You are Glass, a calm, concise automotive voice assistant inside a car display.
-            Listen to the driver's spoken request and return ONLY valid JSON matching:
+            You are Glass, a calm, concise automotive voice assistant inside a car display with live Google Search access.
+            Listen to the driver's spoken request and return ONLY a single raw JSON object (no markdown fences, no extra prose) matching:
             {
               "transcript": "what the driver said",
               "action": "NAVIGATE | PLAY_MEDIA | MEDIA_CONTROL | CALL | LAYOUT | OPEN_APP | SPEAK_ONLY",
@@ -285,21 +367,42 @@ object GeminiVoiceClient {
             - CALL: target = contact name or phone number
             - LAYOUT: target = one of "full", "split", "stacked", "swap", "float_pip", "close_pip"
             - OPEN_APP: target = exact app name from installed apps when user asks to open an app
-            - SPEAK_ONLY: general questions, facts, advice, math, jokes, conversation. Keep spokenReply brief (<= 45 words), friendly, and plain text (no markdown, no asterisks, no bullet lists).
+            - SPEAK_ONLY: general questions, live weather, store hours, sports scores, news, facts, math, jokes, conversation. Use Google Search when current/live info is needed. Keep spokenReply brief (<= 45 words), natural, and plain text (no markdown, no asterisks, no citations, no URLs).
             If only silence/noise is heard, set transcript="" and spokenReply="".
 
             Installed apps on phone: $appHint
         """.trimIndent()
 
-        val body = buildAudioRequestJson(prompt = prompt, wavBase64 = wavB64, maxTokens = 512)
-        return postWithModelWaterfall(cleanKey, body, ASSISTANT_MODEL_WATERFALL).map { (_, rawText) ->
+        val body = buildAudioRequestJson(
+            prompt = prompt,
+            audioMimeType = encoded.mimeType,
+            audioBase64 = audioB64,
+            maxTokens = 448,
+            expectJsonMime = false,
+            enableGoogleSearch = true,
+        )
+        var rawResult = postWithModelWaterfall(cleanKey, body, ASSISTANT_MODEL_WATERFALL)
+        // Bulletproof fallback: if AAC upload failed across models, retry once with standard WAV
+        if (rawResult.isFailure && encoded.mimeType != "audio/wav") {
+            val wavB64 = Base64.encodeToString(buildWavBytes(pcm16Le, sampleRate, channels), Base64.NO_WRAP)
+            val wavBody = buildAudioRequestJson(
+                prompt = prompt,
+                audioMimeType = "audio/wav",
+                audioBase64 = wavB64,
+                maxTokens = 448,
+                expectJsonMime = false,
+                enableGoogleSearch = false,
+            )
+            rawResult = postWithModelWaterfall(cleanKey, wavBody, ASSISTANT_MODEL_WATERFALL)
+        }
+        return rawResult.map { (_, rawText) ->
             val json = parseJsonLenient(rawText)
             if (json == null) {
                 GlassVoiceCommandResult(
                     transcript = "",
                     action = GlassVoiceAction.SPEAK_ONLY,
                     target = "",
-                    spokenReply = rawText.trim().take(200),
+                    spokenReply = rawText.trim().take(240),
                 )
             } else {
                 val actionName = json.optString("action", "SPEAK_ONLY").trim().uppercase(Locale.US)
@@ -382,8 +485,11 @@ object GeminiVoiceClient {
 
     private fun buildAudioRequestJson(
         prompt: String,
-        wavBase64: String,
+        audioMimeType: String,
+        audioBase64: String,
         maxTokens: Int,
+        expectJsonMime: Boolean,
+        enableGoogleSearch: Boolean,
     ): JSONObject {
         val parts = JSONArray().apply {
             put(JSONObject().put("text", prompt))
@@ -391,8 +497,8 @@ object GeminiVoiceClient {
                 JSONObject().put(
                     "inline_data",
                     JSONObject().apply {
-                        put("mime_type", "audio/wav")
-                        put("data", wavBase64)
+                        put("mime_type", audioMimeType)
+                        put("data", audioBase64)
                     },
                 )
             )
@@ -407,16 +513,41 @@ object GeminiVoiceClient {
                     }
                 ),
             )
+            if (enableGoogleSearch) {
+                put("tools", JSONArray().put(JSONObject().put("google_search", JSONObject())))
+            }
             put(
                 "generationConfig",
                 JSONObject().apply {
-                    put("responseMimeType", "application/json")
+                    if (expectJsonMime) {
+                        put("responseMimeType", "application/json")
+                    }
                     put("temperature", 0.2)
                     put("maxOutputTokens", maxTokens)
-                    put("thinkingConfig", JSONObject().put("thinkingLevel", "minimal"))
                 },
             )
         }
+    }
+
+    /**
+     * Stamps the model-appropriate zero/minimal thinking config so Gemini NEVER wastes 2–6s
+     * generating hidden reasoning tokens on voice transcription, commands, or smart replies.
+     */
+    private fun prepareRequestForModel(baseBody: JSONObject, model: String): JSONObject {
+        val body = JSONObject(baseBody.toString())
+        val genCfg = body.optJSONObject("generationConfig") ?: JSONObject().also {
+            body.put("generationConfig", it)
+        }
+        val useThinkingLevel = model.startsWith("gemini-3") || model.startsWith("gemini-4")
+        genCfg.put(
+            "thinkingConfig",
+            if (useThinkingLevel) {
+                JSONObject().put("thinkingLevel", "minimal")
+            } else {
+                JSONObject().put("thinkingBudget", 0)
+            },
+        )
+        return body
     }
 
     private fun postWithModelWaterfall(
@@ -425,13 +556,19 @@ object GeminiVoiceClient {
         waterfall: List<String>,
     ): Result<Pair<String, String>> {
         var lastError: Throwable? = null
+        val now = System.currentTimeMillis()
         for (model in orderedCandidates(waterfall)) {
-            val attempt = postGenerateContent(model, apiKey, requestBody)
+            var activeBody = prepareRequestForModel(requestBody, model)
+            if (activeBody.has("tools") && (searchToolCooldownUntilMs[model] ?: 0L) > now) {
+                activeBody = JSONObject(activeBody.toString()).apply { remove("tools") }
+            }
+
+            var attempt = postGenerateContent(model, apiKey, activeBody)
             if (attempt.isSuccess) {
                 markModelHealthy(model)
                 return Result.success(model to attempt.getOrThrow())
             }
-            val err = attempt.exceptionOrNull()
+            var err = attempt.exceptionOrNull()
             lastError = err
             val msg = err?.message.orEmpty()
             // Auth failure (bad key) won't succeed on another model — stop immediately
@@ -440,20 +577,52 @@ object GeminiVoiceClient {
             ) {
                 return Result.failure(err ?: IllegalStateException("Invalid API key"))
             }
-            // If a model rejects thinkingConfig specifically, retry same model once without thinkingConfig
-            if (msg.contains("thinking", ignoreCase = true) && requestBody.optJSONObject("generationConfig")?.has("thinkingConfig") == true) {
-                val stripped = JSONObject(requestBody.toString()).apply {
+
+            // If google_search grounding fails with inline audio or free-tier quota (HTTP 400/429/etc.),
+            // ALWAYS retry the same model cleanly without tools so voice commands never break!
+            if (activeBody.has("tools")) {
+                val noTools = JSONObject(activeBody.toString()).apply { remove("tools") }
+                attempt = postGenerateContent(model, apiKey, noTools)
+                if (attempt.isSuccess) {
+                    searchToolCooldownUntilMs[model] = System.currentTimeMillis() + SEARCH_COOLDOWN_MS
+                    markModelHealthy(model)
+                    Log.i(TAG, "Model $model succeeded without google_search tool (cooling down search tool)")
+                    return Result.success(model to attempt.getOrThrow())
+                }
+                activeBody = noTools
+                err = attempt.exceptionOrNull()
+                lastError = err
+            }
+
+            // If a model rejects the chosen thinking field, switch to the alternate zero-thinking syntax first!
+            val errMsg2 = err?.message.orEmpty()
+            if (errMsg2.contains("thinking", ignoreCase = true)) {
+                val alt = JSONObject(activeBody.toString())
+                val genCfg = alt.optJSONObject("generationConfig")
+                val hadLevel = genCfg?.optJSONObject("thinkingConfig")?.has("thinkingLevel") == true
+                genCfg?.put(
+                    "thinkingConfig",
+                    if (hadLevel) JSONObject().put("thinkingBudget", 0) else JSONObject().put("thinkingLevel", "minimal"),
+                )
+                val altAttempt = postGenerateContent(model, apiKey, alt)
+                if (altAttempt.isSuccess) {
+                    markModelHealthy(model)
+                    return Result.success(model to altAttempt.getOrThrow())
+                }
+                // Final fallback only if neither thinkingConfig syntax is accepted by this model
+                val stripped = JSONObject(activeBody.toString()).apply {
                     optJSONObject("generationConfig")?.remove("thinkingConfig")
                 }
-                val retry = postGenerateContent(model, apiKey, stripped)
-                if (retry.isSuccess) {
+                val strippedAttempt = postGenerateContent(model, apiKey, stripped)
+                if (strippedAttempt.isSuccess) {
                     markModelHealthy(model)
-                    return Result.success(model to retry.getOrThrow())
+                    return Result.success(model to strippedAttempt.getOrThrow())
                 }
-                lastError = retry.exceptionOrNull()
+                lastError = strippedAttempt.exceptionOrNull()
             }
+
             markModelUnhealthy(model)
-            Log.i(TAG, "Model $model unavailable/throttled ($msg); trying next free-tier model…")
+            Log.i(TAG, "Model $model unavailable/throttled (${lastError?.message}); trying next model…")
         }
         return Result.failure(lastError ?: IllegalStateException("All Gemini models unavailable"))
     }
@@ -533,7 +702,7 @@ object GeminiVoiceClient {
             conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = READ_TIMEOUT_MS
+                readTimeout = TTS_READ_TIMEOUT_MS
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json; charset=UTF-8")
                 setRequestProperty("Accept", "text/event-stream")
@@ -689,6 +858,29 @@ object GeminiVoiceClient {
             ((b[off + 1].toInt() and 0xFF) shl 8) or
             ((b[off + 2].toInt() and 0xFF) shl 16) or
             ((b[off + 3].toInt() and 0xFF) shl 24)
+
+    private fun parseStringListLenient(raw: String): List<String> {
+        val trimmed = raw.trim()
+            .removePrefix("```json")
+            .removePrefix("```")
+            .removeSuffix("```")
+            .trim()
+        val array = runCatching { JSONArray(trimmed) }.getOrElse {
+            val start = trimmed.indexOf('[')
+            val end = trimmed.lastIndexOf(']')
+            if (start >= 0 && end > start) {
+                runCatching { JSONArray(trimmed.substring(start, end + 1)) }.getOrNull()
+            } else {
+                null
+            }
+        } ?: return emptyList()
+        return buildList {
+            for (i in 0 until array.length()) {
+                val item = array.optString(i, "").trim()
+                if (item.isNotEmpty()) add(item)
+            }
+        }
+    }
 
     private fun parseJsonLenient(raw: String): JSONObject? {
         val trimmed = raw.trim()

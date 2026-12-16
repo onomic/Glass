@@ -29,4 +29,7 @@ interface IGlassShellService {
     boolean setForceResizableActivities(boolean enabled);
     boolean setNavigationRoutingGuard(boolean enabled);
     void updateActiveCarDisplays(in int[] displayIds);
+    boolean launchUriOnDisplay(String uriString, String packageName, int displayId);
+    boolean setPhysicalDisplayPower(boolean on);
+    boolean isPhysicalDisplayOff();
 }

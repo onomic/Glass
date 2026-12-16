@@ -467,12 +467,15 @@ interface MirrorSessionController {
     fun handlePipCommand(command: ControlPacket.PipCommand) {}
     fun currentPipState(): ControlPacket.PipState = ControlPacket.PipState()
     fun applyCarDisplayDpi(dpi: Int) {}
+    fun refreshLayout() {}
     fun onTouchEvent(event: ControlPacket.TouchEvent)
     fun onNavCommand(action: NavAction)
     fun onClientDisconnected() {}
     fun launchAppOnCarDisplay(packageName: String, className: String, targetDisplayId: Int): Boolean = false
     fun launchPackageInPane(targetPane: TargetPane, packageName: String) {}
     fun primaryCarDisplayId(): Int = -1
+    fun activeCarDisplayId(): Int = primaryCarDisplayId()
+    fun findVisiblePackageDisplayId(packageName: String): Int = -1
     fun isPackageVisibleOnCarDisplay(packageName: String): Boolean = false
     fun stopMirroring()
 }

@@ -24,14 +24,20 @@ data class PaneRect(
     val bottom: Int get() = y + height
 }
 
+data class VirtualDisplaySize(
+    val width: Int,
+    val height: Int,
+    val dpi: Int,
+)
+
 /**
  * Shared single-source-of-truth geometry for Full, Side-by-Side (Left/Right), and
  * Stacked (Top/Bottom) rounded Car OS window cards.
  *
- * Used identically by:
- * - Sender's `SplitScreenGlCompositor` (anti-aliased SDF rounded cards + dark gutter)
- * - Sender's `CarDisplayInputInjector` (exact per-pane touch routing & local coordinates)
- * - Receiver's native 60 fps 3-dot gutter handle & top-of-pane action menus
+ * Separates the H.264 canvas card bounds (`primaryRect`, `secondaryRect`, `pipRect`) from the
+ * supersampled VirtualDisplay dimensions (`primaryDisplayWidth/Height/Dpi`, etc.) so VirtualDisplays
+ * can render at the phone's exact native `densityDpi` (eliminating React Native / hybrid font clipping)
+ * while the OpenGL ES compositor downscales cleanly into the fixed-bitrate car video canvas.
  */
 data class SplitLayoutSpec(
     val canvasWidth: Int,
@@ -47,6 +53,13 @@ data class SplitLayoutSpec(
     val pipRect: PaneRect? = null,
     val pipCorner: PipCorner = PipCorner.BOTTOM_LEFT,
     val pipCornerRadiusPx: Int = GlassConstants.PIP_CORNER_RADIUS_PX,
+    val primaryDisplayWidth: Int = primaryRect.width,
+    val primaryDisplayHeight: Int = primaryRect.height,
+    val secondaryDisplayWidth: Int = secondaryRect?.width ?: primaryRect.width,
+    val secondaryDisplayHeight: Int = secondaryRect?.height ?: primaryRect.height,
+    val pipDisplayWidth: Int = GlassConstants.PIP_DISPLAY_WIDTH,
+    val pipDisplayHeight: Int = GlassConstants.PIP_DISPLAY_HEIGHT,
+    val pipDisplayDpi: Int = GlassConstants.PIP_DISPLAY_DPI,
 ) {
     val isSplit: Boolean get() = layoutMode.isSplit && secondaryRect != null
     val isVerticalSplit: Boolean get() = layoutMode.isVerticalSplit
@@ -126,6 +139,9 @@ object DimensionUtils {
         cornerRadiusPx: Int = GlassConstants.DEFAULT_CARD_CORNER_RADIUS_PX,
         pipActive: Boolean = false,
         pipCorner: PipCorner = PipCorner.BOTTOM_LEFT,
+        hostDensityDpi: Int = 0,
+        primaryMinSmallestWidthDp: Int = 0,
+        secondaryMinSmallestWidthDp: Int = 0,
     ): SplitLayoutSpec {
         val evenW = maxOf(64, canvasWidth and 1.inv())
         val evenH = maxOf(64, canvasHeight and 1.inv())
@@ -142,8 +158,21 @@ object DimensionUtils {
             null
         }
         val pipRadius = GlassConstants.PIP_CORNER_RADIUS_PX.coerceIn(0, minOf(evenW, evenH) / 16)
+        val pipVd = computeSupersampledDisplaySize(
+            cardWidth = GlassConstants.PIP_DISPLAY_WIDTH,
+            cardHeight = GlassConstants.PIP_DISPLAY_HEIGHT,
+            logicalDpi = GlassConstants.PIP_DISPLAY_DPI,
+            hostDensityDpi = hostDensityDpi,
+            maxSidePx = MAX_PIP_VD_SIDE_PX,
+        )
 
         if (!layoutMode.isSplit) {
+            val primaryVd = computeSupersampledDisplaySize(
+                cardWidth = innerW,
+                cardHeight = innerH,
+                logicalDpi = clampedFullDpi,
+                hostDensityDpi = hostDensityDpi,
+            )
             return SplitLayoutSpec(
                 canvasWidth = evenW,
                 canvasHeight = evenH,
@@ -153,11 +182,18 @@ object DimensionUtils {
                 insetPx = safeInset,
                 gutterPx = 0,
                 cornerRadiusPx = safeRadius,
-                primaryDpi = clampedFullDpi,
-                secondaryDpi = clampedFullDpi,
+                primaryDpi = primaryVd.dpi,
+                secondaryDpi = primaryVd.dpi,
                 pipRect = computedPipRect,
                 pipCorner = pipCorner,
                 pipCornerRadiusPx = pipRadius,
+                primaryDisplayWidth = primaryVd.width,
+                primaryDisplayHeight = primaryVd.height,
+                secondaryDisplayWidth = primaryVd.width,
+                secondaryDisplayHeight = primaryVd.height,
+                pipDisplayWidth = pipVd.width,
+                pipDisplayHeight = pipVd.height,
+                pipDisplayDpi = pipVd.dpi,
             )
         }
 
@@ -168,8 +204,10 @@ object DimensionUtils {
             val secondaryW = maxOf(2, (usableW - primaryW) and 1.inv())
             val secondaryX = safeInset + primaryW + safeGutter
 
-            val primaryDpi = computeHorizontalPaneDpi(primaryW, clampedFullDpi)
-            val secondaryDpi = computeHorizontalPaneDpi(secondaryW, clampedFullDpi)
+            val primaryLogicalDpi = computeHorizontalPaneDpi(primaryW, clampedFullDpi)
+            val secondaryLogicalDpi = computeHorizontalPaneDpi(secondaryW, clampedFullDpi)
+            val primaryVd = computeSupersampledDisplaySize(primaryW, innerH, primaryLogicalDpi, hostDensityDpi)
+            val secondaryVd = computeSupersampledDisplaySize(secondaryW, innerH, secondaryLogicalDpi, hostDensityDpi)
 
             return SplitLayoutSpec(
                 canvasWidth = evenW,
@@ -180,11 +218,18 @@ object DimensionUtils {
                 insetPx = safeInset,
                 gutterPx = safeGutter,
                 cornerRadiusPx = safeRadius,
-                primaryDpi = primaryDpi,
-                secondaryDpi = secondaryDpi,
+                primaryDpi = primaryVd.dpi,
+                secondaryDpi = secondaryVd.dpi,
                 pipRect = computedPipRect,
                 pipCorner = pipCorner,
                 pipCornerRadiusPx = pipRadius,
+                primaryDisplayWidth = primaryVd.width,
+                primaryDisplayHeight = primaryVd.height,
+                secondaryDisplayWidth = secondaryVd.width,
+                secondaryDisplayHeight = secondaryVd.height,
+                pipDisplayWidth = pipVd.width,
+                pipDisplayHeight = pipVd.height,
+                pipDisplayDpi = pipVd.dpi,
             )
         } else {
             // Stacked (Top = Primary, Bottom = Secondary)
@@ -193,8 +238,20 @@ object DimensionUtils {
             val secondaryH = maxOf(2, (usableH - primaryH) and 1.inv())
             val secondaryY = safeInset + primaryH + safeGutter
 
-            val primaryDpi = computeVerticalPaneDpi(innerW, primaryH, clampedFullDpi)
-            val secondaryDpi = computeVerticalPaneDpi(innerW, secondaryH, clampedFullDpi)
+            val primaryLogicalDpi = computeVerticalPaneDpi(
+                paneWidth = innerW,
+                paneHeight = primaryH,
+                fullDpi = clampedFullDpi,
+                minSmallestWidthDp = primaryMinSmallestWidthDp,
+            )
+            val secondaryLogicalDpi = computeVerticalPaneDpi(
+                paneWidth = innerW,
+                paneHeight = secondaryH,
+                fullDpi = clampedFullDpi,
+                minSmallestWidthDp = secondaryMinSmallestWidthDp,
+            )
+            val primaryVd = computeSupersampledDisplaySize(innerW, primaryH, primaryLogicalDpi, hostDensityDpi)
+            val secondaryVd = computeSupersampledDisplaySize(innerW, secondaryH, secondaryLogicalDpi, hostDensityDpi)
 
             return SplitLayoutSpec(
                 canvasWidth = evenW,
@@ -205,11 +262,18 @@ object DimensionUtils {
                 insetPx = safeInset,
                 gutterPx = safeGutter,
                 cornerRadiusPx = safeRadius,
-                primaryDpi = primaryDpi,
-                secondaryDpi = secondaryDpi,
+                primaryDpi = primaryVd.dpi,
+                secondaryDpi = secondaryVd.dpi,
                 pipRect = computedPipRect,
                 pipCorner = pipCorner,
                 pipCornerRadiusPx = pipRadius,
+                primaryDisplayWidth = primaryVd.width,
+                primaryDisplayHeight = primaryVd.height,
+                secondaryDisplayWidth = secondaryVd.width,
+                secondaryDisplayHeight = secondaryVd.height,
+                pipDisplayWidth = pipVd.width,
+                pipDisplayHeight = pipVd.height,
+                pipDisplayDpi = pipVd.dpi,
             )
         }
     }
@@ -279,16 +343,64 @@ object DimensionUtils {
             CarLayoutMode.SPLIT_50_50
         }
 
+    /**
+     * Supersamples a VirtualDisplay pane to match the host phone's native [hostDensityDpi] while
+     * preserving the exact logical `dp` layout (`width / (dpi / 160)` × `height / (dpi / 160)`).
+     *
+     * Eliminates oversized/clipped text in React Native & hybrid apps (GasBuddy, Shoppers, etc.)
+     * whose `DisplayMetricsHolder` caches Display 0's `scaledDensity` at process startup.
+     */
+    fun computeSupersampledDisplaySize(
+        cardWidth: Int,
+        cardHeight: Int,
+        logicalDpi: Int,
+        hostDensityDpi: Int,
+        maxSidePx: Int = MAX_PANE_VD_SIDE_PX,
+    ): VirtualDisplaySize {
+        val safeCardW = maxOf(64, cardWidth and 1.inv())
+        val safeCardH = maxOf(64, cardHeight and 1.inv())
+        val safeLogicalDpi = logicalDpi.coerceIn(88, 480)
+        if (hostDensityDpi <= safeLogicalDpi) {
+            return VirtualDisplaySize(safeCardW, safeCardH, safeLogicalDpi)
+        }
+
+        val rawScale = hostDensityDpi.toFloat() / safeLogicalDpi.toFloat()
+        val maxAllowedScale = maxSidePx.toFloat() / maxOf(safeCardW, safeCardH).toFloat()
+        val effectiveScale = minOf(rawScale, maxAllowedScale).coerceAtLeast(1.0f)
+
+        val vdW = maxOf(64, ((safeCardW * effectiveScale).toInt()) and 1.inv())
+        val vdH = maxOf(64, ((safeCardH * effectiveScale).toInt()) and 1.inv())
+        val vdDpi = (safeLogicalDpi * effectiveScale).toInt().coerceIn(safeLogicalDpi, hostDensityDpi)
+        return VirtualDisplaySize(width = vdW, height = vdH, dpi = vdDpi)
+    }
+
     private fun computeHorizontalPaneDpi(paneWidth: Int, fullDpi: Int): Int {
         // Keep ~360-420dp logical width per side-by-side pane so mobile apps don't clip.
         val scaled = (160 * paneWidth) / 380
         return scaled.coerceIn(118, minOf(fullDpi, 200))
     }
 
-    private fun computeVerticalPaneDpi(paneWidth: Int, paneHeight: Int, fullDpi: Int): Int {
-        // Stacked panes have full width (~750px), so keep crisp automotive sizing scaled gently to height.
+    private fun computeVerticalPaneDpi(
+        paneWidth: Int,
+        paneHeight: Int,
+        fullDpi: Int,
+        minSmallestWidthDp: Int = 0,
+    ): Int {
+        // Stacked panes have full width (~750px); when wider than tall, keep >= 620dp logical width
+        // and optionally guarantee smallestScreenWidthDp >= 600dp (sw600dp) on the YouTube Music pane
+        // so YTM uses its two-column tablet landscape player instead of fullscreen album-art-only mode.
         val heightScaled = (fullDpi * paneHeight) / 480
-        val widthCap = (160 * paneWidth) / 390
-        return minOf(heightScaled, widthCap).coerceIn(135, fullDpi)
+        val targetLogicalWidthDp = if (paneWidth > paneHeight) 620 else 390
+        val widthCap = (160 * paneWidth) / targetLogicalWidthDp
+        var dpi = minOf(heightScaled, widthCap).coerceIn(135, fullDpi)
+        if (minSmallestWidthDp > 0) {
+            val minSidePx = minOf(paneWidth, paneHeight)
+            val swCapDpi = ((160 * minSidePx) / minSmallestWidthDp).coerceIn(88, fullDpi)
+            dpi = minOf(dpi, swCapDpi)
+        }
+        return dpi
     }
+
+    private const val MAX_PANE_VD_SIDE_PX = 2_560
+    private const val MAX_PIP_VD_SIDE_PX = 1_920
 }

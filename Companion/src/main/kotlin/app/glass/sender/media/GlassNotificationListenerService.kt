@@ -360,21 +360,47 @@ class GlassNotificationListenerService : NotificationListenerService() {
             NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(notif)
         }.getOrNull()
 
+        var extractedThreadMessages: List<String> = emptyList()
         if (messagingStyle != null && messagingStyle.messages.isNotEmpty()) {
-            val latest = messagingStyle.messages.last()
-            val senderName = latest.person?.name?.toString()?.trim().orEmpty()
+            val userDisplayName = messagingStyle.user.name?.toString()?.trim().orEmpty()
             val convTitle = messagingStyle.conversationTitle?.toString()?.trim().orEmpty()
-            val msgText = latest.text?.toString()?.trim().orEmpty()
+            val latest = messagingStyle.messages.last()
+            val latestSender = latest.person?.name?.toString()?.trim().orEmpty()
 
             title = when {
-                convTitle.isNotBlank() && senderName.isNotBlank() && !convTitle.equals(senderName, ignoreCase = true) ->
-                    "$senderName · $convTitle"
-                senderName.isNotBlank() -> senderName
+                convTitle.isNotBlank() && latestSender.isNotBlank() && !convTitle.equals(latestSender, ignoreCase = true) ->
+                    convTitle
+                latestSender.isNotBlank() -> latestSender
                 convTitle.isNotBlank() -> convTitle
                 else -> fallbackTitle
             }
-            if (msgText.isNotBlank()) {
-                text = msgText
+
+            // Collect ALL unread messages in chronological order (not just .last()!) so rapid bursts
+            // from the same person stay together as one coherent conversation thread.
+            val distinctSenders = messagingStyle.messages
+                .mapNotNull { it.person?.name?.toString()?.trim()?.takeIf { n -> n.isNotEmpty() } }
+                .distinct()
+            val isMultiPersonGroup = convTitle.isNotBlank() && distinctSenders.size > 1
+
+            val styleLines = messagingStyle.messages.mapNotNull { msg ->
+                val rawBody = msg.text?.toString()?.trim().orEmpty()
+                if (rawBody.isEmpty()) return@mapNotNull null
+                val sender = msg.person?.name?.toString()?.trim().orEmpty()
+                // Skip self-sent reply echoes when the messaging app attaches them with null/self person
+                if (msg.person == null || (userDisplayName.isNotEmpty() && sender.equals(userDisplayName, ignoreCase = true))) {
+                    return@mapNotNull null
+                }
+                if (isMultiPersonGroup && sender.isNotEmpty()) {
+                    "$sender: $rawBody"
+                } else {
+                    rawBody
+                }
+            }
+            extractedThreadMessages = styleLines.ifEmpty {
+                listOfNotNull(latest.text?.toString()?.trim()?.takeIf { it.isNotEmpty() })
+            }
+            if (extractedThreadMessages.isNotEmpty()) {
+                text = extractedThreadMessages.last()
             }
             isMessaging = true
         }
@@ -382,9 +408,26 @@ class GlassNotificationListenerService : NotificationListenerService() {
         if (title.isBlank() && text.isBlank()) return null
         if (title.isBlank()) title = appLabel
 
-        // Deduplicate rapid re-posts with identical content (common with messaging apps updating badges)
-        val dedupFingerprint = "$title|$text"
-        if (isRecentDuplicate(sbn.key, dedupFingerprint)) {
+        val threadId = if (isMessaging) buildConversationThreadId(pkg, title) else sbn.key
+        val groupedText = if (isMessaging) {
+            val incomingLines = if (extractedThreadMessages.isNotEmpty()) {
+                extractedThreadMessages
+            } else {
+                listOfNotNull(text.takeIf { it.isNotBlank() })
+            }
+            mergeConversationThread(
+                threadId = threadId,
+                notifKey = sbn.key,
+                incomingMessages = incomingLines,
+                fromMessagingStyle = messagingStyle != null,
+            )
+        } else {
+            text
+        }
+
+        // Deduplicate rapid re-posts with identical conversation content (common with badge refreshes)
+        val dedupFingerprint = "$title|$groupedText"
+        if (isRecentDuplicate(threadId, dedupFingerprint)) {
             return null
         }
 
@@ -410,6 +453,7 @@ class GlassNotificationListenerService : NotificationListenerService() {
         cacheAction(
             CachedNotifAction(
                 key = sbn.key,
+                threadId = threadId,
                 packageName = pkg,
                 replyAction = replyAction,
                 remoteInput = remoteInput,
@@ -422,7 +466,7 @@ class GlassNotificationListenerService : NotificationListenerService() {
             packageName = pkg,
             appLabel = appLabel,
             title = title,
-            text = text,
+            text = groupedText,
             timestampMs = if (sbn.postTime > 0L) sbn.postTime else System.currentTimeMillis(),
             canReply = canReply,
             isMessaging = isMessaging,
@@ -487,6 +531,7 @@ class GlassNotificationListenerService : NotificationListenerService() {
 
     private data class CachedNotifAction(
         val key: String,
+        val threadId: String,
         val packageName: String,
         val replyAction: Notification.Action?,
         val remoteInput: RemoteInput?,
@@ -497,6 +542,7 @@ class GlassNotificationListenerService : NotificationListenerService() {
         private const val TAG = "GlassNotifListener"
         private const val MAX_CACHED_ACTIONS = 32
         private const val MAX_DEDUP_ENTRIES = 64
+        private const val MAX_THREAD_MESSAGES = 8
         private const val DEDUP_WINDOW_MS = 3_000L
         private const val NOTIF_ICON_PX = 64
         private const val NOTIF_ICON_QUALITY = 78
@@ -588,17 +634,89 @@ class GlassNotificationListenerService : NotificationListenerService() {
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<String, Long>>?): Boolean =
                 size > MAX_DEDUP_ENTRIES
         }
+        private val conversationThreads = object : LinkedHashMap<String, MutableList<String>>(MAX_CACHED_ACTIONS + 1, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, MutableList<String>>?): Boolean =
+                size > MAX_CACHED_ACTIONS
+        }
+        private val notifKeyToThreadId = HashMap<String, String>()
+
+        private fun buildConversationThreadId(packageName: String, title: String): String =
+            "${packageName.lowercase(Locale.US)}|${title.trim().lowercase(Locale.US)}"
+
+        private fun mergeConversationThread(
+            threadId: String,
+            notifKey: String,
+            incomingMessages: List<String>,
+            fromMessagingStyle: Boolean,
+        ): String = synchronized(cacheLock) {
+            notifKeyToThreadId[notifKey] = threadId
+            val cleaned = incomingMessages.map { it.replace('\n', ' ').trim() }.filter { it.isNotEmpty() }
+            if (cleaned.isEmpty()) return@synchronized ""
+
+            val existing = conversationThreads.getOrPut(threadId) { ArrayList() }
+            if (fromMessagingStyle && cleaned.size > 1) {
+                // MessagingStyle already provides the ordered unread thread; preserve any earlier
+                // unread messages we buffered that the app trimmed, then append the style history.
+                val merged = ArrayList<String>(existing.size + cleaned.size)
+                val firstIncoming = cleaned.first()
+                val overlapIdx = existing.indexOfLast { it == firstIncoming }
+                if (overlapIdx > 0) {
+                    merged.addAll(existing.subList(0, overlapIdx))
+                } else if (overlapIdx < 0 && existing.isNotEmpty()) {
+                    for (prev in existing) {
+                        if (prev !in cleaned) merged.add(prev)
+                    }
+                }
+                merged.addAll(cleaned)
+                existing.clear()
+                existing.addAll(merged.takeLast(MAX_THREAD_MESSAGES))
+            } else {
+                for (msg in cleaned) {
+                    if (existing.lastOrNull() != msg) {
+                        existing.add(msg)
+                    }
+                }
+                while (existing.size > MAX_THREAD_MESSAGES) {
+                    existing.removeAt(0)
+                }
+            }
+            existing.joinToString("\n")
+        }
+
+        fun isNotificationActive(key: String): Boolean = synchronized(cacheLock) {
+            actionCache.containsKey(key)
+        }
 
         private fun cacheAction(entry: CachedNotifAction) {
             synchronized(cacheLock) {
                 actionCache[entry.key] = entry
+                notifKeyToThreadId[entry.key] = entry.threadId
             }
         }
 
         private fun removeCached(key: String) {
             synchronized(cacheLock) {
-                actionCache.remove(key)
+                val removed = actionCache.remove(key)
+                val threadId = removed?.threadId ?: notifKeyToThreadId.remove(key)
+                if (threadId != null) {
+                    // Only clear the thread buffer if no newer active notification belongs to this thread
+                    val stillHasNewer = actionCache.values.any { it.threadId == threadId }
+                    if (!stillHasNewer) {
+                        conversationThreads.remove(threadId)
+                        recentDedup.remove(threadId)
+                    }
+                }
                 recentDedup.remove(key)
+            }
+        }
+
+        private fun clearConversationThread(key: String) {
+            synchronized(cacheLock) {
+                val threadId = actionCache[key]?.threadId ?: notifKeyToThreadId[key]
+                if (threadId != null) {
+                    conversationThreads.remove(threadId)
+                    recentDedup.remove(threadId)
+                }
             }
         }
 
@@ -623,12 +741,14 @@ class GlassNotificationListenerService : NotificationListenerService() {
 
             when (action.action) {
                 NotificationActionType.DISMISS -> {
+                    clearConversationThread(action.notificationKey)
                     runCatching { activeInstance?.cancelNotification(action.notificationKey) }
                         .onFailure { Log.w(TAG, "cancelNotification failed: ${it.message}") }
                     removeCached(action.notificationKey)
                 }
 
                 NotificationActionType.REPLY -> {
+                    clearConversationThread(action.notificationKey)
                     val replyAction = cached?.replyAction
                     val remoteInput = cached?.remoteInput
                     val pendingIntent = replyAction?.actionIntent

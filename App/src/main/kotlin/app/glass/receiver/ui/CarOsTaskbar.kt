@@ -71,6 +71,7 @@ import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.roundToInt
 
 private val TaskbarSurfaceBg = Color(0xFF0A0F17)
 private val TaskbarCardBg = Color(0xFF131B28)
@@ -96,6 +97,7 @@ private enum class CenterPillMode {
 @Composable
 fun CarOsTaskbar(
     position: TaskbarPosition,
+    immersiveMode: Boolean = false,
     carLayoutMode: CarLayoutMode,
     mediaState: ControlPacket.MediaState,
     assistantState: ControlPacket.AssistantState = ControlPacket.AssistantState(),
@@ -130,7 +132,7 @@ fun CarOsTaskbar(
     }
 
     val decodedDockApps = remember(dockApps) {
-        dockApps.take(3).map { entry ->
+        dockApps.take(4).map { entry ->
             entry to decodeWebpBitmap(entry.iconBytes)
         }
     }
@@ -149,33 +151,62 @@ fun CarOsTaskbar(
     }
 
     when (position) {
-        TaskbarPosition.BOTTOM -> BottomCarTaskbar(
-            clockText = clockText,
-            carLayoutMode = carLayoutMode,
-            mediaState = mediaState,
-            assistantState = assistantState,
-            navigationState = navigationState,
-            micRmsLevel = micRmsLevel,
-            artworkBitmap = artworkBitmap,
-            navIconBitmap = navIconBitmap,
-            dockApps = decodedDockApps,
-            unreadNotificationCount = unreadNotificationCount,
-            hasRecentNotifications = hasRecentNotifications,
-            onOpenNotifications = onOpenNotifications,
-            onAppsClick = { onNavAction(NavAction.HOME) },
-            onDockAppTap = { pkg -> onLaunchApp(TargetPane.ACTIVE, pkg) },
-            onDockAppLongPress = { pkg -> onLaunchApp(TargetPane.SECONDARY, pkg) },
-            onMusicWidgetTap = onMusicWidgetTap,
-            onNavigationPillTap = onNavigationPillTap,
-            onMediaAction = onMediaAction,
-            onTriggerAssistant = onTriggerAssistant,
-            onCancelAssistant = onCancelAssistant,
-            onCycleLayoutMode = onCycleLayoutMode,
-            onOpenSettings = onOpenSettings,
-        )
+        TaskbarPosition.BOTTOM -> if (immersiveMode) {
+            ImmersiveBottomCarTaskbar(
+                clockText = clockText,
+                carLayoutMode = carLayoutMode,
+                mediaState = mediaState,
+                assistantState = assistantState,
+                navigationState = navigationState,
+                micRmsLevel = micRmsLevel,
+                artworkBitmap = artworkBitmap,
+                navIconBitmap = navIconBitmap,
+                dockApps = decodedDockApps,
+                unreadNotificationCount = unreadNotificationCount,
+                hasRecentNotifications = hasRecentNotifications,
+                onOpenNotifications = onOpenNotifications,
+                onAppsClick = { onNavAction(NavAction.HOME) },
+                onBackClick = { onNavAction(NavAction.BACK) },
+                onDockAppTap = { pkg -> onLaunchApp(TargetPane.ACTIVE, pkg) },
+                onDockAppLongPress = { pkg -> onLaunchApp(TargetPane.SECONDARY, pkg) },
+                onMusicWidgetTap = onMusicWidgetTap,
+                onNavigationPillTap = onNavigationPillTap,
+                onMediaAction = onMediaAction,
+                onTriggerAssistant = onTriggerAssistant,
+                onCancelAssistant = onCancelAssistant,
+                onCycleLayoutMode = onCycleLayoutMode,
+                onOpenSettings = onOpenSettings,
+            )
+        } else {
+            BottomCarTaskbar(
+                clockText = clockText,
+                carLayoutMode = carLayoutMode,
+                mediaState = mediaState,
+                assistantState = assistantState,
+                navigationState = navigationState,
+                micRmsLevel = micRmsLevel,
+                artworkBitmap = artworkBitmap,
+                navIconBitmap = navIconBitmap,
+                dockApps = decodedDockApps,
+                unreadNotificationCount = unreadNotificationCount,
+                hasRecentNotifications = hasRecentNotifications,
+                onOpenNotifications = onOpenNotifications,
+                onAppsClick = { onNavAction(NavAction.HOME) },
+                onDockAppTap = { pkg -> onLaunchApp(TargetPane.ACTIVE, pkg) },
+                onDockAppLongPress = { pkg -> onLaunchApp(TargetPane.SECONDARY, pkg) },
+                onMusicWidgetTap = onMusicWidgetTap,
+                onNavigationPillTap = onNavigationPillTap,
+                onMediaAction = onMediaAction,
+                onTriggerAssistant = onTriggerAssistant,
+                onCancelAssistant = onCancelAssistant,
+                onCycleLayoutMode = onCycleLayoutMode,
+                onOpenSettings = onOpenSettings,
+            )
+        }
 
         TaskbarPosition.LEFT, TaskbarPosition.RIGHT -> SideCarTaskbar(
             isRightEdge = position == TaskbarPosition.RIGHT,
+            immersiveMode = immersiveMode,
             clockText = clockText,
             carLayoutMode = carLayoutMode,
             mediaState = mediaState,
@@ -188,6 +219,7 @@ fun CarOsTaskbar(
             hasRecentNotifications = hasRecentNotifications,
             onOpenNotifications = onOpenNotifications,
             onAppsClick = { onNavAction(NavAction.HOME) },
+            onBackClick = { onNavAction(NavAction.BACK) },
             onDockAppTap = { pkg -> onLaunchApp(TargetPane.ACTIVE, pkg) },
             onDockAppLongPress = { pkg -> onLaunchApp(TargetPane.SECONDARY, pkg) },
             onMusicWidgetTap = onMusicWidgetTap,
@@ -368,9 +400,770 @@ private fun BottomCarTaskbar(
     }
 }
 
+/**
+ * Immersive Mode All-Square Bottom Taskbar (v3):
+ * Dynamically solves the exact 1:1 full-height square size `S` and half-height square size
+ * `s = (S - gap) / 2` to fit any screen width (Subaru 768px vertical head unit or Pixel Tablet)
+ * with bold tile-filling icons, full-height Apps & Back on the left, stacked Mic/Split, 2×2
+ * grid of 4 dock apps, a 2-tier Hero Center Pill, and side-by-side full-height Bell & Settings.
+ */
+@Composable
+private fun ImmersiveBottomCarTaskbar(
+    clockText: String,
+    carLayoutMode: CarLayoutMode,
+    mediaState: ControlPacket.MediaState,
+    assistantState: ControlPacket.AssistantState,
+    navigationState: ControlPacket.NavigationState,
+    micRmsLevel: Float,
+    artworkBitmap: ImageBitmap?,
+    navIconBitmap: ImageBitmap?,
+    dockApps: List<Pair<DockAppEntry, ImageBitmap?>>,
+    unreadNotificationCount: Int,
+    hasRecentNotifications: Boolean,
+    onOpenNotifications: () -> Unit,
+    onAppsClick: () -> Unit,
+    onBackClick: () -> Unit,
+    onDockAppTap: (String) -> Unit,
+    onDockAppLongPress: (String) -> Unit,
+    onMusicWidgetTap: () -> Unit,
+    onNavigationPillTap: () -> Unit,
+    onMediaAction: (MediaAction) -> Unit,
+    onTriggerAssistant: () -> Unit,
+    onCancelAssistant: () -> Unit,
+    onCycleLayoutMode: () -> Unit,
+    onOpenSettings: () -> Unit,
+) {
+    val centerPillMode = when {
+        assistantState.phase.isActive -> CenterPillMode.ASSISTANT
+        navigationState.shouldShowInPill -> CenterPillMode.NAVIGATION
+        else -> CenterPillMode.MUSIC
+    }
+
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(
+                Brush.verticalGradient(
+                    colors = listOf(Color(0xFF101826), Color(0xFF090E16)),
+                )
+            ),
+    ) {
+        val widthDp = maxWidth.value
+        val startPad = 10f
+        // Keep Subaru right-edge dead-zone safety margin on vertical head units (~768dp)
+        val endPad = if (widthDp <= 820f) 28f else 14f
+        val gap = if (widthDp >= 960f) 8 else 6
+        val pillGap = if (widthDp >= 960f) 10 else 8
+        val usable = (widthDp - startPad - endPad).coerceAtLeast(360f)
+        val targetPillMin = when {
+            widthDp >= 1000f -> 340f
+            widthDp >= 820f -> 236f
+            else -> 212f
+        }
+        val fixedGaps = 2.5f * gap + 2f * pillGap
+        val rawS = ((usable - targetPillMin - fixedGaps) / 5.5f).coerceIn(76f, 124f)
+        val halfSide = ((rawS - gap) / 2f).toInt().coerceAtLeast(34)
+        val fullSide = halfSide * 2 + gap
+        val vPad = if (widthDp >= 960f) 12 else 9
+
+        val fullSize = fullSide.dp
+        val halfSize = halfSide.dp
+        val gapDp = gap.dp
+        val fullCorner = (fullSide * 0.21f).roundToInt().dp
+        val halfCorner = (halfSide * 0.28f).roundToInt().dp
+        val fullIconSize = (fullSide * 0.56f).roundToInt().dp
+        val halfIconSize = (halfSide * 0.62f).roundToInt().dp
+        val appInnerPad = (halfSide * 0.08f).roundToInt().coerceAtLeast(3).dp
+        val appInnerCorner = (halfSide * 0.22f).roundToInt().coerceAtLeast(7).dp
+        val extraPillMargin = (pillGap - gap).coerceAtLeast(0).dp
+
+        Column(modifier = Modifier.fillMaxWidth()) {
+            // Crisp top hairline glow reflecting active pill mode
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(1.dp)
+                    .background(
+                        Brush.horizontalGradient(
+                            colors = listOf(
+                                Color.White.copy(alpha = 0.06f),
+                                when (centerPillMode) {
+                                    CenterPillMode.ASSISTANT -> Color(0xFFA78BFA).copy(alpha = 0.52f)
+                                    CenterPillMode.NAVIGATION -> NavEmerald.copy(alpha = 0.48f)
+                                    CenterPillMode.MUSIC -> GlassColors.Accent.copy(alpha = 0.34f)
+                                },
+                                Color.White.copy(alpha = 0.06f),
+                            )
+                        )
+                    ),
+            )
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(
+                        start = startPad.dp,
+                        end = endPad.dp,
+                        top = vPad.dp,
+                        bottom = vPad.dp,
+                    ),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(gapDp),
+            ) {
+                // 1. Full-Height Square Apps Grid
+                TaskbarIconButton(
+                    icon = GlassIcons.AppsGrid,
+                    contentDescription = "Apps",
+                    tint = GlassColors.TextPrimary,
+                    accent = false,
+                    size = fullSize,
+                    iconSize = fullIconSize,
+                    cornerRadius = fullCorner,
+                    onClick = onAppsClick,
+                )
+
+                // 2. Full-Height Square Back Button (directly right of Apps)
+                TaskbarIconButton(
+                    icon = GlassIcons.ArrowBack,
+                    contentDescription = "Back",
+                    tint = GlassColors.TextPrimary,
+                    accent = false,
+                    size = fullSize,
+                    iconSize = fullIconSize,
+                    cornerRadius = fullCorner,
+                    onClick = onBackClick,
+                )
+
+                // 3. Stacked Square Voice Assistant (top) + Split Window Layout (bottom)
+                Column(verticalArrangement = Arrangement.spacedBy(gapDp)) {
+                    TaskbarIconButton(
+                        icon = GlassIcons.Mic,
+                        contentDescription = if (assistantState.phase.isActive) "Finish or Cancel Assistant" else "Voice Assistant",
+                        tint = if (assistantState.phase.isActive) Color(0xFF041420) else GlassColors.Accent,
+                        accent = true,
+                        filledAccent = assistantState.phase.isActive,
+                        size = halfSize,
+                        iconSize = halfIconSize,
+                        cornerRadius = halfCorner,
+                        onClick = onTriggerAssistant,
+                    )
+                    TaskbarIconButton(
+                        icon = if (carLayoutMode.isVerticalSplit) GlassIcons.SplitStacked else GlassIcons.SplitScreen,
+                        contentDescription = "Split layout",
+                        tint = if (carLayoutMode.isSplit) GlassColors.Accent else GlassColors.TextPrimary,
+                        accent = carLayoutMode.isSplit,
+                        size = halfSize,
+                        iconSize = halfIconSize,
+                        cornerRadius = halfCorner,
+                        onClick = onCycleLayoutMode,
+                    )
+                }
+
+                // 4. 2×2 Grid of 4 Square Pinned Dock Apps (edge-filling icons)
+                Column(verticalArrangement = Arrangement.spacedBy(gapDp)) {
+                    for (row in 0..1) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(gapDp)) {
+                            for (col in 0..1) {
+                                val idx = row * 2 + col
+                                val item = dockApps.getOrNull(idx)
+                                if (item != null) {
+                                    DockAppShortcutButton(
+                                        entry = item.first,
+                                        iconBitmap = item.second,
+                                        size = halfSize,
+                                        cornerRadius = halfCorner,
+                                        innerPadding = appInnerPad,
+                                        innerCornerRadius = appInnerCorner,
+                                        onTap = { onDockAppTap(item.first.packageName) },
+                                        onLongPress = { onDockAppLongPress(item.first.packageName) },
+                                    )
+                                } else {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(halfSize)
+                                            .clip(RoundedCornerShape(halfCorner))
+                                            .background(TaskbarCardBg.copy(alpha = 0.45f))
+                                            .border(1.dp, TaskbarBorder.copy(alpha = 0.5f), RoundedCornerShape(halfCorner)),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 5. Enlarged 2-Tier Hero Center Pill (Music / Background Nav / Gemini)
+                AnimatedContent(
+                    targetState = centerPillMode,
+                    transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(140)) },
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(fullSize)
+                        .padding(horizontal = extraPillMargin),
+                    label = "immersive_center_pill",
+                ) { mode ->
+                    when (mode) {
+                        CenterPillMode.ASSISTANT -> ImmersiveBottomAssistantWidget(
+                            assistantState = assistantState,
+                            micRmsLevel = micRmsLevel,
+                            pillHeightDp = fullSide,
+                            cornerRadius = fullCorner,
+                            onCancel = onCancelAssistant,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+
+                        CenterPillMode.NAVIGATION -> ImmersiveBottomNavigationWidget(
+                            navigationState = navigationState,
+                            navIconBitmap = navIconBitmap,
+                            mediaIsPlaying = mediaState.isPlaying,
+                            pillHeightDp = fullSide,
+                            cornerRadius = fullCorner,
+                            onOpenNavigation = onNavigationPillTap,
+                            onPlayPause = { onMediaAction(MediaAction.PLAY_PAUSE) },
+                            modifier = Modifier.fillMaxSize(),
+                        )
+
+                        CenterPillMode.MUSIC -> ImmersiveBottomNowPlayingWidget(
+                            mediaState = mediaState,
+                            artworkBitmap = artworkBitmap,
+                            pillHeightDp = fullSide,
+                            cornerRadius = fullCorner,
+                            onWidgetTap = onMusicWidgetTap,
+                            onPrevious = { onMediaAction(MediaAction.PREVIOUS) },
+                            onPlayPause = { onMediaAction(MediaAction.PLAY_PAUSE) },
+                            onNext = { onMediaAction(MediaAction.NEXT) },
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+                }
+
+                // 6. Full-Height Square Notifications Bell (side-by-side with Settings)
+                TaskbarNotificationBellButton(
+                    unreadCount = unreadNotificationCount,
+                    hasRecent = hasRecentNotifications,
+                    size = fullSize,
+                    iconSize = fullIconSize,
+                    cornerRadius = fullCorner,
+                    onClick = onOpenNotifications,
+                )
+
+                // 7. Full-Height Square Clock + Settings Tile
+                ImmersiveClockSettingsSquare(
+                    clockText = clockText,
+                    sideDp = fullSide,
+                    cornerRadius = fullCorner,
+                    onClick = onOpenSettings,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ImmersiveBottomNowPlayingWidget(
+    mediaState: ControlPacket.MediaState,
+    artworkBitmap: ImageBitmap?,
+    pillHeightDp: Int,
+    cornerRadius: Dp,
+    onWidgetTap: () -> Unit,
+    onPrevious: () -> Unit,
+    onPlayPause: () -> Unit,
+    onNext: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val activeBorder = if (mediaState.isPlaying) {
+        GlassColors.Accent.copy(alpha = 0.52f)
+    } else {
+        TaskbarBorder
+    }
+    val innerPad = if (pillHeightDp >= 104) 10 else 7
+    val usableH = (pillHeightDp - innerPad * 2).coerceAtLeast(54)
+    val artSize = (usableH * 0.48f).roundToInt().coerceIn(34, 58)
+    val ctrlH = (usableH * 0.42f).roundToInt().coerceIn(30, 46)
+    val titleSp = if (pillHeightDp >= 104) 16.sp else 14.sp
+    val subSp = if (pillHeightDp >= 104) 13.sp else 11.5.sp
+
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(cornerRadius))
+            .background(
+                Brush.linearGradient(
+                    colors = listOf(Color(0xFF162233), Color(0xFF0F1724)),
+                )
+            )
+            .border(1.25.dp, activeBorder, RoundedCornerShape(cornerRadius))
+            .clickable(onClick = onWidgetTap)
+            .padding(horizontal = (innerPad + 2).dp, vertical = innerPad.dp),
+        verticalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(if (pillHeightDp >= 104) 10.dp else 8.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(artSize.dp)
+                    .clip(RoundedCornerShape((artSize * 0.26f).roundToInt().dp))
+                    .background(
+                        Brush.radialGradient(
+                            colors = listOf(
+                                GlassColors.Accent.copy(alpha = 0.28f),
+                                Color(0xFF0B111B),
+                            )
+                        )
+                    )
+                    .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape((artSize * 0.26f).roundToInt().dp)),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (artworkBitmap != null) {
+                    Image(
+                        bitmap = artworkBitmap,
+                        contentDescription = mediaState.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                } else {
+                    Icon(
+                        imageVector = GlassIcons.MusicNote,
+                        contentDescription = null,
+                        tint = GlassColors.Accent,
+                        modifier = Modifier.size((artSize * 0.54f).roundToInt().dp),
+                    )
+                }
+                if (mediaState.isPlaying) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(2.dp),
+                    ) {
+                        PlayingPulseDot()
+                    }
+                }
+            }
+
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.Center,
+            ) {
+                Text(
+                    text = mediaState.title.ifBlank { "Now Playing" },
+                    style = MaterialTheme.typography.titleMedium.copy(
+                        fontSize = titleSp,
+                        fontWeight = FontWeight.Bold,
+                    ),
+                    color = GlassColors.TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                val secondaryLine = when {
+                    mediaState.artist.isNotBlank() -> mediaState.artist
+                    mediaState.appLabel.isNotBlank() -> mediaState.appLabel
+                    else -> "Tap to open music"
+                }
+                Text(
+                    text = secondaryLine,
+                    style = MaterialTheme.typography.bodyMedium.copy(fontSize = subSp),
+                    color = if (mediaState.hasMedia) GlassColors.TextSecondary else GlassColors.TextTertiary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            val iconSz = (ctrlH * 0.54f).roundToInt().coerceIn(16, 24).dp
+            Surface(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(ctrlH.dp),
+                shape = CircleShape,
+                color = Color.White.copy(alpha = 0.08f),
+                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
+                onClick = onPrevious,
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = GlassIcons.SkipPrevious,
+                        contentDescription = "Previous",
+                        tint = GlassColors.TextPrimary,
+                        modifier = Modifier.size(iconSz),
+                    )
+                }
+            }
+
+            Surface(
+                modifier = Modifier
+                    .weight(1.35f)
+                    .height(ctrlH.dp),
+                shape = CircleShape,
+                color = if (mediaState.isPlaying) GlassColors.Accent else Color.White.copy(alpha = 0.12f),
+                border = BorderStroke(
+                    1.dp,
+                    if (mediaState.isPlaying) GlassColors.Accent else Color.White.copy(alpha = 0.16f),
+                ),
+                onClick = onPlayPause,
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = if (mediaState.isPlaying) GlassIcons.Pause else GlassIcons.PlayArrow,
+                        contentDescription = if (mediaState.isPlaying) "Pause" else "Play",
+                        tint = if (mediaState.isPlaying) Color(0xFF031420) else GlassColors.TextPrimary,
+                        modifier = Modifier.size(iconSz),
+                    )
+                }
+            }
+
+            Surface(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(ctrlH.dp),
+                shape = CircleShape,
+                color = Color.White.copy(alpha = 0.08f),
+                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
+                onClick = onNext,
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = GlassIcons.SkipNext,
+                        contentDescription = "Next",
+                        tint = GlassColors.TextPrimary,
+                        modifier = Modifier.size(iconSz),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ImmersiveBottomNavigationWidget(
+    navigationState: ControlPacket.NavigationState,
+    navIconBitmap: ImageBitmap?,
+    mediaIsPlaying: Boolean,
+    pillHeightDp: Int,
+    cornerRadius: Dp,
+    onOpenNavigation: () -> Unit,
+    onPlayPause: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val fallbackArrow = remember(navigationState.instruction) {
+        resolveFallbackNavArrow(navigationState.instruction)
+    }
+    val innerPad = if (pillHeightDp >= 104) 10 else 7
+    val usableH = (pillHeightDp - innerPad * 2).coerceAtLeast(54)
+    val badgeSize = (usableH * 0.48f).roundToInt().coerceIn(34, 56)
+    val ctrlH = (usableH * 0.42f).roundToInt().coerceIn(30, 44)
+    val distSp = if (pillHeightDp >= 104) 18.sp else 16.sp
+    val streetSp = if (pillHeightDp >= 104) 15.sp else 13.5.sp
+    val subSp = if (pillHeightDp >= 104) 12.5.sp else 11.sp
+
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(cornerRadius))
+            .background(
+                Brush.linearGradient(
+                    colors = listOf(Color(0xFF0C2920), Color(0xFF0D2126), Color(0xFF0E1824)),
+                )
+            )
+            .border(1.5.dp, NavEmerald.copy(alpha = 0.78f), RoundedCornerShape(cornerRadius))
+            .clickable(onClick = onOpenNavigation)
+            .padding(horizontal = (innerPad + 2).dp, vertical = innerPad.dp),
+        verticalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(if (pillHeightDp >= 104) 10.dp else 8.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(badgeSize.dp)
+                    .clip(RoundedCornerShape((badgeSize * 0.26f).roundToInt().dp))
+                    .background(NavEmerald.copy(alpha = 0.16f))
+                    .border(1.5.dp, NavEmerald.copy(alpha = 0.55f), RoundedCornerShape((badgeSize * 0.26f).roundToInt().dp)),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (navIconBitmap != null) {
+                    Image(
+                        bitmap = navIconBitmap,
+                        contentDescription = "Next turn",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(5.dp),
+                    )
+                } else {
+                    Icon(
+                        imageVector = fallbackArrow,
+                        contentDescription = "Next turn",
+                        tint = NavEmerald,
+                        modifier = Modifier.size((badgeSize * 0.62f).roundToInt().dp),
+                    )
+                }
+            }
+
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.Center,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    if (navigationState.distance.isNotBlank()) {
+                        Text(
+                            text = navigationState.distance,
+                            style = MaterialTheme.typography.titleMedium.copy(
+                                fontSize = distSp,
+                                fontWeight = FontWeight.ExtraBold,
+                                fontFeatureSettings = "tnum",
+                            ),
+                            color = NavEmerald,
+                            maxLines = 1,
+                        )
+                    }
+                    Text(
+                        text = navigationState.instruction.ifBlank {
+                            if (navigationState.distance.isNotBlank()) "Navigating" else "Google Maps"
+                        },
+                        style = MaterialTheme.typography.titleMedium.copy(
+                            fontSize = streetSp,
+                            fontWeight = FontWeight.Bold,
+                        ),
+                        color = GlassColors.TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                }
+                Text(
+                    text = navigationState.etaSummary.ifBlank { "Tap to return to Maps" },
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontSize = subSp,
+                        fontFeatureSettings = "tnum",
+                    ),
+                    color = GlassColors.TextSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = "Tap for Maps",
+                style = MaterialTheme.typography.labelMedium.copy(fontSize = subSp),
+                color = GlassColors.TextSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 8.dp),
+            )
+            Surface(
+                modifier = Modifier.height(ctrlH.dp),
+                shape = CircleShape,
+                color = if (mediaIsPlaying) NavEmerald.copy(alpha = 0.18f) else Color.White.copy(alpha = 0.08f),
+                border = BorderStroke(
+                    1.dp,
+                    if (mediaIsPlaying) NavEmerald.copy(alpha = 0.55f) else Color.White.copy(alpha = 0.16f),
+                ),
+                onClick = onPlayPause,
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Icon(
+                        imageVector = if (mediaIsPlaying) GlassIcons.Pause else GlassIcons.PlayArrow,
+                        contentDescription = if (mediaIsPlaying) "Pause" else "Play",
+                        tint = if (mediaIsPlaying) NavEmerald else GlassColors.TextPrimary,
+                        modifier = Modifier.size((ctrlH * 0.52f).roundToInt().coerceIn(15, 22).dp),
+                    )
+                    Text(
+                        text = if (mediaIsPlaying) "Music" else "Play",
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontSize = subSp,
+                            fontWeight = FontWeight.Bold,
+                        ),
+                        color = if (mediaIsPlaying) NavEmerald else GlassColors.TextPrimary,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ImmersiveBottomAssistantWidget(
+    assistantState: ControlPacket.AssistantState,
+    micRmsLevel: Float,
+    pillHeightDp: Int,
+    cornerRadius: Dp,
+    onCancel: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val phaseColor = when (assistantState.phase) {
+        AssistantPhase.LISTENING -> GlassColors.Accent
+        AssistantPhase.THINKING -> Color(0xFFA78BFA)
+        AssistantPhase.SPEAKING -> GlassColors.Ready
+        AssistantPhase.IDLE -> GlassColors.Accent
+    }
+    val titleText = when (assistantState.phase) {
+        AssistantPhase.LISTENING -> "Listening…"
+        AssistantPhase.THINKING -> "Thinking…"
+        AssistantPhase.SPEAKING -> "Gemini"
+        AssistantPhase.IDLE -> "Assistant"
+    }
+    val subText = assistantState.subtitle.ifBlank {
+        when (assistantState.phase) {
+            AssistantPhase.LISTENING -> if (assistantState.carMicInjected) "Car Mic active" else "Speak now"
+            AssistantPhase.THINKING -> "Processing request"
+            AssistantPhase.SPEAKING -> "Speaking via Car Audio"
+            AssistantPhase.IDLE -> ""
+        }
+    }
+    val innerPad = if (pillHeightDp >= 104) 10 else 7
+    val usableH = (pillHeightDp - innerPad * 2).coerceAtLeast(54)
+    val ctrlH = (usableH * 0.42f).roundToInt().coerceIn(30, 44)
+    val titleSp = if (pillHeightDp >= 104) 17.sp else 15.sp
+    val subSp = if (pillHeightDp >= 104) 13.sp else 11.5.sp
+
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(cornerRadius))
+            .background(
+                Brush.linearGradient(
+                    colors = listOf(Color(0xFF13233C), Color(0xFF1D2042), Color(0xFF102036)),
+                )
+            )
+            .border(1.5.dp, phaseColor.copy(alpha = 0.85f), RoundedCornerShape(cornerRadius))
+            .padding(horizontal = (innerPad + 2).dp, vertical = innerPad.dp),
+        verticalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            VoiceWaveVisualizer(
+                phase = assistantState.phase,
+                micRmsLevel = micRmsLevel,
+            )
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.Center,
+            ) {
+                Text(
+                    text = titleText,
+                    style = MaterialTheme.typography.titleMedium.copy(
+                        fontSize = titleSp,
+                        fontWeight = FontWeight.Bold,
+                    ),
+                    color = GlassColors.TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (subText.isNotBlank()) {
+                    Text(
+                        text = subText,
+                        style = MaterialTheme.typography.bodyMedium.copy(fontSize = subSp),
+                        color = phaseColor.copy(alpha = 0.94f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(ctrlH.dp),
+            shape = CircleShape,
+            color = Color.White.copy(alpha = 0.10f),
+            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.18f)),
+            onClick = onCancel,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
+            ) {
+                Icon(
+                    imageVector = GlassIcons.Close,
+                    contentDescription = "Cancel assistant",
+                    tint = GlassColors.TextPrimary,
+                    modifier = Modifier.size((ctrlH * 0.48f).roundToInt().coerceIn(14, 20).dp),
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = "Cancel",
+                    style = MaterialTheme.typography.labelLarge.copy(
+                        fontSize = subSp,
+                        fontWeight = FontWeight.Bold,
+                    ),
+                    color = GlassColors.TextPrimary,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ImmersiveClockSettingsSquare(
+    clockText: String,
+    sideDp: Int,
+    cornerRadius: Dp,
+    onClick: () -> Unit,
+) {
+    val clockSp = (sideDp * 0.215f).coerceIn(15f, 24f).sp
+    val gearSize = (sideDp * 0.34f).roundToInt().dp
+    Surface(
+        modifier = Modifier.size(sideDp.dp),
+        shape = RoundedCornerShape(cornerRadius),
+        color = TaskbarCardBg,
+        border = BorderStroke(1.dp, TaskbarBorder),
+        onClick = onClick,
+    ) {
+        Column(
+            modifier = Modifier.fillMaxSize(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy((sideDp * 0.08f).roundToInt().dp, Alignment.CenterVertically),
+        ) {
+            Text(
+                text = clockText,
+                style = MaterialTheme.typography.titleMedium.copy(
+                    fontSize = clockSp,
+                    fontWeight = FontWeight.ExtraBold,
+                    fontFeatureSettings = "tnum",
+                ),
+                color = GlassColors.TextPrimary,
+                maxLines = 1,
+            )
+            Icon(
+                imageVector = GlassIcons.Settings,
+                contentDescription = "Settings",
+                tint = GlassColors.TextSecondary,
+                modifier = Modifier.size(gearSize),
+            )
+        }
+    }
+}
+
 @Composable
 private fun SideCarTaskbar(
     isRightEdge: Boolean,
+    immersiveMode: Boolean,
     clockText: String,
     carLayoutMode: CarLayoutMode,
     mediaState: ControlPacket.MediaState,
@@ -383,6 +1176,7 @@ private fun SideCarTaskbar(
     hasRecentNotifications: Boolean,
     onOpenNotifications: () -> Unit,
     onAppsClick: () -> Unit,
+    onBackClick: () -> Unit,
     onDockAppTap: (String) -> Unit,
     onDockAppLongPress: (String) -> Unit,
     onMusicWidgetTap: () -> Unit,
@@ -392,6 +1186,12 @@ private fun SideCarTaskbar(
     onCycleLayoutMode: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
+    val topGap = if (immersiveMode) 6.dp else 8.dp
+    val midGap = if (immersiveMode) 7.dp else 10.dp
+    val bottomGap = if (immersiveMode) 7.dp else 9.dp
+    val primaryBtnSize = if (immersiveMode) 50.dp else 56.dp
+    val secondaryBtnSize = if (immersiveMode) 46.dp else 50.dp
+
     Row(
         modifier = Modifier
             .width(90.dp)
@@ -422,16 +1222,16 @@ private fun SideCarTaskbar(
                 .padding(
                     start = if (isRightEdge) 8.dp else 10.dp,
                     end = if (isRightEdge) 14.dp else 10.dp,
-                    top = 12.dp,
-                    bottom = 12.dp,
+                    top = if (immersiveMode) 10.dp else 12.dp,
+                    bottom = if (immersiveMode) 10.dp else 12.dp,
                 ),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.SpaceBetween,
         ) {
-            // Top: Clock + Settings
+            // Top: Clock + Settings + Apps Grid (+ Back button when Immersive Mode hides FYT bottom bar)
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(topGap),
             ) {
                 Surface(
                     shape = RoundedCornerShape(14.dp),
@@ -469,15 +1269,26 @@ private fun SideCarTaskbar(
                     contentDescription = "Apps",
                     tint = GlassColors.TextPrimary,
                     accent = false,
-                    size = 56.dp,
+                    size = primaryBtnSize,
                     onClick = onAppsClick,
                 )
+
+                if (immersiveMode) {
+                    TaskbarIconButton(
+                        icon = GlassIcons.ArrowBack,
+                        contentDescription = "Back",
+                        tint = GlassColors.TextPrimary,
+                        accent = false,
+                        size = secondaryBtnSize,
+                        onClick = onBackClick,
+                    )
+                }
             }
 
             // Middle: Live Background Navigation Tile OR Compact Now Playing Art Card + 2 Dock Apps
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(midGap),
             ) {
                 if (navigationState.shouldShowInPill) {
                     SideNavigationTile(
@@ -500,7 +1311,7 @@ private fun SideCarTaskbar(
                     DockAppShortcutButton(
                         entry = entry,
                         iconBitmap = bmp,
-                        size = 50.dp,
+                        size = secondaryBtnSize,
                         onTap = { onDockAppTap(entry.packageName) },
                         onLongPress = { onDockAppLongPress(entry.packageName) },
                     )
@@ -510,12 +1321,12 @@ private fun SideCarTaskbar(
             // Bottom: Alerts Bell + Split Toggle + Voice Assistant
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(9.dp),
+                verticalArrangement = Arrangement.spacedBy(bottomGap),
             ) {
                 TaskbarNotificationBellButton(
                     unreadCount = unreadNotificationCount,
                     hasRecent = hasRecentNotifications,
-                    size = 50.dp,
+                    size = secondaryBtnSize,
                     onClick = onOpenNotifications,
                 )
 
@@ -524,7 +1335,7 @@ private fun SideCarTaskbar(
                     contentDescription = "Split Layout",
                     tint = if (carLayoutMode.isSplit) GlassColors.Accent else GlassColors.TextPrimary,
                     accent = carLayoutMode.isSplit,
-                    size = 50.dp,
+                    size = secondaryBtnSize,
                     onClick = onCycleLayoutMode,
                 )
 
@@ -534,7 +1345,7 @@ private fun SideCarTaskbar(
                     tint = if (assistantActive) Color(0xFF041420) else GlassColors.Accent,
                     accent = assistantActive,
                     filledAccent = assistantActive,
-                    size = 50.dp,
+                    size = secondaryBtnSize,
                     onClick = onTriggerAssistant,
                 )
             }
@@ -1189,20 +2000,23 @@ private fun DockAppShortcutButton(
     entry: DockAppEntry,
     iconBitmap: ImageBitmap?,
     size: Dp,
+    cornerRadius: Dp = 15.dp,
+    innerPadding: Dp = 6.dp,
+    innerCornerRadius: Dp = 10.dp,
     onTap: () -> Unit,
     onLongPress: () -> Unit,
 ) {
     Box(
         modifier = Modifier
             .size(size)
-            .clip(RoundedCornerShape(15.dp))
+            .clip(RoundedCornerShape(cornerRadius))
             .background(TaskbarCardBg)
-            .border(1.dp, TaskbarBorder, RoundedCornerShape(15.dp))
+            .border(1.dp, TaskbarBorder, RoundedCornerShape(cornerRadius))
             .combinedClickable(
                 onClick = onTap,
                 onLongClick = onLongPress,
             )
-            .padding(6.dp),
+            .padding(innerPadding),
         contentAlignment = Alignment.Center,
     ) {
         if (iconBitmap != null) {
@@ -1212,7 +2026,7 @@ private fun DockAppShortcutButton(
                 contentScale = ContentScale.Fit,
                 modifier = Modifier
                     .fillMaxSize()
-                    .clip(RoundedCornerShape(10.dp)),
+                    .clip(RoundedCornerShape(innerCornerRadius)),
             )
         } else {
             Text(
@@ -1266,13 +2080,17 @@ private fun TaskbarNotificationBellButton(
     unreadCount: Int,
     hasRecent: Boolean,
     size: Dp,
+    iconSize: Dp = 21.dp,
+    cornerRadius: Dp = 16.dp,
     onClick: () -> Unit,
 ) {
     val highlight = unreadCount > 0
+    val badgeSize = (size.value * 0.27f).roundToInt().coerceIn(19, 28).dp
+    val badgePad = if (size >= 72.dp) 5.dp else 2.dp
     Box(modifier = Modifier.size(size)) {
         Surface(
             modifier = Modifier.fillMaxSize(),
-            shape = RoundedCornerShape(16.dp),
+            shape = RoundedCornerShape(cornerRadius),
             color = if (highlight) GlassColors.AccentSoft else TaskbarCardBg,
             border = BorderStroke(
                 width = 1.dp,
@@ -1289,7 +2107,7 @@ private fun TaskbarNotificationBellButton(
                         hasRecent -> GlassColors.TextPrimary
                         else -> GlassColors.TextSecondary
                     },
-                    modifier = Modifier.size(21.dp),
+                    modifier = Modifier.size(iconSize),
                 )
             }
         }
@@ -1298,8 +2116,8 @@ private fun TaskbarNotificationBellButton(
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
-                    .padding(2.dp)
-                    .size(19.dp)
+                    .padding(badgePad)
+                    .size(badgeSize)
                     .clip(CircleShape)
                     .background(GlassColors.Accent)
                     .border(1.5.dp, TaskbarSurfaceBg, CircleShape),
@@ -1308,7 +2126,7 @@ private fun TaskbarNotificationBellButton(
                 Text(
                     text = if (unreadCount > 9) "9+" else unreadCount.toString(),
                     style = MaterialTheme.typography.labelMedium.copy(
-                        fontSize = 10.sp,
+                        fontSize = (badgeSize.value * 0.54f).coerceIn(10f, 14f).sp,
                         fontWeight = FontWeight.Bold,
                     ),
                     color = Color(0xFF031420),
@@ -1319,8 +2137,8 @@ private fun TaskbarNotificationBellButton(
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
-                    .padding(6.dp)
-                    .size(7.dp)
+                    .padding(if (size >= 72.dp) 8.dp else 6.dp)
+                    .size(if (size >= 72.dp) 9.dp else 7.dp)
                     .clip(CircleShape)
                     .background(GlassColors.Accent.copy(alpha = 0.7f)),
             )
@@ -1337,10 +2155,12 @@ private fun TaskbarIconButton(
     size: Dp,
     onClick: () -> Unit,
     filledAccent: Boolean = false,
+    iconSize: Dp = 22.dp,
+    cornerRadius: Dp = 16.dp,
 ) {
     Surface(
         modifier = Modifier.size(size),
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(cornerRadius),
         color = when {
             filledAccent -> GlassColors.Accent
             accent -> GlassColors.AccentSoft
@@ -1357,7 +2177,7 @@ private fun TaskbarIconButton(
                 imageVector = icon,
                 contentDescription = contentDescription,
                 tint = tint,
-                modifier = Modifier.size(22.dp),
+                modifier = Modifier.size(iconSize),
             )
         }
     }

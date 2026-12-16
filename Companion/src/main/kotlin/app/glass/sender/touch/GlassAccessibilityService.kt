@@ -3,11 +3,17 @@ package app.glass.sender.touch
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.graphics.Path
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import app.glass.protocol.ControlPacket
 import app.glass.protocol.CoordinateMapper
 import app.glass.protocol.NavAction
@@ -107,6 +113,138 @@ class GlassAccessibilityService : AccessibilityService() {
             }
             performGlobalAction(globalAction)
         }
+    }
+
+    /**
+     * Finds and clicks a matching clickable UI control (e.g., Google Maps' in-navigation Gemini
+     * spark button or the standalone Gemini app's voice mic button) on the specified Car
+     * VirtualDisplay (`displayId`) without disturbing the phone's primary display.
+     */
+    fun tapMatchingNodeOnDisplay(
+        displayId: Int,
+        allowedPackages: Set<String>,
+        matchKeywords: List<String>,
+        excludeKeywords: List<String> = emptyList(),
+    ): Boolean {
+        if (displayId < 0 || matchKeywords.isEmpty()) return false
+        val result = AtomicBoolean(false)
+        val latch = CountDownLatch(1)
+        val lowerMatches = matchKeywords.map { it.lowercase(Locale.US) }
+        val lowerExcludes = excludeKeywords.map { it.lowercase(Locale.US) }
+
+        mainHandler.post {
+            try {
+                val roots = collectRootNodesForDisplay(displayId, allowedPackages)
+                var bestNode: AccessibilityNodeInfo? = null
+                var bestScore = Int.MAX_VALUE
+
+                for (root in roots) {
+                    val queue = ArrayDeque<AccessibilityNodeInfo>()
+                    queue.add(root)
+                    var visited = 0
+                    while (queue.isNotEmpty() && visited < 400) {
+                        val node = queue.removeFirst()
+                        visited++
+                        if (!node.isVisibleToUser) continue
+
+                        val desc = node.contentDescription?.toString()?.trim().orEmpty()
+                        val txt = node.text?.toString()?.trim().orEmpty()
+                        val viewId = node.viewIdResourceName.orEmpty()
+                        val combined = "$desc $txt".trim().lowercase(Locale.US)
+                        val combinedWithId = "$combined ${viewId.lowercase(Locale.US)}"
+
+                        if (combined.isNotEmpty() && lowerExcludes.none { combined.contains(it) }) {
+                            val matchIdx = lowerMatches.indexOfFirst { kw ->
+                                combined == kw || combined.contains(kw) || combinedWithId.contains(kw)
+                            }
+                            if (matchIdx in 0 until bestScore) {
+                                val clickableTarget = findClickableAncestorOrSelf(node)
+                                if (clickableTarget != null) {
+                                    bestScore = matchIdx
+                                    bestNode = clickableTarget
+                                    if (matchIdx == 0) break
+                                }
+                            }
+                        }
+
+                        val childCount = node.childCount
+                        for (i in 0 until childCount) {
+                            node.getChild(i)?.let { queue.add(it) }
+                        }
+                    }
+                    if (bestScore == 0) break
+                }
+
+                val target = bestNode
+                if (target != null) {
+                    val clicked = runCatching {
+                        target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                    }.getOrDefault(false)
+                    if (clicked) {
+                        Log.i(
+                            TAG,
+                            "Clicked native node on display=$displayId desc='${target.contentDescription}' text='${target.text}'",
+                        )
+                        result.set(true)
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "tapMatchingNodeOnDisplay($displayId) failed: ${e.message}")
+            } finally {
+                latch.countDown()
+            }
+        }
+        runCatching { latch.await(400L, TimeUnit.MILLISECONDS) }
+        return result.get()
+    }
+
+    private fun collectRootNodesForDisplay(
+        displayId: Int,
+        allowedPackages: Set<String>,
+    ): List<AccessibilityNodeInfo> {
+        val roots = ArrayList<AccessibilityNodeInfo>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val allDisplays = runCatching { windowsOnAllDisplays }.getOrNull()
+            val displayWindows = allDisplays?.get(displayId).orEmpty()
+            for (win in displayWindows) {
+                val root = runCatching { win.root }.getOrNull() ?: continue
+                val pkg = root.packageName?.toString().orEmpty()
+                if (allowedPackages.isEmpty() || pkg in allowedPackages) {
+                    roots.add(root)
+                }
+            }
+        }
+        if (roots.isEmpty() && displayId == 0) {
+            val defaultWindows = runCatching { windows }.getOrNull().orEmpty()
+            for (win in defaultWindows) {
+                val root = runCatching { win.root }.getOrNull() ?: continue
+                val pkg = root.packageName?.toString().orEmpty()
+                if (allowedPackages.isEmpty() || pkg in allowedPackages) {
+                    roots.add(root)
+                }
+            }
+            if (roots.isEmpty()) {
+                val activeRoot = runCatching { rootInActiveWindow }.getOrNull()
+                if (activeRoot != null) {
+                    val pkg = activeRoot.packageName?.toString().orEmpty()
+                    if (allowedPackages.isEmpty() || pkg in allowedPackages) {
+                        roots.add(activeRoot)
+                    }
+                }
+            }
+        }
+        return roots
+    }
+
+    private fun findClickableAncestorOrSelf(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        var cur: AccessibilityNodeInfo? = node
+        var depth = 0
+        while (cur != null && depth < 4) {
+            if (cur.isClickable && cur.isEnabled) return cur
+            cur = cur.parent
+            depth++
+        }
+        return if (node.isEnabled) node else null
     }
 
     private fun handleTouchOnMain(action: TouchAction, pointerId: Int, x: Float, y: Float) {

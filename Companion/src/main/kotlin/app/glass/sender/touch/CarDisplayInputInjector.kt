@@ -271,23 +271,28 @@ class CarDisplayInputInjector(
         spec: SplitLayoutSpec,
         pane: VisualPane,
     ): Pair<Float, Float> {
-        if (pane == VisualPane.PIP) {
-            val pip = spec.pipRect ?: spec.primaryRect
-            val normX = ((canvasX - pip.x) / pip.width.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
-            val normY = ((canvasY - pip.y) / pip.height.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
-            val localX = normX * (GlassConstants.PIP_DISPLAY_WIDTH - 1).toFloat()
-            val localY = normY * (GlassConstants.PIP_DISPLAY_HEIGHT - 1).toFloat()
-            return localX to localY
+        val (rect, vdW, vdH) = when (pane) {
+            VisualPane.PIP -> Triple(
+                spec.pipRect ?: spec.primaryRect,
+                spec.pipDisplayWidth,
+                spec.pipDisplayHeight,
+            )
+            VisualPane.PRIMARY -> Triple(
+                spec.primaryRect,
+                spec.primaryDisplayWidth,
+                spec.primaryDisplayHeight,
+            )
+            VisualPane.SECONDARY -> {
+                val r = if (spec.isSplit) spec.secondaryRect ?: spec.primaryRect else spec.primaryRect
+                val w = if (spec.isSplit) spec.secondaryDisplayWidth else spec.primaryDisplayWidth
+                val h = if (spec.isSplit) spec.secondaryDisplayHeight else spec.primaryDisplayHeight
+                Triple(r, w, h)
+            }
         }
-        val rect = if (!spec.isSplit || pane == VisualPane.PRIMARY) {
-            spec.primaryRect
-        } else {
-            spec.secondaryRect ?: spec.primaryRect
-        }
-        val maxX = (rect.width - 1).coerceAtLeast(0).toFloat()
-        val maxY = (rect.height - 1).coerceAtLeast(0).toFloat()
-        val localX = (canvasX - rect.x).coerceIn(0f, maxX)
-        val localY = (canvasY - rect.y).coerceIn(0f, maxY)
+        val normX = ((canvasX - rect.x) / rect.width.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
+        val normY = ((canvasY - rect.y) / rect.height.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
+        val localX = normX * (vdW - 1).coerceAtLeast(0).toFloat()
+        val localY = normY * (vdH - 1).coerceAtLeast(0).toFloat()
         return localX to localY
     }
 

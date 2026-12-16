@@ -122,6 +122,7 @@ fun ReceiverDashboardScreen(
     onStopPhoneSpeak: () -> Unit,
     onSelectPreset: (QualityPreset) -> Unit,
     onSelectTaskbarPosition: (TaskbarPosition) -> Unit,
+    onToggleImmersiveMode: (Boolean) -> Unit,
     onSelectCarLayoutMode: (CarLayoutMode) -> Unit,
     onSetSwcVoiceKeyCode: (Int) -> Unit,
     onSetSwcPlayPauseKeyCode: (Int) -> Unit,
@@ -337,6 +338,8 @@ fun ReceiverDashboardScreen(
             onSelectPreset = onSelectPreset,
             selectedTaskbarPosition = uiState.settings.taskbarPosition,
             onSelectTaskbarPosition = onSelectTaskbarPosition,
+            immersiveMode = uiState.settings.immersiveMode,
+            onToggleImmersiveMode = onToggleImmersiveMode,
             selectedCarLayoutMode = uiState.settings.carLayoutMode,
             onSelectCarLayoutMode = onSelectCarLayoutMode,
             wifiAudioEnabled = uiState.settings.wifiAudioEnabled,
@@ -841,6 +844,8 @@ internal fun ReceiverSettingsSheet(
     onSelectPreset: (QualityPreset) -> Unit,
     selectedTaskbarPosition: TaskbarPosition,
     onSelectTaskbarPosition: (TaskbarPosition) -> Unit,
+    immersiveMode: Boolean,
+    onToggleImmersiveMode: (Boolean) -> Unit,
     selectedCarLayoutMode: CarLayoutMode,
     onSelectCarLayoutMode: (CarLayoutMode) -> Unit,
     wifiAudioEnabled: Boolean,
@@ -956,6 +961,26 @@ internal fun ReceiverSettingsSheet(
                             SelectionRadioDot(selected = selected)
                         }
                     }
+                }
+
+                // Immersive Fullscreen Mode toggle (hides headunit bottom bar + expands Bottom Taskbar with 4 apps & Back)
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(GlassColors.CardTop, GlassColors.CardBottom),
+                            )
+                        )
+                        .border(1.dp, GlassColors.Hairline, RoundedCornerShape(20.dp)),
+                ) {
+                    SettingsToggleRow(
+                        title = "Immersive Fullscreen Mode",
+                        subtitle = "Hides the head unit bottom bar (swipe up anytime), adds a Back button, and expands the Bottom Taskbar with 4 apps & larger controls",
+                        checked = immersiveMode,
+                        onCheckedChange = onToggleImmersiveMode,
+                    )
                 }
             }
 

@@ -33,6 +33,7 @@ data class ReceiverSettings(
     val wifiAudioEnabled: Boolean = true,
     val qualityPreset: QualityPreset = QualityPreset.BALANCED,
     val taskbarPosition: TaskbarPosition = TaskbarPosition.BOTTOM,
+    val immersiveMode: Boolean = false,
     val carLayoutMode: CarLayoutMode = CarLayoutMode.FULL,
     val manualIp: String = "",
     val lastConnectedHost: String = "",
@@ -114,6 +115,11 @@ class ReceiverPreferences(context: Context) {
     fun setTaskbarPosition(position: TaskbarPosition) {
         prefs.edit().putString(KEY_TASKBAR_POSITION, position.name).apply()
         _settings.value = _settings.value.copy(taskbarPosition = position)
+    }
+
+    fun setImmersiveMode(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_IMMERSIVE_MODE, enabled).apply()
+        _settings.value = _settings.value.copy(immersiveMode = enabled)
     }
 
     fun setCarLayoutMode(mode: CarLayoutMode) {
@@ -225,6 +231,7 @@ class ReceiverPreferences(context: Context) {
             wifiAudioEnabled = prefs.getBoolean(KEY_WIFI_AUDIO, true),
             qualityPreset = preset,
             taskbarPosition = taskbarPosition,
+            immersiveMode = prefs.getBoolean(KEY_IMMERSIVE_MODE, false),
             carLayoutMode = layoutMode,
             manualIp = prefs.getString(KEY_MANUAL_IP, "").orEmpty(),
             lastConnectedHost = prefs.getString(KEY_LAST_HOST, "").orEmpty(),
@@ -257,6 +264,7 @@ class ReceiverPreferences(context: Context) {
         private const val KEY_WIFI_AUDIO = "wifi_audio_enabled"
         private const val KEY_QUALITY_PRESET = "quality_preset"
         private const val KEY_TASKBAR_POSITION = "taskbar_position"
+        private const val KEY_IMMERSIVE_MODE = "immersive_mode"
         private const val KEY_CAR_LAYOUT_MODE = "car_layout_mode"
         private const val KEY_MANUAL_IP = "manual_ip"
         private const val KEY_LAST_HOST = "last_connected_host"

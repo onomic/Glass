@@ -70,6 +70,7 @@ class SplitScreenGlCompositor(
     private var oesBorderWidthLoc = 0
     private var oesBgColorLoc = 0
     private var oesTransparentBgLoc = 0
+    private var oesUvStepLoc = 0
 
     private val slotTexIds = IntArray(SLOT_COUNT)
     private val slotTextures = arrayOfNulls<SurfaceTexture>(SLOT_COUNT)
@@ -123,12 +124,10 @@ class SplitScreenGlCompositor(
             try {
                 initEglAndGl()
                 val spec = currentSpec
-                val pRect = spec.primaryRect
-                val sRect = spec.secondaryRect
                 val defaultSizes = arrayOf(
-                    pRect.width to pRect.height,
-                    (sRect?.width ?: maxOf(2, (spec.canvasWidth / 2) and 1.inv())) to (sRect?.height ?: pRect.height),
-                    GlassConstants.PIP_DISPLAY_WIDTH to GlassConstants.PIP_DISPLAY_HEIGHT,
+                    spec.primaryDisplayWidth to spec.primaryDisplayHeight,
+                    spec.secondaryDisplayWidth to spec.secondaryDisplayHeight,
+                    spec.pipDisplayWidth to spec.pipDisplayHeight,
                 )
                 for (slot in 0 until SLOT_COUNT) {
                     val (w, h) = defaultSizes[slot]
@@ -175,18 +174,22 @@ class SplitScreenGlCompositor(
             pipSlotIndex = if (pipSlot in 0 until SLOT_COUNT) pipSlot else -1
             activeVisualPane = activePane
 
-            val primary = spec.primaryRect
-            if (primary.width >= 2 && primary.height >= 2) {
-                slotTextures[primarySlotIndex]?.setDefaultBufferSize(primary.width, primary.height)
+            if (spec.primaryDisplayWidth >= 2 && spec.primaryDisplayHeight >= 2) {
+                slotTextures[primarySlotIndex]?.setDefaultBufferSize(
+                    spec.primaryDisplayWidth,
+                    spec.primaryDisplayHeight,
+                )
             }
-            val secondary = spec.secondaryRect
-            if (secondary != null && secondary.width >= 2 && secondary.height >= 2) {
-                slotTextures[secondarySlotIndex]?.setDefaultBufferSize(secondary.width, secondary.height)
+            if (spec.secondaryRect != null && spec.secondaryDisplayWidth >= 2 && spec.secondaryDisplayHeight >= 2) {
+                slotTextures[secondarySlotIndex]?.setDefaultBufferSize(
+                    spec.secondaryDisplayWidth,
+                    spec.secondaryDisplayHeight,
+                )
             }
             if (pipSlotIndex in 0 until SLOT_COUNT) {
                 slotTextures[pipSlotIndex]?.setDefaultBufferSize(
-                    GlassConstants.PIP_DISPLAY_WIDTH,
-                    GlassConstants.PIP_DISPLAY_HEIGHT,
+                    spec.pipDisplayWidth,
+                    spec.pipDisplayHeight,
                 )
             }
             renderFrameLocked()
@@ -312,6 +315,7 @@ class SplitScreenGlCompositor(
         oesBorderWidthLoc = GLES20.glGetUniformLocation(oesProgram, "uBorderWidth")
         oesBgColorLoc = GLES20.glGetUniformLocation(oesProgram, "uBgColor")
         oesTransparentBgLoc = GLES20.glGetUniformLocation(oesProgram, "uTransparentBg")
+        oesUvStepLoc = GLES20.glGetUniformLocation(oesProgram, "uUvStep")
 
         GLES20.glGenTextures(SLOT_COUNT, slotTexIds, 0)
         for (slot in 0 until SLOT_COUNT) {
@@ -379,6 +383,8 @@ class SplitScreenGlCompositor(
                     texId = slotTexIds[pSlot],
                     texMatrix = slotMatrices[pSlot],
                     rect = spec.primaryRect,
+                    sourceWidth = spec.primaryDisplayWidth,
+                    sourceHeight = spec.primaryDisplayHeight,
                     canvasHeight = spec.canvasHeight,
                     radiusPx = radius,
                     activeHighlight = false,
@@ -392,6 +398,8 @@ class SplitScreenGlCompositor(
                     texId = slotTexIds[pSlot],
                     texMatrix = slotMatrices[pSlot],
                     rect = spec.primaryRect,
+                    sourceWidth = spec.primaryDisplayWidth,
+                    sourceHeight = spec.primaryDisplayHeight,
                     canvasHeight = spec.canvasHeight,
                     radiusPx = radius,
                     activeHighlight = activeVisualPane == VisualPane.PRIMARY,
@@ -403,6 +411,8 @@ class SplitScreenGlCompositor(
                     texId = slotTexIds[sSlot],
                     texMatrix = slotMatrices[sSlot],
                     rect = secRect,
+                    sourceWidth = spec.secondaryDisplayWidth,
+                    sourceHeight = spec.secondaryDisplayHeight,
                     canvasHeight = spec.canvasHeight,
                     radiusPx = radius,
                     activeHighlight = activeVisualPane == VisualPane.SECONDARY,
@@ -420,6 +430,8 @@ class SplitScreenGlCompositor(
                 texId = slotTexIds[pipSlot],
                 texMatrix = slotMatrices[pipSlot],
                 rect = pipRect,
+                sourceWidth = spec.pipDisplayWidth,
+                sourceHeight = spec.pipDisplayHeight,
                 canvasHeight = spec.canvasHeight,
                 radiusPx = spec.pipCornerRadiusPx.toFloat(),
                 activeHighlight = true,
@@ -438,6 +450,8 @@ class SplitScreenGlCompositor(
         texId: Int,
         texMatrix: FloatArray,
         rect: PaneRect,
+        sourceWidth: Int,
+        sourceHeight: Int,
         canvasHeight: Int,
         radiusPx: Float,
         activeHighlight: Boolean,
@@ -454,6 +468,17 @@ class SplitScreenGlCompositor(
         GLES20.glUniform1f(oesRadiusLoc, radiusPx)
         GLES20.glUniform4f(oesBgColorLoc, BG_R, BG_G, BG_B, 1.0f)
         GLES20.glUniform1f(oesTransparentBgLoc, if (isFloatingPip) 1.0f else 0.0f)
+        // Enable crisp 4-tap 2x2 sub-pixel supersampling when downscaling a Phone-DPI VirtualDisplay
+        val supersampled = sourceWidth > rect.width * 1.25f || sourceHeight > rect.height * 1.25f
+        if (supersampled) {
+            GLES20.glUniform2f(
+                oesUvStepLoc,
+                0.25f / rect.width.coerceAtLeast(1).toFloat(),
+                0.25f / rect.height.coerceAtLeast(1).toFloat(),
+            )
+        } else {
+            GLES20.glUniform2f(oesUvStepLoc, 0f, 0f)
+        }
 
         when {
             isFloatingPip -> {
@@ -529,10 +554,12 @@ class SplitScreenGlCompositor(
             attribute vec2 aTexCoord;
             uniform mat4 uTexMatrix;
             uniform vec2 uSize;
+            varying vec2 vBaseUv;
             varying vec2 vTexCoord;
             varying vec2 vLocalPos;
             void main() {
                 gl_Position = vec4(aPosition, 0.0, 1.0);
+                vBaseUv = aTexCoord;
                 vTexCoord = (uTexMatrix * vec4(aTexCoord, 0.0, 1.0)).xy;
                 vLocalPos = aTexCoord * uSize;
             }
@@ -542,12 +569,15 @@ class SplitScreenGlCompositor(
             #extension GL_OES_EGL_image_external : require
             precision highp float;
             uniform samplerExternalOES uTexture;
+            uniform mat4 uTexMatrix;
             uniform vec2 uSize;
+            uniform vec2 uUvStep;
             uniform float uRadius;
             uniform vec4 uBorderColor;
             uniform float uBorderWidth;
             uniform vec4 uBgColor;
             uniform float uTransparentBg;
+            varying vec2 vBaseUv;
             varying vec2 vTexCoord;
             varying vec2 vLocalPos;
             void main() {
@@ -557,7 +587,20 @@ class SplitScreenGlCompositor(
                 float dist = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - uRadius;
 
                 float cardAlpha = 1.0 - smoothstep(-0.75, 0.75, dist);
-                vec3 texRgb = texture2D(uTexture, vTexCoord).rgb;
+                vec3 texRgb;
+                if (uUvStep.x > 0.0) {
+                    vec2 uv0 = clamp(vBaseUv + vec2(-uUvStep.x, -uUvStep.y), 0.001, 0.999);
+                    vec2 uv1 = clamp(vBaseUv + vec2( uUvStep.x, -uUvStep.y), 0.001, 0.999);
+                    vec2 uv2 = clamp(vBaseUv + vec2(-uUvStep.x,  uUvStep.y), 0.001, 0.999);
+                    vec2 uv3 = clamp(vBaseUv + vec2( uUvStep.x,  uUvStep.y), 0.001, 0.999);
+                    vec3 c0 = texture2D(uTexture, (uTexMatrix * vec4(uv0, 0.0, 1.0)).xy).rgb;
+                    vec3 c1 = texture2D(uTexture, (uTexMatrix * vec4(uv1, 0.0, 1.0)).xy).rgb;
+                    vec3 c2 = texture2D(uTexture, (uTexMatrix * vec4(uv2, 0.0, 1.0)).xy).rgb;
+                    vec3 c3 = texture2D(uTexture, (uTexMatrix * vec4(uv3, 0.0, 1.0)).xy).rgb;
+                    texRgb = (c0 + c1 + c2 + c3) * 0.25;
+                } else {
+                    texRgb = texture2D(uTexture, vTexCoord).rgb;
+                }
 
                 float rimMask = smoothstep(-uBorderWidth - 0.55, -uBorderWidth + 0.45, dist);
                 vec3 cardRgb = mix(texRgb, uBorderColor.rgb, rimMask * uBorderColor.a);

@@ -17,10 +17,22 @@ enum class DisplayMode(val title: String, val subtitle: String) {
     ),
 }
 
+enum class AssistantEngineMode(val title: String, val subtitle: String) {
+    NATIVE_GEMINI(
+        title = "Native Gemini (Recommended)",
+        subtitle = "Maps Gemini while navigating · Phone Gemini everywhere else",
+    ),
+    GLASS_AI(
+        title = "Glass AI (Car Mic Fallback)",
+        subtitle = "Uses head unit Wi-Fi mic + Gemini API (for no Bluetooth / buried phone)",
+    ),
+}
+
 data class SenderSettings(
     val displayMode: DisplayMode = DisplayMode.CAR_DISPLAY,
     val autoStartOnConnect: Boolean = false,
     val autoDashBlackout: Boolean = true,
+    val physicalScreenOff: Boolean = false,
     val wifiAudioEnabled: Boolean = true,
     val carDisplayDpi: Int = GlassConstants.DEFAULT_CAR_DISPLAY_DPI,
     val pinnedPackages: List<String> = emptyList(),
@@ -28,6 +40,11 @@ data class SenderSettings(
     val geminiApiKey: String = "",
     val geminiVoiceName: String = "Kore",
     val useGeminiTts: Boolean = true,
+    val autoOpenMapsOnStart: Boolean = true,
+    val mapsFreeDriveDefault: Boolean = true,
+    val ytmTabletStackedLayout: Boolean = true,
+    val assistantEngineMode: AssistantEngineMode = AssistantEngineMode.NATIVE_GEMINI,
+    val aiSmartRepliesEnabled: Boolean = true,
 )
 
 class SenderPreferences(context: Context) {
@@ -50,6 +67,11 @@ class SenderPreferences(context: Context) {
     fun setAutoDashBlackout(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_AUTO_BLACKOUT, enabled).apply()
         _settings.value = _settings.value.copy(autoDashBlackout = enabled)
+    }
+
+    fun setPhysicalScreenOff(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_PHYSICAL_SCREEN_OFF, enabled).apply()
+        _settings.value = _settings.value.copy(physicalScreenOff = enabled)
     }
 
     fun setWifiAudioEnabled(enabled: Boolean) {
@@ -101,15 +123,44 @@ class SenderPreferences(context: Context) {
         _settings.value = _settings.value.copy(useGeminiTts = enabled)
     }
 
+    fun setAutoOpenMapsOnStart(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_OPEN_MAPS, enabled).apply()
+        _settings.value = _settings.value.copy(autoOpenMapsOnStart = enabled)
+    }
+
+    fun setMapsFreeDriveDefault(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_MAPS_FREE_DRIVE, enabled).apply()
+        _settings.value = _settings.value.copy(mapsFreeDriveDefault = enabled)
+    }
+
+    fun setYtmTabletStackedLayout(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_YTM_TABLET_STACKED, enabled).apply()
+        _settings.value = _settings.value.copy(ytmTabletStackedLayout = enabled)
+    }
+
+    fun setAssistantEngineMode(mode: AssistantEngineMode) {
+        prefs.edit().putString(KEY_ASSISTANT_ENGINE_MODE, mode.name).apply()
+        _settings.value = _settings.value.copy(assistantEngineMode = mode)
+    }
+
+    fun setAiSmartRepliesEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AI_SMART_REPLIES, enabled).apply()
+        _settings.value = _settings.value.copy(aiSmartRepliesEnabled = enabled)
+    }
+
     private fun load(): SenderSettings {
         val modeName = prefs.getString(KEY_DISPLAY_MODE, DisplayMode.CAR_DISPLAY.name)
         val mode = DisplayMode.entries.firstOrNull { it.name == modeName } ?: DisplayMode.CAR_DISPLAY
+        val assistModeName = prefs.getString(KEY_ASSISTANT_ENGINE_MODE, AssistantEngineMode.NATIVE_GEMINI.name)
+        val assistMode = AssistantEngineMode.entries.firstOrNull { it.name == assistModeName }
+            ?: AssistantEngineMode.NATIVE_GEMINI
         val rawPins = prefs.getString(KEY_PINNED_PACKAGES, "").orEmpty()
         val pins = rawPins.split(',').map { it.trim() }.filter { it.isNotEmpty() }
         return SenderSettings(
             displayMode = mode,
             autoStartOnConnect = prefs.getBoolean(KEY_AUTO_START, false),
             autoDashBlackout = prefs.getBoolean(KEY_AUTO_BLACKOUT, true),
+            physicalScreenOff = prefs.getBoolean(KEY_PHYSICAL_SCREEN_OFF, false),
             wifiAudioEnabled = prefs.getBoolean(KEY_WIFI_AUDIO, true),
             carDisplayDpi = prefs.getInt(KEY_CAR_DPI, GlassConstants.DEFAULT_CAR_DISPLAY_DPI),
             pinnedPackages = pins,
@@ -117,6 +168,11 @@ class SenderPreferences(context: Context) {
             geminiApiKey = prefs.getString(KEY_GEMINI_API_KEY, "").orEmpty().trim(),
             geminiVoiceName = prefs.getString(KEY_GEMINI_VOICE_NAME, "Kore").orEmpty().trim().ifEmpty { "Kore" },
             useGeminiTts = prefs.getBoolean(KEY_USE_GEMINI_TTS, true),
+            autoOpenMapsOnStart = prefs.getBoolean(KEY_AUTO_OPEN_MAPS, true),
+            mapsFreeDriveDefault = prefs.getBoolean(KEY_MAPS_FREE_DRIVE, true),
+            ytmTabletStackedLayout = prefs.getBoolean(KEY_YTM_TABLET_STACKED, true),
+            assistantEngineMode = assistMode,
+            aiSmartRepliesEnabled = prefs.getBoolean(KEY_AI_SMART_REPLIES, true),
         )
     }
 
@@ -125,6 +181,7 @@ class SenderPreferences(context: Context) {
         private const val KEY_DISPLAY_MODE = "display_mode"
         private const val KEY_AUTO_START = "auto_start_on_connect"
         private const val KEY_AUTO_BLACKOUT = "auto_dash_blackout"
+        private const val KEY_PHYSICAL_SCREEN_OFF = "physical_screen_off"
         private const val KEY_WIFI_AUDIO = "wifi_audio_enabled"
         private const val KEY_CAR_DPI = "car_display_dpi"
         private const val KEY_PINNED_PACKAGES = "pinned_packages"
@@ -132,5 +189,10 @@ class SenderPreferences(context: Context) {
         private const val KEY_GEMINI_API_KEY = "gemini_api_key"
         private const val KEY_GEMINI_VOICE_NAME = "gemini_voice_name"
         private const val KEY_USE_GEMINI_TTS = "use_gemini_tts"
+        private const val KEY_AUTO_OPEN_MAPS = "auto_open_maps_on_start"
+        private const val KEY_MAPS_FREE_DRIVE = "maps_free_drive_default"
+        private const val KEY_YTM_TABLET_STACKED = "ytm_tablet_stacked_layout"
+        private const val KEY_ASSISTANT_ENGINE_MODE = "assistant_engine_mode"
+        private const val KEY_AI_SMART_REPLIES = "ai_smart_replies_enabled"
     }
 }

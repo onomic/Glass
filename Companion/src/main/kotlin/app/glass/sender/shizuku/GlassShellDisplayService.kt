@@ -2,6 +2,7 @@ package app.glass.sender.shizuku
 
 import android.annotation.SuppressLint
 import android.app.ActivityOptions
+import android.app.SearchManager
 import android.content.AttributionSource
 import android.content.ComponentName
 import android.content.Context
@@ -17,8 +18,10 @@ import android.media.AudioPlaybackConfiguration
 import android.media.AudioRecord
 import android.media.AudioRecordingConfiguration
 import android.media.MediaRecorder
+import android.net.Uri
 import android.os.Binder
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
@@ -103,6 +106,23 @@ class GlassShellDisplayService : IGlassShellService.Stub {
     @Volatile
     private var lastRoutedMapsMs: Long = 0L
 
+    @Volatile
+    private var mapsPassThroughUntilMs: Long = 0L
+
+    @Volatile
+    private var mapsInFreeDriveMode: Boolean = false
+
+    @Volatile
+    private var lastTouchedDisplayId: Int = -1
+
+    @Volatile
+    private var lastTouchDownMs: Long = 0L
+
+    private val displayPowerLock = Any()
+
+    @Volatile
+    private var physicalDisplayForcedOff: Boolean = false
+
     private val mapsTrackerRunnable = object : Runnable {
         override fun run() {
             if (!navRoutingGuardEnabled) return
@@ -113,7 +133,8 @@ class GlassShellDisplayService : IGlassShellService.Stub {
 
     private var linkedClientToken: IBinder? = null
     private val clientDeathRecipient = IBinder.DeathRecipient {
-        Log.w(TAG, "Client process died — releasing all Car VirtualDisplays, audio, PiP, rotation, and routing guards")
+        Log.w(TAG, "Client process died — releasing all Car VirtualDisplays, audio, PiP, rotation, screen power, and routing guards")
+        restorePhysicalDisplayPowerIfNeeded()
         stopAudioCapture()
         setNavigationRoutingGuard(false)
         restoreForceResizableLocked()
@@ -276,6 +297,7 @@ class GlassShellDisplayService : IGlassShellService.Stub {
     }
 
     override fun releaseAllDisplays() {
+        restorePhysicalDisplayPowerIfNeeded()
         setNavigationRoutingGuard(false)
         restoreForceResizableLocked()
         restoreAllSuppressedPip()
@@ -384,6 +406,8 @@ class GlassShellDisplayService : IGlassShellService.Stub {
             // so Touch:OK / Touch:BLOCKED reflects real InputDispatcher acceptance, and keep
             // MOVE/UP/CANCEL ASYNC for zero-blocking 120 Hz drags.
             val mode = if (maskedAction == MotionEvent.ACTION_DOWN) {
+                lastTouchedDisplayId = displayId
+                lastTouchDownMs = now
                 INJECT_INPUT_EVENT_MODE_WAIT_FOR_RESULT
             } else {
                 INJECT_INPUT_EVENT_MODE_ASYNC
@@ -480,36 +504,156 @@ class GlassShellDisplayService : IGlassShellService.Stub {
 
     override fun triggerVoiceAssistant(): Boolean {
         ensureAssistantAudioAudible()
+        var triggered = false
 
-        // Primary Android 15/16 path: KEYCODE_ASSIST (219) triggers the system Default Digital
-        // Assistant role (Gemini) cleanly without legacy ACTION_VOICE_COMMAND app-chooser dialogs.
-        if (injectGlobalKeyEvent(KeyEvent.KEYCODE_ASSIST)) {
-            return true
-        }
-
-        val shellKeyOk = runCatching {
-            val proc = ProcessBuilder("input", "keyevent", KeyEvent.KEYCODE_ASSIST.toString())
-                .redirectErrorStream(true)
-                .start()
-            proc.waitFor() == 0
-        }.getOrDefault(false)
-        if (shellKeyOk) return true
-
-        val ctx = shellContext
-        if (ctx != null) {
-            for (action in listOf("android.intent.action.VOICE_ASSIST", Intent.ACTION_ASSIST)) {
-                val ok = runCatching {
-                    val intent = Intent(action).apply {
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    }
-                    ctx.startActivity(intent)
-                    true
-                }.getOrDefault(false)
-                if (ok) return true
+        // Tier 1: Exact side-Power-button invocation via SearchManager.launchAssist(Bundle)
+        // with EXTRA_ASSIST_INPUT_HINT_KEYBOARD=false and INVOCATION_TYPE_POWER_BUTTON_LONG_PRESS (6),
+        // so Gemini opens directly in voice-listening mode instead of keyboard/typing mode.
+        if (tryLaunchAssistViaSearchManager()) {
+            triggered = true
+            if (waitForAssistantListening(450L)) {
+                Log.i(TAG, "Phone Gemini started listening via SearchManager.launchAssist (side-button mode)")
+                if (physicalDisplayForcedOff) schedulePhysicalScreenOffReassert()
+                return true
             }
         }
 
-        return injectGlobalKeyEvent(KeyEvent.KEYCODE_VOICE_ASSIST)
+        // Tier 2: KEYCODE_VOICE_ASSIST (231) with SOURCE_UNKNOWN (NEVER SOURCE_KEYBOARD, which
+        // makes PhoneWindowManager set EXTRA_ASSIST_INPUT_HINT_KEYBOARD=true and suppress the mic!).
+        if (injectAssistKeyEvent(KeyEvent.KEYCODE_VOICE_ASSIST)) {
+            triggered = true
+            if (waitForAssistantListening(500L)) {
+                Log.i(TAG, "Phone Gemini started listening via KEYCODE_VOICE_ASSIST")
+                if (physicalDisplayForcedOff) schedulePhysicalScreenOffReassert()
+                return true
+            }
+        }
+
+        // Tier 3: KEYCODE_ASSIST (219) with SOURCE_UNKNOWN (no keyboard hint!)
+        if (injectAssistKeyEvent(KeyEvent.KEYCODE_ASSIST)) {
+            triggered = true
+            if (waitForAssistantListening(550L)) {
+                Log.i(TAG, "Phone Gemini started listening via KEYCODE_ASSIST (non-keyboard source)")
+                if (physicalDisplayForcedOff) schedulePhysicalScreenOffReassert()
+                return true
+            }
+        }
+
+        // Tier 4: Shell fallback
+        if (!triggered) {
+            triggered = runCatching {
+                val proc = ProcessBuilder("input", "keyevent", KeyEvent.KEYCODE_VOICE_ASSIST.toString())
+                    .redirectErrorStream(true)
+                    .start()
+                proc.waitFor() == 0
+            }.getOrDefault(false)
+        }
+
+        if (!triggered) {
+            val ctx = shellContext
+            if (ctx != null) {
+                for (action in listOf(Intent.ACTION_VOICE_COMMAND, "android.intent.action.VOICE_ASSIST", Intent.ACTION_ASSIST)) {
+                    val ok = runCatching {
+                        val intent = Intent(action).apply {
+                            putExtra(Intent.EXTRA_ASSIST_INPUT_HINT_KEYBOARD, false)
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        ctx.startActivity(intent)
+                        true
+                    }.getOrDefault(false)
+                    if (ok) {
+                        triggered = true
+                        break
+                    }
+                }
+            }
+        }
+
+        if (triggered && physicalDisplayForcedOff) {
+            // If OxygenOS briefly wakes the physical OLED panel when assistant triggers,
+            // re-assert POWER_MODE_OFF while keeping PowerManager awake & Gemini live.
+            schedulePhysicalScreenOffReassert()
+        }
+        return triggered
+    }
+
+    @SuppressLint("PrivateApi", "BlockedPrivateApi", "DiscouragedPrivateApi")
+    private fun tryLaunchAssistViaSearchManager(): Boolean {
+        val ctx = shellContext ?: return false
+        val sm = ctx.getSystemService(SearchManager::class.java) ?: return false
+        val args = Bundle().apply {
+            putBoolean(Intent.EXTRA_ASSIST_INPUT_HINT_KEYBOARD, false)
+            putInt("invocation_type", INVOCATION_TYPE_POWER_BUTTON_LONG_PRESS)
+            putLong("invocation_time_ms", SystemClock.elapsedRealtime())
+        }
+        return runCatching {
+            sm.javaClass.getMethod("launchAssist", Bundle::class.java).invoke(sm, args)
+            true
+        }.onFailure {
+            Log.d(TAG, "SearchManager.launchAssist unavailable for shell UID: ${it.message}")
+        }.getOrDefault(false)
+    }
+
+    private fun injectAssistKeyEvent(keyCode: Int): Boolean {
+        return try {
+            val downTime = SystemClock.uptimeMillis()
+            // CRITICAL: Use SOURCE_UNKNOWN (0), NOT SOURCE_KEYBOARD!
+            // AOSP PhoneWindowManager checks `(source & SOURCE_KEYBOARD) != 0` and stamps
+            // EXTRA_ASSIST_INPUT_HINT_KEYBOARD=true, which causes Gemini to open in typing mode
+            // without turning on the microphone!
+            val down = KeyEvent(
+                downTime,
+                downTime,
+                KeyEvent.ACTION_DOWN,
+                keyCode,
+                0,
+                0,
+                -1,
+                0,
+                KeyEvent.FLAG_FROM_SYSTEM,
+                InputDevice.SOURCE_UNKNOWN,
+            )
+            val downOk = injectInputEventInternal(down, INJECT_INPUT_EVENT_MODE_WAIT_FOR_RESULT)
+            try {
+                Thread.sleep(28L)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+            val upTime = SystemClock.uptimeMillis()
+            val up = KeyEvent(
+                downTime,
+                upTime,
+                KeyEvent.ACTION_UP,
+                keyCode,
+                0,
+                0,
+                -1,
+                0,
+                KeyEvent.FLAG_FROM_SYSTEM,
+                InputDevice.SOURCE_UNKNOWN,
+            )
+            val upOk = injectInputEventInternal(up, INJECT_INPUT_EVENT_MODE_WAIT_FOR_RESULT)
+            downOk && upOk
+        } catch (e: Exception) {
+            Log.w(TAG, "injectAssistKeyEvent($keyCode) failed: ${e.message}")
+            false
+        }
+    }
+
+    private fun waitForAssistantListening(timeoutMs: Long): Boolean {
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        while (SystemClock.elapsedRealtime() < deadline) {
+            if (getAssistantAudioState() == ASSISTANT_AUDIO_LISTENING) {
+                return true
+            }
+            try {
+                Thread.sleep(85L)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return false
+            }
+        }
+        return getAssistantAudioState() == ASSISTANT_AUDIO_LISTENING
     }
 
     override fun launchActivityOnDisplay(
@@ -543,6 +687,7 @@ class GlassShellDisplayService : IGlassShellService.Stub {
             if (started) {
                 if (packageName == MAPS_PACKAGE) {
                     cachedMapsDisplayId = displayId
+                    mapsInFreeDriveMode = false
                 } else if (cachedMapsDisplayId == displayId) {
                     routingHandler?.postDelayed({ refreshCachedMapsDisplayId() }, 250L)
                 }
@@ -570,6 +715,83 @@ class GlassShellDisplayService : IGlassShellService.Stub {
             proc.waitFor() == 0
         }.onFailure {
             Log.w(TAG, "am start fallback failed for $packageName/$className: ${it.message}")
+        }.getOrDefault(false)
+    }
+
+    override fun launchUriOnDisplay(
+        uriString: String?,
+        packageName: String?,
+        displayId: Int,
+    ): Boolean {
+        val cleanUri = uriString?.trim().orEmpty()
+        if (displayId <= 0 || cleanUri.isEmpty()) return false
+        val cleanPkg = packageName?.trim().orEmpty()
+        if (cleanPkg == MAPS_PACKAGE) {
+            // Arm pass-through BEFORE starting so Maps' own internal Free-Drive trampoline
+            // activities (ExternalInvocationActivity -> MapsActivity/Driveabout) are never
+            // re-intercepted and double-launched by our split-screen routing guard!
+            mapsPassThroughUntilMs = SystemClock.uptimeMillis() + MAPS_PASSTHROUGH_WINDOW_MS
+            cachedMapsDisplayId = displayId
+            mapsInFreeDriveMode = cleanUri.contains("free=1", ignoreCase = true)
+        }
+
+        val ctx = shellContext
+        if (ctx != null) {
+            val started = runCatching {
+                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(cleanUri)).apply {
+                    if (cleanPkg.isNotEmpty()) setPackage(cleanPkg)
+                    putExtra(EXTRA_GLASS_ROUTED, true)
+                    addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                            Intent.FLAG_ACTIVITY_SINGLE_TOP,
+                    )
+                }
+                val options = ActivityOptions.makeBasic().apply {
+                    launchDisplayId = displayId
+                }
+                ctx.startActivity(intent, options.toBundle())
+                true
+            }.onFailure {
+                Log.w(TAG, "Direct launchUriOnDisplay($cleanUri, display=$displayId) failed: ${it.message}")
+            }.getOrDefault(false)
+            if (started) {
+                if (cleanPkg == MAPS_PACKAGE) {
+                    cachedMapsDisplayId = displayId
+                } else if (cachedMapsDisplayId == displayId) {
+                    routingHandler?.postDelayed({ refreshCachedMapsDisplayId() }, 250L)
+                }
+                return true
+            }
+        }
+
+        // Shell `am start --display <id> -a ACTION_VIEW -d <uri>` fallback
+        return runCatching {
+            val cmd = mutableListOf(
+                "am",
+                "start",
+                "--display",
+                displayId.toString(),
+                "-a",
+                Intent.ACTION_VIEW,
+                "-d",
+                cleanUri,
+                "--ez",
+                EXTRA_GLASS_ROUTED,
+                "true",
+            )
+            if (cleanPkg.isNotEmpty()) {
+                cmd.add("-p")
+                cmd.add(cleanPkg)
+            }
+            val proc = ProcessBuilder(cmd).redirectErrorStream(true).start()
+            val ok = proc.waitFor() == 0
+            if (ok && cleanPkg == MAPS_PACKAGE) {
+                cachedMapsDisplayId = displayId
+            }
+            ok
+        }.onFailure {
+            Log.w(TAG, "am start URI fallback failed for $cleanUri: ${it.message}")
         }.getOrDefault(false)
     }
 
@@ -745,7 +967,7 @@ class GlassShellDisplayService : IGlassShellService.Stub {
             if (source == MediaRecorder.AudioSource.REMOTE_SUBMIX) continue
             val pkg = resolveRecordingPackage(cfg)
             if (pkg == GLASS_SENDER_PACKAGE) continue
-            val isAssistantPkg = pkg in ASSISTANT_PACKAGES
+            val isAssistantPkg = pkg in ASSISTANT_PACKAGES || pkg == MAPS_PACKAGE
             val isVoiceSource = source == MediaRecorder.AudioSource.VOICE_RECOGNITION ||
                 source == AUDIO_SOURCE_HOTWORD
             val isMicFromAssistant = isAssistantPkg && (
@@ -877,6 +1099,10 @@ class GlassShellDisplayService : IGlassShellService.Stub {
             if (!enabled) {
                 navRoutingGuardEnabled = false
                 cachedMapsDisplayId = -1
+                mapsInFreeDriveMode = false
+                mapsPassThroughUntilMs = 0L
+                lastTouchedDisplayId = -1
+                lastTouchDownMs = 0L
                 routingHandler?.removeCallbacksAndMessages(null)
                 if (activityControllerRegistered) {
                     setSystemActivityController(null)
@@ -955,7 +1181,33 @@ class GlassShellDisplayService : IGlassShellService.Stub {
         }.getOrDefault("")
     }
 
+    override fun setPhysicalDisplayPower(on: Boolean): Boolean = synchronized(displayPowerLock) {
+        if (on) {
+            if (!physicalDisplayForcedOff) return@synchronized true
+            val cmdOk = runCmdDisplayPower(on = true)
+            ensureDefaultDisplayInteractive()
+            physicalDisplayForcedOff = false
+            Log.i(TAG, "Restored physical phone screen ON via cmd display power-on 0 (ok=$cmdOk)")
+            return@synchronized cmdOk
+        }
+
+        // Official Android 15/16 DisplayManager shell command targeting ONLY logical Display 0
+        // (never calls SurfaceControl.setDisplayPowerMode across foldable physical panels, which
+        // corrupts OnePlus OxygenOS 16 ApolloService backlight & SystemUI blur rendering!).
+        val cmdOk = runCmdDisplayPower(on = false)
+        if (cmdOk) {
+            physicalDisplayForcedOff = true
+            Log.i(TAG, "Powered physical phone screen OFF via cmd display power-off 0")
+            return@synchronized true
+        }
+        Log.w(TAG, "cmd display power-off 0 unavailable on this ROM")
+        false
+    }
+
+    override fun isPhysicalDisplayOff(): Boolean = physicalDisplayForcedOff
+
     override fun destroy() {
+        restorePhysicalDisplayPowerIfNeeded()
         stopAudioCapture()
         setNavigationRoutingGuard(false)
         restoreForceResizableLocked()
@@ -969,6 +1221,51 @@ class GlassShellDisplayService : IGlassShellService.Stub {
         }
         exitProcess(0)
     }
+
+    private fun restorePhysicalDisplayPowerIfNeeded() {
+        if (!physicalDisplayForcedOff) return
+        runCatching { setPhysicalDisplayPower(true) }
+    }
+
+    private fun schedulePhysicalScreenOffReassert() {
+        val handler = routingHandler
+        if (handler != null) {
+            handler.postDelayed(
+                {
+                    synchronized(displayPowerLock) {
+                        if (physicalDisplayForcedOff) {
+                            runCmdDisplayPower(on = false)
+                        }
+                    }
+                },
+                320L,
+            )
+            return
+        }
+        Thread(
+            {
+                try {
+                    Thread.sleep(320L)
+                } catch (_: InterruptedException) {
+                    return@Thread
+                }
+                synchronized(displayPowerLock) {
+                    if (physicalDisplayForcedOff) {
+                        runCmdDisplayPower(on = false)
+                    }
+                }
+            },
+            "GlassScreenOffReassert",
+        ).apply { isDaemon = true }.start()
+    }
+
+    private fun runCmdDisplayPower(on: Boolean): Boolean = runCatching {
+        val subCmd = if (on) "power-on" else "power-off"
+        val proc = ProcessBuilder("cmd", "display", subCmd, "0")
+            .redirectErrorStream(true)
+            .start()
+        proc.waitFor() == 0
+    }.getOrDefault(false)
 
     private fun restoreAllSuppressedPip() {
         val toRestore = synchronized(pipLock) {
@@ -1096,6 +1393,14 @@ class GlassShellDisplayService : IGlassShellService.Stub {
         if (intent.getBooleanExtra(EXTRA_GLASS_ROUTED, false)) return true
         if (!isMapsNavigationDeepLink(intent)) return true
 
+        val now = SystemClock.uptimeMillis()
+        // Never intercept Maps' own internal trampoline redirects / Free-Drive startup / URL expansion
+        if (now < mapsPassThroughUntilMs) return true
+
+        val dataKey = intent.dataString.orEmpty()
+        // Free-Drive launches are always initiated by Glass or user shortcut, never cross-pane apps
+        if (dataKey.contains("free=1", ignoreCase = true)) return true
+
         val displays = activeCarDisplayIds
         if (displays.isEmpty()) return true
 
@@ -1106,22 +1411,57 @@ class GlassShellDisplayService : IGlassShellService.Stub {
             else -> return true
         }
 
-        val dataKey = intent.dataString.orEmpty()
-        val now = SystemClock.uptimeMillis()
+        // If the driver's most recent tap was ALREADY inside Maps' own pane (e.g. tapping "Start"
+        // on a route card, searching, or tapping a pin), NEVER intercept or re-dispatch it!
+        // Require `mapsDisplay == targetDisplayId` so Full-Screen GasBuddy/Shoppers taps still get
+        // force-routed onto the Car Display instead of opening Maps on the phone screen.
+        if (mapsDisplay == targetDisplayId &&
+            lastTouchedDisplayId == targetDisplayId &&
+            (now - lastTouchDownMs) in 0L..MAPS_SELF_TOUCH_WINDOW_MS
+        ) {
+            return true
+        }
+
         if (dataKey.isNotEmpty() && dataKey == lastRoutedMapsUri && (now - lastRoutedMapsMs) < MAPS_ROUTE_DEDUP_MS) {
             return true
         }
         lastRoutedMapsUri = dataKey
         lastRoutedMapsMs = now
+        mapsPassThroughUntilMs = now + MAPS_PASSTHROUGH_WINDOW_MS
+
+        val exitingFreeDrive = mapsInFreeDriveMode
+        mapsInFreeDriveMode = false
 
         val cloned = Intent(intent).apply {
             putExtra(EXTRA_GLASS_ROUTED, true)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            // Strip any multi-task / document flags so third-party apps can never stack duplicate Maps tasks.
+            flags = flags and (
+                Intent.FLAG_ACTIVITY_MULTIPLE_TASK or
+                    Intent.FLAG_ACTIVITY_NEW_DOCUMENT or
+                    Intent.FLAG_ACTIVITY_FORWARD_RESULT
+                ).inv()
+            // When transitioning out of Free-Drive (`free=1`) to a real external destination
+            // (GasBuddy / Shoppers), CLEAR_TASK cleanly tears down Free-Drive's live Driveabout 3D
+            // navigation session before opening the destination in a single fresh MapsActivity on
+            // Pane A (process stays warm in RAM). Subsequent warm routes use CLEAR_TOP | SINGLE_TOP.
+            addFlags(
+                if (exitingFreeDrive) {
+                    Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
+                } else {
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP
+                },
+            )
         }
         routingHandler?.postDelayed({
             dispatchMapsDeepLinkOnDisplay(cloned, targetDisplayId)
         }, MAPS_REDISPATCH_DELAY_MS)
-        Log.i(TAG, "Routing Maps deep link directly to Car Display $targetDisplayId (${dataKey.take(64)})")
+        Log.i(
+            TAG,
+            "Routing Maps deep link directly to Car Display $targetDisplayId " +
+                "(exitingFreeDrive=$exitingFreeDrive, uri=${dataKey.take(64)})",
+        )
         return false
     }
 
@@ -1557,12 +1897,15 @@ class GlassShellDisplayService : IGlassShellService.Stub {
         private const val MAPS_DISPLAY_POLL_MS = 1_200L
         private const val MAPS_REDISPATCH_DELAY_MS = 35L
         private const val MAPS_ROUTE_DEDUP_MS = 600L
+        private const val MAPS_PASSTHROUGH_WINDOW_MS = 3_500L
+        private const val MAPS_SELF_TOUCH_WINDOW_MS = 4_000L
         private const val AUDIO_SOURCE_HOTWORD = 1999
         private const val STREAM_ASSISTANT_HIDDEN = 11
         private const val PLAYER_STATE_STARTED = 2
         private const val ASSISTANT_AUDIO_IDLE = 0
         private const val ASSISTANT_AUDIO_LISTENING = 1
         private const val ASSISTANT_AUDIO_SPEAKING = 3
+        private const val INVOCATION_TYPE_POWER_BUTTON_LONG_PRESS = 6
         private const val GLASS_SENDER_PACKAGE = "app.glass.sender"
         private const val MAPS_PACKAGE = "com.google.android.apps.maps"
         private const val EXTRA_GLASS_ROUTED = "app.glass.extra.ROUTED_ON_CAR_DISPLAY"

@@ -21,6 +21,7 @@ import app.glass.sender.audio.CarMicServer
 import app.glass.sender.audio.GeminiVoiceClient
 import app.glass.sender.audio.VoiceAssistantCoordinator
 import app.glass.sender.carhome.GlassCarDisplayService
+import app.glass.sender.data.AssistantEngineMode
 import app.glass.sender.data.DisplayMode
 import app.glass.sender.data.SenderPreferences
 import app.glass.sender.data.SenderSettings
@@ -34,6 +35,7 @@ import app.glass.sender.video.MirrorSessionController
 import app.glass.sender.video.VideoServer
 import app.glass.sender.video.VideoServerStats
 import kotlinx.coroutines.CoroutineScope
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -62,6 +64,7 @@ data class SenderHostUiState(
     val settings: SenderSettings = SenderSettings(),
     val shizukuStatus: ShizukuStatus = ShizukuStatus.NOT_RUNNING,
     val lastErrorMessage: String? = null,
+    val physicalScreenOffActive: Boolean = false,
 )
 
 class SenderHostManager(context: Context) {
@@ -77,6 +80,7 @@ class SenderHostManager(context: Context) {
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var networkPollJob: Job? = null
     private var navVisibilityJob: Job? = null
+    private val smartReplyJobs = ConcurrentHashMap<String, Job>()
 
     @Volatile
     private var lastPublishedNavState: ControlPacket.NavigationState = ControlPacket.NavigationState()
@@ -85,6 +89,7 @@ class SenderHostManager(context: Context) {
     private val _streamState = MutableStateFlow(StreamState.IDLE)
     private val _activeSessionMode = MutableStateFlow<DisplayMode?>(null)
     private val _lastErrorMessage = MutableStateFlow<String?>(null)
+    private val _physicalScreenOffActive = MutableStateFlow(false)
 
     @Volatile
     private var lastTouchInjectOk: Boolean = true
@@ -136,7 +141,10 @@ class SenderHostManager(context: Context) {
             apiKeyProvider = { preferences.settings.value.geminiApiKey },
             voiceNameProvider = { preferences.settings.value.geminiVoiceName },
             useGeminiTtsProvider = { preferences.settings.value.useGeminiTts },
+            assistantEngineModeProvider = { preferences.settings.value.assistantEngineMode },
             primaryDisplayIdProvider = { mirrorSession?.primaryCarDisplayId() ?: -1 },
+            activeDisplayIdProvider = { mirrorSession?.activeCarDisplayId() ?: -1 },
+            visiblePackageDisplayIdProvider = { pkg -> mirrorSession?.findVisiblePackageDisplayId(pkg) ?: -1 },
             onLaunchApp = { pane, pkg ->
                 mirrorSession?.launchPackageInPane(pane, pkg)
             },
@@ -165,6 +173,7 @@ class SenderHostManager(context: Context) {
         listener = object : ControlServerListener {
             override fun onClientConnected(peerName: String, peerIp: String) {
                 pushCurrentCarOsMetadata()
+                voiceCoordinator.onClientConnected()
                 maybeAutoStartCarDisplay()
             }
 
@@ -307,6 +316,7 @@ class SenderHostManager(context: Context) {
                 preferences.settings,
                 shizukuController.status,
                 _lastErrorMessage,
+                _physicalScreenOffActive,
             ) { values ->
                 val serverState = values[0] as ControlServerState
                 val net = values[1] as LocalNetworkSnapshot
@@ -317,6 +327,7 @@ class SenderHostManager(context: Context) {
                 val settings = values[6] as SenderSettings
                 val shizuku = values[7] as ShizukuStatus
                 val err = values[8] as String?
+                val screenOffActive = values[9] as Boolean
 
                 when (serverState) {
                     ControlServerState.Stopped -> SenderHostUiState(
@@ -329,6 +340,7 @@ class SenderHostManager(context: Context) {
                         settings = settings,
                         shizukuStatus = shizuku,
                         lastErrorMessage = err,
+                        physicalScreenOffActive = screenOffActive,
                     )
 
                     ControlServerState.Listening -> SenderHostUiState(
@@ -341,6 +353,7 @@ class SenderHostManager(context: Context) {
                         settings = settings,
                         shizukuStatus = shizuku,
                         lastErrorMessage = err,
+                        physicalScreenOffActive = screenOffActive,
                     )
 
                     is ControlServerState.Connected -> SenderHostUiState(
@@ -359,6 +372,7 @@ class SenderHostManager(context: Context) {
                         settings = settings,
                         shizukuStatus = shizuku,
                         lastErrorMessage = err,
+                        physicalScreenOffActive = screenOffActive,
                     )
                 }
             }.collect { combined ->
@@ -421,6 +435,31 @@ class SenderHostManager(context: Context) {
         }
     }
 
+    private fun maybeEnrichSmartRepliesAsync(notif: ControlPacket.CarNotification) {
+        if (!notif.canReply) return
+        val s = preferences.settings.value
+        if (!s.aiSmartRepliesEnabled) return
+        val apiKey = s.geminiApiKey.trim()
+        if (apiKey.isEmpty()) return
+
+        val threadLines = notif.text.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
+        if (threadLines.isEmpty()) return
+
+        smartReplyJobs.remove(notif.key)?.cancel()
+        val job = scope.launch(Dispatchers.IO) {
+            val aiReplies = GeminiVoiceClient.generateSmartReplies(
+                apiKey = apiKey,
+                senderName = notif.title.ifBlank { notif.appLabel },
+                messages = threadLines,
+            ).getOrNull().orEmpty()
+            if (aiReplies.isNotEmpty() && GlassNotificationListenerService.isNotificationActive(notif.key)) {
+                controlServer.sendPacket(notif.copy(smartReplies = aiReplies))
+            }
+        }
+        smartReplyJobs[notif.key] = job
+        job.invokeOnCompletion { smartReplyJobs.remove(notif.key, job) }
+    }
+
     private fun updateNavVisibilityPoller(navActive: Boolean) {
         if (!navActive) {
             navVisibilityJob?.cancel()
@@ -465,8 +504,10 @@ class SenderHostManager(context: Context) {
             scope.launch(Dispatchers.IO) {
                 controlServer.sendPacket(notif)
             }
+            maybeEnrichSmartRepliesAsync(notif)
         }
         GlassNotificationListenerService.onCarNotificationRemoved = { key ->
+            smartReplyJobs.remove(key)?.cancel()
             scope.launch(Dispatchers.IO) {
                 controlServer.sendPacket(ControlPacket.CarNotificationDismiss(key))
             }
@@ -512,6 +553,29 @@ class SenderHostManager(context: Context) {
         preferences.setAutoDashBlackout(enabled)
     }
 
+    fun setPhysicalScreenOff(enabled: Boolean) {
+        preferences.setPhysicalScreenOff(enabled)
+        if (!enabled) {
+            setPhysicalPhoneScreenOff(false)
+        }
+    }
+
+    fun setPhysicalPhoneScreenOff(off: Boolean) {
+        scope.launch(Dispatchers.IO) {
+            val svc = shizukuController.currentService()
+            if (svc == null) {
+                if (!off) _physicalScreenOffActive.value = false
+                return@launch
+            }
+            val ok = runCatching { svc.setPhysicalDisplayPower(!off) }.getOrDefault(false)
+            _physicalScreenOffActive.value = if (off) ok else false
+        }
+    }
+
+    fun onPhysicalScreenWokenExternally() {
+        _physicalScreenOffActive.value = false
+    }
+
     fun setWifiAudioEnabled(enabled: Boolean) {
         preferences.setWifiAudioEnabled(enabled)
         scope.launch(Dispatchers.IO) {
@@ -555,6 +619,27 @@ class SenderHostManager(context: Context) {
 
     fun setUseGeminiTts(enabled: Boolean) {
         preferences.setUseGeminiTts(enabled)
+    }
+
+    fun setAutoOpenMapsOnStart(enabled: Boolean) {
+        preferences.setAutoOpenMapsOnStart(enabled)
+    }
+
+    fun setMapsFreeDriveDefault(enabled: Boolean) {
+        preferences.setMapsFreeDriveDefault(enabled)
+    }
+
+    fun setYtmTabletStackedLayout(enabled: Boolean) {
+        preferences.setYtmTabletStackedLayout(enabled)
+        mirrorSession?.refreshLayout()
+    }
+
+    fun setAssistantEngineMode(mode: AssistantEngineMode) {
+        preferences.setAssistantEngineMode(mode)
+    }
+
+    fun setAiSmartRepliesEnabled(enabled: Boolean) {
+        preferences.setAiSmartRepliesEnabled(enabled)
     }
 
     fun previewVoice(
@@ -622,6 +707,7 @@ class SenderHostManager(context: Context) {
 
     fun detachMirrorSession(controller: MirrorSessionController) {
         if (mirrorSession === controller) {
+            setPhysicalPhoneScreenOff(false)
             mirrorSession = null
             _activeSessionMode.value = null
             videoServer.clearCachedStreamState()
@@ -666,6 +752,7 @@ class SenderHostManager(context: Context) {
         mirrorSession?.launchAppOnCarDisplay(packageName, className, targetDisplayId) == true
 
     fun stopMirroring() {
+        setPhysicalPhoneScreenOff(false)
         mirrorSession?.stopMirroring()
     }
 
@@ -687,6 +774,8 @@ class SenderHostManager(context: Context) {
         networkPollJob = null
         navVisibilityJob?.cancel()
         navVisibilityJob = null
+        smartReplyJobs.values.forEach { it.cancel() }
+        smartReplyJobs.clear()
         networkMonitor.unregisterChangeCallback(networkCallback)
         networkCallback = null
         discoveryResponder.stop()

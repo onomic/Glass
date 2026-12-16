@@ -1,5 +1,6 @@
 package app.glass.sender.media
 
+import android.app.ActivityOptions
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -177,6 +178,49 @@ class MediaAndDockBridge(context: Context) {
         return shizukuKeyFallback(keyCode)
     }
 
+    /**
+     * Launches the active [MediaController.getSessionActivity] PendingIntent directly onto the
+     * target Car VirtualDisplay so media apps (YouTube Music, Spotify, Apple Music, Pocket Casts)
+     * jump straight to the active playing/paused Now Playing sheet instead of their home page.
+     *
+     * Returns `false` if no active sessionActivity exists for [packageName] or the PendingIntent
+     * was rejected/cancelled so the caller can fall back to standard launcher launch.
+     */
+    @Suppress("DEPRECATION")
+    fun tryLaunchActiveSessionOnDisplay(packageName: String, displayId: Int): Boolean {
+        if (packageName.isBlank() || displayId <= 0) return false
+        val sessionActivity = synchronized(lock) {
+            val matching = activeController?.takeIf { it.packageName == packageName }
+                ?: registeredControllers.firstOrNull { it.packageName == packageName && isPlayingState(it.playbackState) }
+                ?: registeredControllers.firstOrNull { it.packageName == packageName }
+            matching?.sessionActivity
+        } ?: return false
+
+        return runCatching {
+            val options = ActivityOptions.makeBasic().apply {
+                launchDisplayId = displayId
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    setPendingIntentBackgroundActivityStartMode(
+                        ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED,
+                    )
+                }
+            }
+            sessionActivity.send(
+                appContext,
+                0,
+                null,
+                null,
+                null,
+                null,
+                options.toBundle(),
+            )
+            Log.i(TAG, "Launched active MediaSession PendingIntent for $packageName on display $displayId")
+            true
+        }.onFailure { e ->
+            Log.d(TAG, "MediaSession sessionActivity launch fallback for $packageName: ${e.message}")
+        }.getOrDefault(false)
+    }
+
     fun resolveLaunchActivity(packageName: String): ComponentName? {
         if (packageName.isBlank()) return null
         val pm = appContext.packageManager
@@ -195,7 +239,7 @@ class MediaAndDockBridge(context: Context) {
     fun buildDockAppsSnapshot(
         pinnedPackages: List<String>,
         hasCustomizedPins: Boolean,
-        maxApps: Int = 3,
+        maxApps: Int = GlassConstants.MAX_DOCK_APPS,
     ): ControlPacket.DockApps {
         val pm = appContext.packageManager
         val mainIntent = Intent(Intent.ACTION_MAIN).apply {

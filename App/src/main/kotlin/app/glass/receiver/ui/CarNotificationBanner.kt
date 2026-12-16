@@ -327,12 +327,36 @@ fun CarNotificationBanner(
                                         }
                                     }
 
+                                    val threadLines = remember(current.text) {
+                                        current.text.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
+                                    }
+
                                     Text(
                                         text = timeLabel,
                                         style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.sp),
                                         color = GlassColors.TextTertiary,
                                         maxLines = 1,
                                     )
+
+                                    if (threadLines.size > 1) {
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(CircleShape)
+                                                .background(GlassColors.Accent.copy(alpha = 0.16f))
+                                                .border(1.dp, GlassColors.Accent.copy(alpha = 0.45f), CircleShape)
+                                                .padding(horizontal = 8.dp, vertical = 2.dp),
+                                        ) {
+                                            Text(
+                                                text = "${threadLines.size} messages",
+                                                style = MaterialTheme.typography.labelMedium.copy(
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                ),
+                                                color = GlassColors.Accent,
+                                                maxLines = 1,
+                                            )
+                                        }
+                                    }
 
                                     val badgeLabel = when {
                                         isVoiceActiveHere && voiceReplyState.stage == VoiceReplyStage.LISTENING -> "Listening…"
@@ -418,17 +442,54 @@ fun CarNotificationBanner(
                             }
                         } else if (current.text.isNotBlank()) {
                             Spacer(Modifier.height(12.dp))
-                            Text(
-                                text = current.text,
-                                style = MaterialTheme.typography.bodyLarge.copy(
-                                    fontSize = if (isVoiceActiveHere) 16.sp else 18.sp,
-                                    lineHeight = if (isVoiceActiveHere) 22.sp else 25.sp,
-                                    fontWeight = FontWeight.Normal,
-                                ),
-                                color = Color(0xFFEDF4FC),
-                                maxLines = if (isVoiceActiveHere) 2 else if (holdingOpen) 6 else 3,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                            val bodyLines = remember(current.text) {
+                                current.text.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
+                            }
+                            if (bodyLines.size <= 1) {
+                                Text(
+                                    text = current.text,
+                                    style = MaterialTheme.typography.bodyLarge.copy(
+                                        fontSize = if (isVoiceActiveHere) 16.sp else 18.sp,
+                                        lineHeight = if (isVoiceActiveHere) 22.sp else 25.sp,
+                                        fontWeight = FontWeight.Normal,
+                                    ),
+                                    color = Color(0xFFEDF4FC),
+                                    maxLines = if (isVoiceActiveHere) 2 else if (holdingOpen) 6 else 3,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            } else {
+                                val visibleCount = when {
+                                    isVoiceActiveHere -> 2
+                                    holdingOpen -> 6
+                                    else -> 4
+                                }
+                                val shownLines = bodyLines.takeLast(visibleCount)
+                                val hiddenEarlier = (bodyLines.size - shownLines.size).coerceAtLeast(0)
+                                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                    if (hiddenEarlier > 0) {
+                                        Text(
+                                            text = "+$hiddenEarlier earlier message${if (hiddenEarlier == 1) "" else "s"} · tap Listen for all",
+                                            style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.sp),
+                                            color = GlassColors.TextTertiary,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                    shownLines.forEachIndexed { idx, line ->
+                                        val isLatestLine = idx == shownLines.lastIndex
+                                        Text(
+                                            text = line,
+                                            style = MaterialTheme.typography.bodyLarge.copy(
+                                                fontSize = if (isVoiceActiveHere) 15.sp else 17.sp,
+                                                lineHeight = if (isVoiceActiveHere) 21.sp else 23.sp,
+                                                fontWeight = if (isLatestLine) FontWeight.Medium else FontWeight.Normal,
+                                            ),
+                                            color = if (isLatestLine) Color(0xFFEDF4FC) else Color(0xFFC2D0E3),
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -1429,12 +1490,23 @@ private fun RecentAlertCard(
                                     color = GlassColors.TextTertiary,
                                 )
                             }
+                            val trayLines = remember(notification.text) {
+                                notification.text.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
+                            }
                             Text(
                                 text = timeLabel,
                                 style = MaterialTheme.typography.labelMedium,
                                 color = GlassColors.TextTertiary,
                                 maxLines = 1,
                             )
+                            if (trayLines.size > 1) {
+                                Text(
+                                    text = "· ${trayLines.size} messages",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = GlassColors.Accent,
+                                    maxLines = 1,
+                                )
+                            }
                         }
                     }
                     Surface(
@@ -1461,16 +1533,38 @@ private fun RecentAlertCard(
                         color = GlassColors.Accent,
                     )
                 } else if (notification.text.isNotBlank()) {
-                    Text(
-                        text = notification.text,
-                        style = MaterialTheme.typography.bodyLarge.copy(
-                            fontSize = 16.sp,
-                            lineHeight = 22.sp,
-                        ),
-                        color = Color(0xFFE6EFFA),
-                        maxLines = if (isVoiceHere) 2 else 4,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    val trayBodyLines = remember(notification.text) {
+                        notification.text.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
+                    }
+                    if (trayBodyLines.size <= 1) {
+                        Text(
+                            text = notification.text,
+                            style = MaterialTheme.typography.bodyLarge.copy(
+                                fontSize = 16.sp,
+                                lineHeight = 22.sp,
+                            ),
+                            color = Color(0xFFE6EFFA),
+                            maxLines = if (isVoiceHere) 2 else 4,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    } else {
+                        val shown = trayBodyLines.takeLast(if (isVoiceHere) 2 else 6)
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            shown.forEachIndexed { idx, line ->
+                                Text(
+                                    text = line,
+                                    style = MaterialTheme.typography.bodyLarge.copy(
+                                        fontSize = 15.sp,
+                                        lineHeight = 20.sp,
+                                        fontWeight = if (idx == shown.lastIndex) FontWeight.Medium else FontWeight.Normal,
+                                    ),
+                                    color = if (idx == shown.lastIndex) Color(0xFFE6EFFA) else Color(0xFFB7C5D8),
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
                 }
 
                 if (!isVoiceHere) {
@@ -1712,7 +1806,24 @@ private fun rememberRelativeTimeLabel(timestampMs: Long): String {
 
 private fun buildSpokenNotificationText(notification: ControlPacket.CarNotification): String {
     val sender = notification.title.ifBlank { notification.appLabel }
-    val body = notification.text.trim()
+    val lines = notification.text
+        .split('\n')
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+
+    if (lines.size > 1) {
+        val naturalBody = lines.joinToString(" ") { line ->
+            val last = line.last()
+            if (last == '.' || last == '!' || last == '?') line else "$line."
+        }
+        return if (sender.isNotBlank()) {
+            "$sender sent ${lines.size} messages. $naturalBody"
+        } else {
+            "${lines.size} new messages. $naturalBody"
+        }
+    }
+
+    val body = lines.firstOrNull().orEmpty()
     return when {
         sender.isNotBlank() && body.isNotBlank() -> "Message from $sender. $body"
         body.isNotBlank() -> body

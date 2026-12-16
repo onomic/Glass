@@ -516,6 +516,10 @@ class ReceiverConnectionManager(context: Context) {
         preferences.setTaskbarPosition(position)
     }
 
+    fun setImmersiveMode(enabled: Boolean) {
+        preferences.setImmersiveMode(enabled)
+    }
+
     fun setSwcVoiceKeyCode(keyCode: Int) {
         preferences.setSwcVoiceKeyCode(keyCode)
     }
@@ -706,8 +710,30 @@ class ReceiverConnectionManager(context: Context) {
     }
 
     private fun recordIncomingNotification(notif: ControlPacket.CarNotification) {
+        // Detect in-place AI smart-reply enrichment update (exact same key, text & timestamp):
+        // update replies smoothly WITHOUT re-popping a dismissed banner or resetting dwell progress!
+        val existingExact = _recentNotifications.value.firstOrNull {
+            it.key == notif.key && it.text == notif.text && it.timestampMs == notif.timestampMs
+        }
+        if (existingExact != null) {
+            if (_activeNotification.value?.key == notif.key) {
+                _activeNotification.value = notif
+            }
+            _recentNotifications.value = _recentNotifications.value.map {
+                if (it.key == notif.key) notif else it
+            }
+            return
+        }
+
         _activeNotification.value = notif
-        val filtered = _recentNotifications.value.filterNot { it.key == notif.key }
+        val filtered = _recentNotifications.value.filterNot { old ->
+            old.key == notif.key || (
+                notif.isMessaging &&
+                    old.isMessaging &&
+                    old.packageName == notif.packageName &&
+                    old.title.equals(notif.title, ignoreCase = true)
+                )
+        }
         val updated = (listOf(notif) + filtered).take(MAX_RECENT_NOTIFICATIONS)
         _recentNotifications.value = updated
         val validKeys = updated.map { it.key }.toSet()
@@ -1007,6 +1033,10 @@ class ReceiverConnectionManager(context: Context) {
         _assistantState.value = state
         when (state.phase) {
             AssistantPhase.LISTENING -> {
+                if (!state.carMicInjected) {
+                    micStartDelayJob?.cancel()
+                    carMicStreamer.stop()
+                }
                 audioPlayer.setVoiceMuted(true)
             }
             AssistantPhase.THINKING, AssistantPhase.SPEAKING -> {
@@ -1019,7 +1049,7 @@ class ReceiverConnectionManager(context: Context) {
                 micStartDelayJob?.cancel()
                 carMicStreamer.stop()
                 audioPlayer.setVoiceMuted(false)
-                if (prevPhase.isActive) {
+                if (prevPhase.isActive && state.subtitle != "handoff") {
                     chimePlayer.playCloseChime()
                 }
             }
