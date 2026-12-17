@@ -173,6 +173,9 @@ class ControlPacketTest {
                 iconBytes = byteArrayOf(7, 8, 9, 10),
             ),
             ControlPacket.NavigationState(active = false),
+            ControlPacket.PhoneStatus(batteryPercent = 84, isCharging = true),
+            ControlPacket.PhoneStatus(batteryPercent = -1, isCharging = false),
+            ControlPacket.OpenReceiverSettings,
         )
 
         val baos = ByteArrayOutputStream()
@@ -222,5 +225,14 @@ class ControlPacketTest {
         assertThrows(ProtocolException::class.java) {
             ControlFraming.read(DataInputStream(ByteArrayInputStream(baos.toByteArray())))
         }
+    }
+
+    @Test
+    fun carLayoutModeNextCyclesStrictly5050() {
+        assertEquals(CarLayoutMode.SPLIT_50_50, CarLayoutMode.FULL.next())
+        assertEquals(CarLayoutMode.STACK_50_50, CarLayoutMode.SPLIT_50_50.next())
+        assertEquals(CarLayoutMode.FULL, CarLayoutMode.STACK_50_50.next())
+        assertEquals(CarLayoutMode.STACK_50_50, CarLayoutMode.SPLIT_60_40.next())
+        assertEquals(CarLayoutMode.FULL, CarLayoutMode.STACK_60_40.next())
     }
 }

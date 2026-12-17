@@ -73,6 +73,7 @@ import app.glass.protocol.TargetPane
 import app.glass.protocol.VideoRect
 import app.glass.receiver.audio.AudioTelemetry
 import app.glass.receiver.audio.CarMicTelemetry
+import app.glass.receiver.data.CarWeatherState
 import app.glass.receiver.data.TaskbarPosition
 import app.glass.receiver.network.ConnectedSessionInfo
 import app.glass.receiver.network.VideoGeometryState
@@ -106,6 +107,10 @@ fun ReceiverVideoScreen(
     showStatsHud: Boolean,
     taskbarPosition: TaskbarPosition,
     immersiveMode: Boolean = false,
+    showTopStatusBar: Boolean = true,
+    weatherState: CarWeatherState = CarWeatherState(),
+    weatherUseFahrenheit: Boolean = false,
+    phoneStatus: ControlPacket.PhoneStatus = ControlPacket.PhoneStatus(),
     carLayoutMode: CarLayoutMode,
     mediaState: ControlPacket.MediaState,
     assistantState: ControlPacket.AssistantState,
@@ -252,32 +257,47 @@ fun ReceiverVideoScreen(
 
     val canvasBackdrop = Color(0xFF06080D)
 
-    when (taskbarPosition) {
-        TaskbarPosition.BOTTOM -> Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(canvasBackdrop),
-        ) {
-            videoContent(Modifier.weight(1f).fillMaxWidth())
-            taskbarContent()
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(canvasBackdrop),
+    ) {
+        if (showTopStatusBar) {
+            CarTopStatusBar(
+                weatherState = weatherState,
+                weatherUseFahrenheit = weatherUseFahrenheit,
+                phoneStatus = phoneStatus,
+                wifiConnected = true,
+            )
         }
 
-        TaskbarPosition.LEFT -> Row(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(canvasBackdrop),
-        ) {
-            taskbarContent()
-            videoContent(Modifier.weight(1f).fillMaxHeight())
-        }
+        when (taskbarPosition) {
+            TaskbarPosition.BOTTOM -> Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+            ) {
+                videoContent(Modifier.weight(1f).fillMaxWidth())
+                taskbarContent()
+            }
 
-        TaskbarPosition.RIGHT -> Row(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(canvasBackdrop),
-        ) {
-            videoContent(Modifier.weight(1f).fillMaxHeight())
-            taskbarContent()
+            TaskbarPosition.LEFT -> Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+            ) {
+                taskbarContent()
+                videoContent(Modifier.weight(1f).fillMaxHeight())
+            }
+
+            TaskbarPosition.RIGHT -> Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+            ) {
+                videoContent(Modifier.weight(1f).fillMaxHeight())
+                taskbarContent()
+            }
         }
     }
 }
@@ -293,7 +313,6 @@ private fun VideoCanvasContainer(
     wifiBandLabel: String,
     showStatsHud: Boolean,
     taskbarPosition: TaskbarPosition,
-    immersiveMode: Boolean = false,
     carLayoutMode: CarLayoutMode,
     mediaIsPlaying: Boolean,
     assistantState: ControlPacket.AssistantState,
@@ -712,9 +731,8 @@ private fun QuickCommandOverlay(
                 ) {
                     listOf(
                         CarLayoutMode.FULL to "Full",
-                        CarLayoutMode.SPLIT_60_40 to "Side 60/40",
                         CarLayoutMode.SPLIT_50_50 to "Side 50/50",
-                        CarLayoutMode.STACK_60_40 to "Top 60/40",
+                        CarLayoutMode.STACK_50_50 to "Top 50/50",
                     ).forEach { (mode, label) ->
                         val selected = mode == carLayoutMode
                         ComposeSurface(

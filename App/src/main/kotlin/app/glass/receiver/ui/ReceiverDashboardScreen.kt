@@ -123,6 +123,13 @@ fun ReceiverDashboardScreen(
     onSelectPreset: (QualityPreset) -> Unit,
     onSelectTaskbarPosition: (TaskbarPosition) -> Unit,
     onToggleImmersiveMode: (Boolean) -> Unit,
+    onToggleShowTopStatusBar: (Boolean) -> Unit,
+    weatherUseFahrenheit: Boolean,
+    onSetWeatherUseFahrenheit: (Boolean) -> Unit,
+    hasLocationPermission: Boolean,
+    weatherSummary: String,
+    onRequestWeatherLocation: () -> Unit,
+    onRefreshWeather: () -> Unit,
     onSelectCarLayoutMode: (CarLayoutMode) -> Unit,
     onSetSwcVoiceKeyCode: (Int) -> Unit,
     onSetSwcPlayPauseKeyCode: (Int) -> Unit,
@@ -340,6 +347,14 @@ fun ReceiverDashboardScreen(
             onSelectTaskbarPosition = onSelectTaskbarPosition,
             immersiveMode = uiState.settings.immersiveMode,
             onToggleImmersiveMode = onToggleImmersiveMode,
+            showTopStatusBar = uiState.settings.showTopStatusBar,
+            onToggleShowTopStatusBar = onToggleShowTopStatusBar,
+            weatherUseFahrenheit = weatherUseFahrenheit,
+            onSetWeatherUseFahrenheit = onSetWeatherUseFahrenheit,
+            hasLocationPermission = hasLocationPermission,
+            weatherSummary = weatherSummary,
+            onRequestWeatherLocation = onRequestWeatherLocation,
+            onRefreshWeather = onRefreshWeather,
             selectedCarLayoutMode = uiState.settings.carLayoutMode,
             onSelectCarLayoutMode = onSelectCarLayoutMode,
             wifiAudioEnabled = uiState.settings.wifiAudioEnabled,
@@ -846,6 +861,14 @@ internal fun ReceiverSettingsSheet(
     onSelectTaskbarPosition: (TaskbarPosition) -> Unit,
     immersiveMode: Boolean,
     onToggleImmersiveMode: (Boolean) -> Unit,
+    showTopStatusBar: Boolean = true,
+    onToggleShowTopStatusBar: (Boolean) -> Unit = {},
+    weatherUseFahrenheit: Boolean = false,
+    onSetWeatherUseFahrenheit: (Boolean) -> Unit = {},
+    hasLocationPermission: Boolean = false,
+    weatherSummary: String = "",
+    onRequestWeatherLocation: () -> Unit = {},
+    onRefreshWeather: () -> Unit = {},
     selectedCarLayoutMode: CarLayoutMode,
     onSelectCarLayoutMode: (CarLayoutMode) -> Unit,
     wifiAudioEnabled: Boolean,
@@ -963,7 +986,7 @@ internal fun ReceiverSettingsSheet(
                     }
                 }
 
-                // Immersive Fullscreen Mode toggle (hides headunit bottom bar + expands Bottom Taskbar with 4 apps & Back)
+                // Immersive Fullscreen Mode + Universal 34dp Top Status Bar toggles
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -975,16 +998,133 @@ internal fun ReceiverSettingsSheet(
                         )
                         .border(1.dp, GlassColors.Hairline, RoundedCornerShape(20.dp)),
                 ) {
-                    SettingsToggleRow(
-                        title = "Immersive Fullscreen Mode",
-                        subtitle = "Hides the head unit bottom bar (swipe up anytime), adds a Back button, and expands the Bottom Taskbar with 4 apps & larger controls",
-                        checked = immersiveMode,
-                        onCheckedChange = onToggleImmersiveMode,
-                    )
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        SettingsToggleRow(
+                            title = "Immersive Fullscreen Mode",
+                            subtitle = "Hides the head unit bottom bar (swipe up anytime), adds a Back button, and expands the Bottom Taskbar into a 2×2 grid of 4 apps & full-size square buttons",
+                            checked = immersiveMode,
+                            onCheckedChange = onToggleImmersiveMode,
+                        )
+                        HorizontalDivider(color = GlassColors.Hairline)
+                        SettingsToggleRow(
+                            title = "Top Status Bar",
+                            subtitle = "Seamless top bar with clock, date, local GPS weather, and phone battery across Bottom, Left, and Right layouts",
+                            checked = showTopStatusBar,
+                            onCheckedChange = onToggleShowTopStatusBar,
+                        )
+                        if (showTopStatusBar) {
+                            HorizontalDivider(color = GlassColors.Hairline)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 18.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = "Temperature Unit",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = GlassColors.TextPrimary,
+                                )
+                                Row(
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .background(Color.White.copy(alpha = 0.06f))
+                                        .border(1.dp, GlassColors.Hairline, CircleShape)
+                                        .padding(3.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                ) {
+                                    listOf(false to "°C", true to "°F").forEach { (isF, label) ->
+                                        val selected = weatherUseFahrenheit == isF
+                                        Surface(
+                                            shape = CircleShape,
+                                            color = if (selected) GlassColors.AccentSoft else Color.Transparent,
+                                            border = if (selected) {
+                                                BorderStroke(1.dp, GlassColors.Accent.copy(alpha = 0.8f))
+                                            } else {
+                                                null
+                                            },
+                                            onClick = { onSetWeatherUseFahrenheit(isF) },
+                                        ) {
+                                            Text(
+                                                text = label,
+                                                style = MaterialTheme.typography.labelLarge,
+                                                color = if (selected) GlassColors.Accent else GlassColors.TextSecondary,
+                                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 7.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (showTopStatusBar && !hasLocationPermission) {
+                            HorizontalDivider(color = GlassColors.Hairline)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(onClick = onRequestWeatherLocation)
+                                    .padding(horizontal = 18.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                                    Text(
+                                        text = "Enable Local Weather",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = GlassColors.Accent,
+                                    )
+                                    Text(
+                                        text = "Allow head unit GPS/network location to show live temperature in the Top Status Bar",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = GlassColors.TextSecondary,
+                                    )
+                                }
+                                Surface(
+                                    shape = CircleShape,
+                                    color = GlassColors.AccentSoft,
+                                    border = BorderStroke(1.dp, GlassColors.Accent.copy(alpha = 0.75f)),
+                                    onClick = onRequestWeatherLocation,
+                                ) {
+                                    Text(
+                                        text = "Allow",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = GlassColors.Accent,
+                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
+                                    )
+                                }
+                            }
+                        } else if (showTopStatusBar && hasLocationPermission) {
+                            HorizontalDivider(color = GlassColors.Hairline)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(onClick = onRefreshWeather)
+                                    .padding(horizontal = 18.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = if (weatherSummary.isNotBlank()) {
+                                        "Local Weather: $weatherSummary"
+                                    } else {
+                                        "Local Weather: Waiting for GPS / internet…"
+                                    },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = if (weatherSummary.isNotBlank()) GlassColors.Ready else GlassColors.TextSecondary,
+                                )
+                                Icon(
+                                    imageVector = GlassIcons.Refresh,
+                                    contentDescription = "Refresh weather",
+                                    tint = GlassColors.TextSecondary,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
-            // Car Display Split Layout selector (Full + Side-by-Side + Top/Bottom)
+            // Car Display Split Layout selector (50/50 Side & Top/Bottom + Full)
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
                     text = "WINDOW LAYOUT",
@@ -997,25 +1137,8 @@ internal fun ReceiverSettingsSheet(
                 ) {
                     listOf(
                         CarLayoutMode.FULL to "Full",
-                        CarLayoutMode.SPLIT_60_40 to "Side 60/40",
                         CarLayoutMode.SPLIT_50_50 to "Side 50/50",
-                    ).forEach { (layout, label) ->
-                        LayoutOptionButton(
-                            label = label,
-                            selected = layout == selectedCarLayoutMode,
-                            onClick = { onSelectCarLayoutMode(layout) },
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    listOf(
-                        CarLayoutMode.STACK_60_40 to "Top 60/40",
                         CarLayoutMode.STACK_50_50 to "Top 50/50",
-                        CarLayoutMode.STACK_40_60 to "Top 40/60",
                     ).forEach { (layout, label) ->
                         LayoutOptionButton(
                             label = label,

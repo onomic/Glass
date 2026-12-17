@@ -8,6 +8,7 @@ import app.glass.protocol.VoicePauseMode
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.Locale
 
 enum class TaskbarPosition(
     val displayName: String,
@@ -34,6 +35,8 @@ data class ReceiverSettings(
     val qualityPreset: QualityPreset = QualityPreset.BALANCED,
     val taskbarPosition: TaskbarPosition = TaskbarPosition.BOTTOM,
     val immersiveMode: Boolean = false,
+    val showTopStatusBar: Boolean = true,
+    val weatherUseFahrenheit: Boolean = defaultWeatherUseFahrenheit(),
     val carLayoutMode: CarLayoutMode = CarLayoutMode.FULL,
     val manualIp: String = "",
     val lastConnectedHost: String = "",
@@ -60,6 +63,11 @@ const val NOTIFICATION_DURATION_STAY: Int = 0
 const val DEFAULT_VOICE_REPLY_AUTO_SEND_SEC: Int = 8
 const val VOICE_REPLY_AUTO_SEND_OFF: Int = 0
 const val DEFAULT_CAR_MIC_GAIN: Float = 1.5f
+
+fun defaultWeatherUseFahrenheit(): Boolean {
+    val country = Locale.getDefault().country.uppercase(Locale.US)
+    return country == "US" || country == "LR" || country == "MM"
+}
 
 fun swcKeyDisplayName(keyCode: Int): String = when (keyCode) {
     SWC_KEY_DISABLED -> "Disabled"
@@ -120,6 +128,37 @@ class ReceiverPreferences(context: Context) {
     fun setImmersiveMode(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_IMMERSIVE_MODE, enabled).apply()
         _settings.value = _settings.value.copy(immersiveMode = enabled)
+    }
+
+    fun setShowTopStatusBar(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_SHOW_TOP_STATUS_BAR, enabled).apply()
+        _settings.value = _settings.value.copy(showTopStatusBar = enabled)
+    }
+
+    fun setWeatherUseFahrenheit(useFahrenheit: Boolean) {
+        prefs.edit().putBoolean(KEY_WEATHER_USE_FAHRENHEIT, useFahrenheit).apply()
+        _settings.value = _settings.value.copy(weatherUseFahrenheit = useFahrenheit)
+    }
+
+    fun hasPromptedLocationPermission(): Boolean =
+        prefs.getBoolean(KEY_PROMPTED_LOCATION, false)
+
+    fun markLocationPermissionPrompted() {
+        prefs.edit().putBoolean(KEY_PROMPTED_LOCATION, true).apply()
+    }
+
+    fun getLastViewportSize(): Pair<Int, Int>? {
+        val w = prefs.getInt(KEY_LAST_VIEWPORT_W, 0)
+        val h = prefs.getInt(KEY_LAST_VIEWPORT_H, 0)
+        return if (w >= 320 && h >= 320) w to h else null
+    }
+
+    fun setLastViewportSize(widthPx: Int, heightPx: Int) {
+        if (widthPx < 320 || heightPx < 320) return
+        prefs.edit()
+            .putInt(KEY_LAST_VIEWPORT_W, widthPx)
+            .putInt(KEY_LAST_VIEWPORT_H, heightPx)
+            .apply()
     }
 
     fun setCarLayoutMode(mode: CarLayoutMode) {
@@ -232,6 +271,8 @@ class ReceiverPreferences(context: Context) {
             qualityPreset = preset,
             taskbarPosition = taskbarPosition,
             immersiveMode = prefs.getBoolean(KEY_IMMERSIVE_MODE, false),
+            showTopStatusBar = prefs.getBoolean(KEY_SHOW_TOP_STATUS_BAR, true),
+            weatherUseFahrenheit = prefs.getBoolean(KEY_WEATHER_USE_FAHRENHEIT, defaultWeatherUseFahrenheit()),
             carLayoutMode = layoutMode,
             manualIp = prefs.getString(KEY_MANUAL_IP, "").orEmpty(),
             lastConnectedHost = prefs.getString(KEY_LAST_HOST, "").orEmpty(),
@@ -265,6 +306,11 @@ class ReceiverPreferences(context: Context) {
         private const val KEY_QUALITY_PRESET = "quality_preset"
         private const val KEY_TASKBAR_POSITION = "taskbar_position"
         private const val KEY_IMMERSIVE_MODE = "immersive_mode"
+        private const val KEY_SHOW_TOP_STATUS_BAR = "show_top_status_bar"
+        private const val KEY_WEATHER_USE_FAHRENHEIT = "weather_use_fahrenheit"
+        private const val KEY_PROMPTED_LOCATION = "prompted_location_permission"
+        private const val KEY_LAST_VIEWPORT_W = "last_viewport_width"
+        private const val KEY_LAST_VIEWPORT_H = "last_viewport_height"
         private const val KEY_CAR_LAYOUT_MODE = "car_layout_mode"
         private const val KEY_MANUAL_IP = "manual_ip"
         private const val KEY_LAST_HOST = "last_connected_host"

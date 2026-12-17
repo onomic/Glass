@@ -38,6 +38,27 @@ class MainActivity : ComponentActivity() {
 
     private var pendingMicGrantedAction: (() -> Unit)? = null
     private var pendingMicDeniedAction: (() -> Unit)? = null
+    private val locationPermissionGrantedState = mutableStateOf(false)
+
+    private val locationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { _ ->
+        val granted = connectionManager.hasLocationPermission()
+        locationPermissionGrantedState.value = granted
+        if (granted) {
+            connectionManager.refreshWeather(force = true)
+        }
+    }
+
+    private fun requestWeatherLocationPermission() {
+        connectionManager.preferences.markLocationPermissionPrompted()
+        locationPermissionLauncher.launch(
+            arrayOf(
+                Manifest.permission.ACCESS_COARSE_LOCATION,
+                Manifest.permission.ACCESS_FINE_LOCATION,
+            )
+        )
+    }
 
     private val recordAudioPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -95,11 +116,13 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         configureAutomotiveSystemBars()
         connectionManager.startIfNeeded()
+        locationPermissionGrantedState.value = connectionManager.hasLocationPermission()
 
         setContent {
             val uiState by connectionManager.uiState.collectAsState()
             val swcLearningTarget by steeringWheelController.learningTarget.collectAsState()
             val swcLastLearnedSummary by steeringWheelController.lastLearnedSummary.collectAsState()
+            val hasLocationPermission by locationPermissionGrantedState
 
             var showStreamSettingsSheet by rememberSaveable { mutableStateOf(false) }
             var showCommandOverlay by rememberSaveable { mutableStateOf(false) }
@@ -108,6 +131,24 @@ class MainActivity : ComponentActivity() {
 
             val connected = uiState.linkState as? ReceiverLinkState.Connected
             val showVideo = connected != null && uiState.isVideoStreaming
+
+            LaunchedEffect(Unit) {
+                connectionManager.openSettingsEvents.collect {
+                    showCommandOverlay = false
+                    showNotificationDrawer = false
+                    showStreamSettingsSheet = true
+                }
+            }
+
+            // One-time polite location prompt on fresh install/upgrade when Top Status Bar is enabled
+            LaunchedEffect(uiState.settings.showTopStatusBar, hasLocationPermission) {
+                if (uiState.settings.showTopStatusBar &&
+                    !hasLocationPermission &&
+                    !connectionManager.preferences.hasPromptedLocationPermission()
+                ) {
+                    requestWeatherLocationPermission()
+                }
+            }
 
             LaunchedEffect(uiState.settings.immersiveMode) {
                 configureAutomotiveSystemBars(uiState.settings.immersiveMode)
@@ -192,6 +233,22 @@ class MainActivity : ComponentActivity() {
                         onGranted = { connectionManager.toggleCabinMicTest(playBackSample) },
                     )
                 }
+                val toggleTopStatusBar: (Boolean) -> Unit = { enabled ->
+                    connectionManager.setShowTopStatusBar(enabled)
+                    if (enabled && !connectionManager.hasLocationPermission()) {
+                        requestWeatherLocationPermission()
+                    }
+                }
+                val weatherSummaryText = if (uiState.weatherState.hasData) {
+                    listOf(
+                        uiState.weatherState.formattedTemperature(uiState.settings.weatherUseFahrenheit),
+                        uiState.weatherState.conditionLabel,
+                    )
+                        .filter { it.isNotBlank() }
+                        .joinToString(" · ")
+                } else {
+                    ""
+                }
 
                 if (connected != null && uiState.isVideoStreaming) {
                     ReceiverVideoScreen(
@@ -205,6 +262,10 @@ class MainActivity : ComponentActivity() {
                         showStatsHud = uiState.settings.showStatsHud,
                         taskbarPosition = uiState.settings.taskbarPosition,
                         immersiveMode = uiState.settings.immersiveMode,
+                        showTopStatusBar = uiState.settings.showTopStatusBar,
+                        weatherState = uiState.weatherState,
+                        weatherUseFahrenheit = uiState.settings.weatherUseFahrenheit,
+                        phoneStatus = uiState.phoneStatus,
                         carLayoutMode = uiState.settings.carLayoutMode,
                         mediaState = uiState.mediaState,
                         assistantState = uiState.assistantState,
@@ -344,6 +405,14 @@ class MainActivity : ComponentActivity() {
                             onSelectTaskbarPosition = { connectionManager.setTaskbarPosition(it) },
                             immersiveMode = uiState.settings.immersiveMode,
                             onToggleImmersiveMode = { connectionManager.setImmersiveMode(it) },
+                            showTopStatusBar = uiState.settings.showTopStatusBar,
+                            onToggleShowTopStatusBar = toggleTopStatusBar,
+                            weatherUseFahrenheit = uiState.settings.weatherUseFahrenheit,
+                            onSetWeatherUseFahrenheit = { connectionManager.setWeatherUseFahrenheit(it) },
+                            hasLocationPermission = hasLocationPermission,
+                            weatherSummary = weatherSummaryText,
+                            onRequestWeatherLocation = { requestWeatherLocationPermission() },
+                            onRefreshWeather = { connectionManager.refreshWeather(force = true) },
                             selectedCarLayoutMode = uiState.settings.carLayoutMode,
                             onSelectCarLayoutMode = { connectionManager.setCarLayoutMode(it) },
                             wifiAudioEnabled = uiState.settings.wifiAudioEnabled,
@@ -447,6 +516,13 @@ class MainActivity : ComponentActivity() {
                         onSelectPreset = { connectionManager.setQualityPreset(it) },
                         onSelectTaskbarPosition = { connectionManager.setTaskbarPosition(it) },
                         onToggleImmersiveMode = { connectionManager.setImmersiveMode(it) },
+                        onToggleShowTopStatusBar = toggleTopStatusBar,
+                        weatherUseFahrenheit = uiState.settings.weatherUseFahrenheit,
+                        onSetWeatherUseFahrenheit = { connectionManager.setWeatherUseFahrenheit(it) },
+                        hasLocationPermission = hasLocationPermission,
+                        weatherSummary = weatherSummaryText,
+                        onRequestWeatherLocation = { requestWeatherLocationPermission() },
+                        onRefreshWeather = { connectionManager.refreshWeather(force = true) },
                         onSelectCarLayoutMode = { connectionManager.setCarLayoutMode(it) },
                         onSetSwcVoiceKeyCode = { connectionManager.setSwcVoiceKeyCode(it) },
                         onSetSwcPlayPauseKeyCode = { connectionManager.setSwcPlayPauseKeyCode(it) },
@@ -472,6 +548,7 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         configureAutomotiveSystemBars()
+        locationPermissionGrantedState.value = connectionManager.hasLocationPermission()
         steeringWheelController.start()
         connectionManager.onActivityStarted()
     }

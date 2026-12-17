@@ -726,13 +726,14 @@ class GlassShellDisplayService : IGlassShellService.Stub {
         val cleanUri = uriString?.trim().orEmpty()
         if (displayId <= 0 || cleanUri.isEmpty()) return false
         val cleanPkg = packageName?.trim().orEmpty()
+        val isMapsFreeDrive = cleanPkg == MAPS_PACKAGE && cleanUri.contains("free=1", ignoreCase = true)
         if (cleanPkg == MAPS_PACKAGE) {
             // Arm pass-through BEFORE starting so Maps' own internal Free-Drive trampoline
             // activities (ExternalInvocationActivity -> MapsActivity/Driveabout) are never
             // re-intercepted and double-launched by our split-screen routing guard!
             mapsPassThroughUntilMs = SystemClock.uptimeMillis() + MAPS_PASSTHROUGH_WINDOW_MS
             cachedMapsDisplayId = displayId
-            mapsInFreeDriveMode = cleanUri.contains("free=1", ignoreCase = true)
+            mapsInFreeDriveMode = isMapsFreeDrive
         }
 
         val ctx = shellContext
@@ -741,10 +742,17 @@ class GlassShellDisplayService : IGlassShellService.Stub {
                 val intent = Intent(Intent.ACTION_VIEW, Uri.parse(cleanUri)).apply {
                     if (cleanPkg.isNotEmpty()) setPackage(cleanPkg)
                     putExtra(EXTRA_GLASS_ROUTED, true)
+                    // Use CLEAR_TASK for Free-Drive entry so any stale regular-Maps activity
+                    // sitting on the phone display (Display 0) isn't reparented with a density
+                    // configuration-change recreation that drops the `free=1` transition!
                     addFlags(
-                        Intent.FLAG_ACTIVITY_NEW_TASK or
-                            Intent.FLAG_ACTIVITY_CLEAR_TOP or
-                            Intent.FLAG_ACTIVITY_SINGLE_TOP,
+                        if (isMapsFreeDrive) {
+                            Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
+                        } else {
+                            Intent.FLAG_ACTIVITY_NEW_TASK or
+                                Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                                Intent.FLAG_ACTIVITY_SINGLE_TOP
+                        },
                     )
                 }
                 val options = ActivityOptions.makeBasic().apply {

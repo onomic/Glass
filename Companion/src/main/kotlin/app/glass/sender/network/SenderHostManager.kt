@@ -1,8 +1,11 @@
 package app.glass.sender.network
 
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.net.ConnectivityManager
+import android.os.BatteryManager
 import android.os.Build
 import android.util.Log
 import androidx.core.content.ContextCompat
@@ -84,6 +87,25 @@ class SenderHostManager(context: Context) {
 
     @Volatile
     private var lastPublishedNavState: ControlPacket.NavigationState = ControlPacket.NavigationState()
+
+    @Volatile
+    private var lastPublishedPhoneStatus: ControlPacket.PhoneStatus = ControlPacket.PhoneStatus()
+
+    @Volatile
+    private var batteryReceiverRegistered = false
+
+    private val batteryReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != Intent.ACTION_BATTERY_CHANGED) return
+            val status = extractPhoneStatus(intent)
+            if (status != lastPublishedPhoneStatus) {
+                lastPublishedPhoneStatus = status
+                scope.launch(Dispatchers.IO) {
+                    controlServer.sendPacket(status)
+                }
+            }
+        }
+    }
 
     private val _networkSnapshot = MutableStateFlow(networkMonitor.snapshot())
     private val _streamState = MutableStateFlow(StreamState.IDLE)
@@ -425,7 +447,41 @@ class SenderHostManager(context: Context) {
             }
             GlassNotificationListenerService.refreshActiveNavigation()
             publishEffectiveNavigationState(force = true)
+            val batteryStatus = readCurrentPhoneStatus()
+            lastPublishedPhoneStatus = batteryStatus
+            controlServer.sendPacket(batteryStatus)
         }
+    }
+
+    fun requestOpenReceiverSettings() {
+        scope.launch(Dispatchers.IO) {
+            controlServer.sendPacket(ControlPacket.OpenReceiverSettings)
+        }
+    }
+
+    private fun readCurrentPhoneStatus(): ControlPacket.PhoneStatus {
+        val sticky = runCatching {
+            appContext.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        }.getOrNull()
+        return extractPhoneStatus(sticky)
+    }
+
+    private fun extractPhoneStatus(intent: Intent?): ControlPacket.PhoneStatus {
+        if (intent == null) return ControlPacket.PhoneStatus()
+        val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+        val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+        val percent = if (level >= 0 && scale > 0) {
+            ((level * 100f) / scale).toInt().coerceIn(0, 100)
+        } else {
+            -1
+        }
+        val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+        val plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0)
+        val isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING || plugged != 0
+        return ControlPacket.PhoneStatus(
+            batteryPercent = percent,
+            isCharging = isCharging,
+        )
     }
 
     fun onCarDisplayVisibilityChanged() {
@@ -519,6 +575,18 @@ class SenderHostManager(context: Context) {
             }
         }
         GlassNotificationListenerService.refreshActiveNavigation()
+        lastPublishedPhoneStatus = readCurrentPhoneStatus()
+        if (!batteryReceiverRegistered) {
+            runCatching {
+                ContextCompat.registerReceiver(
+                    appContext,
+                    batteryReceiver,
+                    IntentFilter(Intent.ACTION_BATTERY_CHANGED),
+                    ContextCompat.RECEIVER_NOT_EXPORTED,
+                )
+                batteryReceiverRegistered = true
+            }
+        }
         networkCallback = networkMonitor.registerChangeCallback { refreshNetwork() }
         networkPollJob = scope.launch {
             while (isActive) {
@@ -778,6 +846,10 @@ class SenderHostManager(context: Context) {
         smartReplyJobs.clear()
         networkMonitor.unregisterChangeCallback(networkCallback)
         networkCallback = null
+        if (batteryReceiverRegistered) {
+            runCatching { appContext.unregisterReceiver(batteryReceiver) }
+            batteryReceiverRegistered = false
+        }
         discoveryResponder.stop()
         voiceCoordinator.shutdown()
         carMicServer.stop()

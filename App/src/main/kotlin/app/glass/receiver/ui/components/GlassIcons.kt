@@ -646,6 +646,137 @@ object GlassIcons {
         }
     }
 
+    val WeatherSun: ImageVector by lazy {
+        strokeIcon("WeatherSun") {
+            moveTo(12f, 8f)
+            arcTo(4f, 4f, 0f, true, false, 12f, 16f)
+            arcTo(4f, 4f, 0f, true, false, 12f, 8f)
+            moveTo(12f, 2.5f)
+            lineTo(12f, 4.5f)
+            moveTo(12f, 19.5f)
+            lineTo(12f, 21.5f)
+            moveTo(2.5f, 12f)
+            lineTo(4.5f, 12f)
+            moveTo(19.5f, 12f)
+            lineTo(21.5f, 12f)
+            moveTo(5.3f, 5.3f)
+            lineTo(6.7f, 6.7f)
+            moveTo(17.3f, 17.3f)
+            lineTo(18.7f, 18.7f)
+            moveTo(18.7f, 5.3f)
+            lineTo(17.3f, 6.7f)
+            moveTo(6.7f, 17.3f)
+            lineTo(5.3f, 18.7f)
+        }
+    }
+
+    val WeatherMoon: ImageVector by lazy {
+        strokeIcon("WeatherMoon") {
+            moveTo(19.5f, 14.5f)
+            arcTo(8f, 8f, 0f, true, true, 10.5f, 4.5f)
+            arcTo(6.2f, 6.2f, 0f, false, false, 19.5f, 14.5f)
+            close()
+        }
+    }
+
+    val WeatherPartlyCloudy: ImageVector by lazy {
+        strokeIcon("WeatherPartlyCloudy") {
+            // Sun peeking top-left
+            moveTo(8.5f, 4f)
+            lineTo(8.5f, 5.4f)
+            moveTo(3.5f, 9f)
+            lineTo(4.9f, 9f)
+            moveTo(4.9f, 5.5f)
+            lineTo(6f, 6.6f)
+            moveTo(11.9f, 5.6f)
+            lineTo(11.1f, 6.5f)
+            moveTo(6.6f, 11.4f)
+            arcTo(3.1f, 3.1f, 0f, true, true, 11.5f, 8.6f)
+            // Cloud foreground
+            moveTo(8f, 19f)
+            lineTo(17.5f, 19f)
+            arcTo(3.5f, 3.5f, 0f, false, false, 18f, 12.05f)
+            arcTo(4.8f, 4.8f, 0f, false, false, 8.8f, 12.8f)
+            arcTo(3.1f, 3.1f, 0f, false, false, 8f, 19f)
+            close()
+        }
+    }
+
+    val WeatherCloud: ImageVector by lazy {
+        strokeIcon("WeatherCloud") {
+            moveTo(6.8f, 18.5f)
+            lineTo(17.5f, 18.5f)
+            arcTo(4f, 4f, 0f, false, false, 18.1f, 10.6f)
+            arcTo(5.5f, 5.5f, 0f, false, false, 7.5f, 11.5f)
+            arcTo(3.6f, 3.6f, 0f, false, false, 6.8f, 18.5f)
+            close()
+        }
+    }
+
+    val WeatherRain: ImageVector by lazy {
+        strokeIcon("WeatherRain") {
+            moveTo(6.5f, 15f)
+            lineTo(17.5f, 15f)
+            arcTo(3.6f, 3.6f, 0f, false, false, 18f, 7.9f)
+            arcTo(5.1f, 5.1f, 0f, false, false, 8.2f, 8.7f)
+            arcTo(3.2f, 3.2f, 0f, false, false, 6.5f, 15f)
+            close()
+            moveTo(8.5f, 18f)
+            lineTo(7.5f, 20.8f)
+            moveTo(12.5f, 18f)
+            lineTo(11.5f, 20.8f)
+            moveTo(16.5f, 18f)
+            lineTo(15.5f, 20.8f)
+        }
+    }
+
+    val WeatherSnow: ImageVector by lazy {
+        strokeIcon("WeatherSnow") {
+            moveTo(6.5f, 14.5f)
+            lineTo(17.5f, 14.5f)
+            arcTo(3.6f, 3.6f, 0f, false, false, 18f, 7.4f)
+            arcTo(5.1f, 5.1f, 0f, false, false, 8.2f, 8.2f)
+            arcTo(3.2f, 3.2f, 0f, false, false, 6.5f, 14.5f)
+            close()
+            moveTo(8.5f, 18.2f)
+            lineTo(8.51f, 18.2f)
+            moveTo(12f, 19.6f)
+            lineTo(12.01f, 19.6f)
+            moveTo(15.5f, 18.2f)
+            lineTo(15.51f, 18.2f)
+        }
+    }
+
+    val WeatherFog: ImageVector by lazy {
+        strokeIcon("WeatherFog") {
+            moveTo(6.5f, 13.5f)
+            lineTo(17.5f, 13.5f)
+            arcTo(3.6f, 3.6f, 0f, false, false, 18f, 6.4f)
+            arcTo(5.1f, 5.1f, 0f, false, false, 8.2f, 7.2f)
+            arcTo(3.2f, 3.2f, 0f, false, false, 6.5f, 13.5f)
+            close()
+            moveTo(5f, 17f)
+            lineTo(19f, 17f)
+            moveTo(7f, 20.2f)
+            lineTo(17f, 20.2f)
+        }
+    }
+
+    val WeatherStorm: ImageVector by lazy {
+        strokeIcon("WeatherStorm") {
+            moveTo(6.5f, 14.5f)
+            lineTo(17.5f, 14.5f)
+            arcTo(3.6f, 3.6f, 0f, false, false, 18f, 7.4f)
+            arcTo(5.1f, 5.1f, 0f, false, false, 8.2f, 8.2f)
+            arcTo(3.2f, 3.2f, 0f, false, false, 6.5f, 14.5f)
+            close()
+            moveTo(13f, 14.5f)
+            lineTo(10.5f, 18.2f)
+            lineTo(13f, 18.2f)
+            lineTo(11.3f, 21.5f)
+        }
+    }
+
     private fun strokeIcon(
         name: String,
         block: PathBuilder.() -> Unit,

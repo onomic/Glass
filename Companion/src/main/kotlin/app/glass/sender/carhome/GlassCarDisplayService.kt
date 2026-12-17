@@ -127,6 +127,12 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
     private var reconfigureJob: Job? = null
     private var screenOnReceiverRegistered = false
 
+    @Volatile
+    private var initialFreeDriveGuardUntilMs: Long = 0L
+
+    @Volatile
+    private var initialFreeDriveReissued: Boolean = false
+
     // OnePlus / OxygenOS backlight failsafe: if the user presses the physical Power button while
     // the OLED panel was powered off via SurfaceControl, ensure POWER_MODE_NORMAL + backlight wake.
     private val screenOnReceiver = object : BroadcastReceiver() {
@@ -208,6 +214,11 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
 
             ACTION_REQUEST_PINS -> {
                 broadcastCurrentPinsToCarHome()
+                return START_NOT_STICKY
+            }
+
+            ACTION_OPEN_SETTINGS -> {
+                hostManager.requestOpenReceiverSettings()
                 return START_NOT_STICKY
             }
 
@@ -881,24 +892,53 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
             hostManager.publishPipState(currentPipState())
             hostManager.onCarDisplayVisibilityChanged()
 
-            delay(120L)
+            // Give the Receiver a brief window to mount its VideoCanvasContainer (with Top Status Bar /
+            // Immersive Taskbar) and report its exact viewport pixels BEFORE launching Google Maps
+            // Free-Drive, so Maps' cold trampoline isn't interrupted by a mid-launch resize!
+            var settledLayout = currentLayoutConfig
+            val waitStartMs = android.os.SystemClock.elapsedRealtime()
+            while (android.os.SystemClock.elapsedRealtime() - waitStartMs < INITIAL_LAYOUT_SETTLE_MS) {
+                delay(30L)
+                if (currentLayoutConfig != settledLayout) {
+                    settledLayout = currentLayoutConfig
+                    // Wait one short beat for any follow-up layout pass to coalesce
+                    delay(60L)
+                    settledLayout = currentLayoutConfig
+                    break
+                }
+            }
+            if (settledLayout != layoutCfg) {
+                reconfigureJob?.cancel()
+                reconfigureJob = null
+                val updatedSpec = computeSpec(cfg, settledLayout, currentFullDpi)
+                currentSpec = updatedSpec
+                rebuildCompositorAndApplyLocked(cfg, updatedSpec)
+            }
+
             val startSettings = hostManager.preferences.settings.value
-            val autoMapsLaunched = if (startSettings.autoOpenMapsOnStart) {
+            val finalPrimaryId = slotDisplayIds[primarySlot]
+            val autoMapsLaunched = if (startSettings.autoOpenMapsOnStart && finalPrimaryId > 0) {
                 // Launch Google Maps directly on Primary (Left/Top) without racing GlassCarHomeActivity
-                // 90 ms beforehand (which can steal focus or stall Maps' cold-start UI).
-                launchMapsSmartOnSlotLocked(
+                // beforehand (which can steal focus or stall Maps' cold-start UI).
+                val launched = launchMapsSmartOnSlotLocked(
                     svc = svc,
                     slot = primarySlot,
-                    displayId = id0,
+                    displayId = finalPrimaryId,
                     allowFreeDrive = startSettings.mapsFreeDriveDefault,
                 )
+                if (launched && startSettings.mapsFreeDriveDefault) {
+                    initialFreeDriveGuardUntilMs =
+                        android.os.SystemClock.elapsedRealtime() + INITIAL_FREE_DRIVE_RESIZE_GUARD_MS
+                    initialFreeDriveReissued = false
+                }
+                launched
             } else {
                 false
             }
-            if (!autoMapsLaunched) {
-                svc.launchActivityOnDisplay(packageName, GlassCarHomeActivity::class.java.name, id0, true)
+            if (!autoMapsLaunched && finalPrimaryId > 0) {
+                svc.launchActivityOnDisplay(packageName, GlassCarHomeActivity::class.java.name, finalPrimaryId, true)
             }
-            if (spec.isSplit && slotDisplayIds[secondarySlot] > 0) {
+            if (currentSpec.isSplit && slotDisplayIds[secondarySlot] > 0) {
                 delay(80L)
                 svc.launchActivityOnDisplay(
                     packageName,
@@ -907,12 +947,12 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
                     true,
                 )
             }
-            glComp.triggerRedraw()
+            compositor?.triggerRedraw()
             hostManager.onCarDisplayVisibilityChanged()
 
             Log.i(
                 TAG,
-                "Car Display started: ${spec.canvasWidth}x${spec.canvasHeight} mode=${spec.layoutMode} " +
+                "Car Display started: ${currentSpec.canvasWidth}x${currentSpec.canvasHeight} mode=${currentSpec.layoutMode} " +
                     "(primary=${slotDisplayIds[primarySlot]}, secondary=${slotDisplayIds[secondarySlot]})",
             )
         } catch (e: Exception) {
@@ -942,6 +982,12 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
             currentEnc.height != nextSpec.canvasHeight ||
             currentEnc.fps != cfg.targetFps
 
+        val prevSpec = currentSpec
+        val primaryDimensionsChanged =
+            prevSpec.primaryDisplayWidth != nextSpec.primaryDisplayWidth ||
+                prevSpec.primaryDisplayHeight != nextSpec.primaryDisplayHeight ||
+                prevSpec.primaryDpi != nextSpec.primaryDpi
+
         currentSpec = nextSpec
 
         if (!needsEncoderRebuild) {
@@ -951,6 +997,7 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
             }
             compositor?.setTargetFps(cfg.targetFps)
             applyLayoutInPlaceLocked()
+            maybeReissueInitialFreeDriveAfterResizeLocked(primaryDimensionsChanged)
             return@withLock
         }
 
@@ -960,32 +1007,64 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
                 "@ ${cfg.targetFps}fps, ${cfg.bitrateBps / 1000}kbps",
         )
         try {
-            compositor?.release()
-            compositor = null
-            currentEnc?.stop()
-            encoder = null
-
-            val nextEncoder = H264ScreenEncoder(
-                width = nextSpec.canvasWidth,
-                height = nextSpec.canvasHeight,
-                fps = cfg.targetFps,
-                bitrateBps = cfg.bitrateBps,
-                rotationDegrees = 0,
-                onPacket = { packet -> hostManager.publishVideoPacket(packet) },
-                onError = { scheduleUpdate() },
-            )
-            val nextEncSurface = nextEncoder.start()
-            encoder = nextEncoder
-
-            val nextComp = SplitScreenGlCompositor(nextEncSurface, nextSpec, initialTargetFps = cfg.targetFps)
-            nextComp.start()
-            compositor = nextComp
-
-            applyLayoutInPlaceLocked()
+            rebuildCompositorAndApplyLocked(cfg, nextSpec)
+            maybeReissueInitialFreeDriveAfterResizeLocked(primaryDimensionsChanged)
         } catch (e: Exception) {
             Log.e(TAG, "Car Display rebuild failed: ${e.message}", e)
             stopAndFinishUnlocked()
         }
+    }
+
+    private suspend fun rebuildCompositorAndApplyLocked(
+        cfg: ControlPacket.SessionConfig,
+        nextSpec: SplitLayoutSpec,
+    ) {
+        compositor?.release()
+        compositor = null
+        encoder?.stop()
+        encoder = null
+
+        val nextEncoder = H264ScreenEncoder(
+            width = nextSpec.canvasWidth,
+            height = nextSpec.canvasHeight,
+            fps = cfg.targetFps,
+            bitrateBps = cfg.bitrateBps,
+            rotationDegrees = 0,
+            onPacket = { packet -> hostManager.publishVideoPacket(packet) },
+            onError = { scheduleUpdate() },
+        )
+        val nextEncSurface = nextEncoder.start()
+        encoder = nextEncoder
+
+        val nextComp = SplitScreenGlCompositor(nextEncSurface, nextSpec, initialTargetFps = cfg.targetFps)
+        nextComp.start()
+        compositor = nextComp
+
+        applyLayoutInPlaceLocked()
+    }
+
+    /**
+     * Safety net for slower head units whose initial measured `LayoutConfig` arrives AFTER
+     * `INITIAL_LAYOUT_SETTLE_MS`: if an initial resize interrupted Maps' cold `free=1` startup
+     * within the first few seconds, re-issue `MAPS_FREE_DRIVE_URI` once so Maps lands cleanly
+     * in Free-Drive instead of regular Explore.
+     */
+    private suspend fun maybeReissueInitialFreeDriveAfterResizeLocked(primaryDimensionsChanged: Boolean) {
+        if (!primaryDimensionsChanged || initialFreeDriveReissued) return
+        if (android.os.SystemClock.elapsedRealtime() > initialFreeDriveGuardUntilMs) return
+        val svc = shellService ?: return
+        val id = slotDisplayIds[primarySlot]
+        if (id <= 0 || slotPackages[primarySlot] != MAPS_PACKAGE) return
+        if (!hostManager.preferences.settings.value.mapsFreeDriveDefault) return
+        val navState = GlassNotificationListenerService.rawNavigationState.value
+        if (navState.active && navState.packageName == MAPS_PACKAGE) return
+
+        initialFreeDriveReissued = true
+        delay(180L)
+        val ok = runCatching {
+            svc.launchUriOnDisplay(MAPS_FREE_DRIVE_URI, MAPS_PACKAGE, id)
+        }.getOrDefault(false)
+        Log.i(TAG, "Re-issued Google Maps Free-Drive after initial viewport resize on display $id (ok=$ok)")
     }
 
     private suspend fun applyLayoutInPlaceLocked() {
@@ -1163,6 +1242,8 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
     private fun tearDownLocked() {
         reconfigureJob?.cancel()
         reconfigureJob = null
+        initialFreeDriveGuardUntilMs = 0L
+        initialFreeDriveReissued = false
         inputInjector.cancelAllPointers()
         GlassCarHomeActivity.finishAllInstances()
         broadcastFinishCarHome()
@@ -1284,6 +1365,8 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
 
         private const val MAPS_PACKAGE = "com.google.android.apps.maps"
         private const val MAPS_FREE_DRIVE_URI = "google.navigation:/?free=1&mode=d&entry=fnls"
+        private const val INITIAL_LAYOUT_SETTLE_MS = 320L
+        private const val INITIAL_FREE_DRIVE_RESIZE_GUARD_MS = 3_500L
         private const val TABLET_STACKED_MIN_SW_DP = 608
         private val TABLET_STACKED_MEDIA_PACKAGES = setOf(
             "com.google.android.apps.youtube.music",
@@ -1296,6 +1379,7 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
         const val ACTION_REQUEST_PINS = "app.glass.sender.action.REQUEST_CAR_HOME_PINS"
         const val ACTION_PINS_UPDATED = "app.glass.sender.action.CAR_HOME_PINS_UPDATED"
         const val ACTION_FINISH_CAR_HOME = "app.glass.sender.action.FINISH_CAR_HOME"
+        const val ACTION_OPEN_SETTINGS = "app.glass.sender.action.OPEN_RECEIVER_SETTINGS"
 
         const val EXTRA_LAUNCH_PACKAGE = "extra_launch_package"
         const val EXTRA_LAUNCH_CLASS = "extra_launch_class"
@@ -1385,6 +1469,11 @@ class GlassCarDisplayService : Service(), MirrorSessionController {
         fun createRequestPinsIntent(context: Context): Intent =
             Intent(context, GlassCarDisplayService::class.java).apply {
                 action = ACTION_REQUEST_PINS
+            }
+
+        fun createOpenSettingsIntent(context: Context): Intent =
+            Intent(context, GlassCarDisplayService::class.java).apply {
+                action = ACTION_OPEN_SETTINGS
             }
     }
 }

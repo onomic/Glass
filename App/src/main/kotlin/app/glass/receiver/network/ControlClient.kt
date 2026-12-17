@@ -69,6 +69,8 @@ class ControlClient(
         onPipState: (ControlPacket.PipState) -> Unit = {},
         onSpeakState: (ControlPacket.SpeakState) -> Unit = {},
         onNavigationState: (ControlPacket.NavigationState) -> Unit = {},
+        onPhoneStatus: (ControlPacket.PhoneStatus) -> Unit = {},
+        onOpenReceiverSettings: () -> Unit = {},
     ) = withContext(Dispatchers.IO) {
         val socket = Socket()
         try {
@@ -192,6 +194,14 @@ class ControlClient(
 
                             is ControlPacket.NavigationState -> {
                                 onNavigationState(packet)
+                            }
+
+                            is ControlPacket.PhoneStatus -> {
+                                onPhoneStatus(packet)
+                            }
+
+                            ControlPacket.OpenReceiverSettings -> {
+                                onOpenReceiverSettings()
                             }
 
                             else -> Unit

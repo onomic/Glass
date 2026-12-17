@@ -359,7 +359,9 @@ class ControlServer(
                         is ControlPacket.VoiceTranscript,
                         is ControlPacket.PipState,
                         is ControlPacket.SpeakState,
-                        is ControlPacket.NavigationState -> Unit
+                        is ControlPacket.NavigationState,
+                        is ControlPacket.PhoneStatus,
+                        ControlPacket.OpenReceiverSettings -> Unit
                     }
                 }
             } catch (e: SocketTimeoutException) {

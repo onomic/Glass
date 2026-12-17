@@ -36,7 +36,9 @@ enum class ControlPacketType(val wireId: Byte) {
     VOICE_TRANSCRIPT(0x46),
     PIP_STATE(0x47),
     SPEAK_STATE(0x48),
-    NAVIGATION_STATE(0x49);
+    NAVIGATION_STATE(0x49),
+    PHONE_STATUS(0x4A),
+    OPEN_RECEIVER_SETTINGS(0x4B);
 
     companion object {
         fun fromWireId(id: Byte): ControlPacketType =
@@ -224,11 +226,9 @@ enum class CarLayoutMode(
     val isSplit: Boolean get() = this != FULL
 
     fun next(): CarLayoutMode = when (this) {
-        FULL -> SPLIT_60_40
-        SPLIT_60_40 -> SPLIT_50_50
-        SPLIT_50_50 -> STACK_60_40
-        STACK_60_40 -> STACK_50_50
-        else -> FULL
+        FULL -> SPLIT_50_50
+        SPLIT_50_50, SPLIT_60_40, SPLIT_40_60 -> STACK_50_50
+        STACK_50_50, STACK_60_40, STACK_40_60 -> FULL
     }
 
     fun flipOrientation(): CarLayoutMode = when (this) {
@@ -628,6 +628,27 @@ sealed class ControlPacket {
             return result
         }
     }
+
+    /**
+     * Sender -> Receiver live phone battery state for the Car Top Status Bar.
+     * [batteryPercent] is `-1` when unknown, or `0..100`.
+     */
+    data class PhoneStatus(
+        val batteryPercent: Int = -1,
+        val isCharging: Boolean = false,
+    ) : ControlPacket() {
+        override val packetType: ControlPacketType = ControlPacketType.PHONE_STATUS
+
+        val hasBattery: Boolean get() = batteryPercent in 0..100
+    }
+
+    /**
+     * Sender -> Receiver command requesting the Car Receiver to open its local Settings sheet
+     * (triggered from the Settings button inside the Home Apps launcher).
+     */
+    data object OpenReceiverSettings : ControlPacket() {
+        override val packetType: ControlPacketType = ControlPacketType.OPEN_RECEIVER_SETTINGS
+    }
 }
 
 /**
@@ -656,6 +677,8 @@ object ControlFraming {
     private const val FLAG_SPEAK_ACTIVE = 0x01
     private const val FLAG_NAV_ACTIVE = 0x01
     private const val FLAG_NAV_IN_BACKGROUND = 0x02
+    private const val FLAG_PHONE_CHARGING = 0x01
+    private const val PHONE_STATUS_PAYLOAD_SIZE = 2
     private const val PIP_COMMAND_PAYLOAD_SIZE = 2
     private const val VOICE_CONFIG_PAYLOAD_SIZE = 1
 
@@ -1008,6 +1031,13 @@ object ControlFraming {
                 put(iconBytes)
             }.array()
         }
+
+        is ControlPacket.PhoneStatus -> byteArrayOf(
+            packet.batteryPercent.coerceIn(-1, 100).toByte(),
+            if (packet.isCharging) FLAG_PHONE_CHARGING.toByte() else 0,
+        )
+
+        ControlPacket.OpenReceiverSettings -> ByteArray(0)
     }
 
     private fun decodePayload(type: ControlPacketType, payload: ByteArray): ControlPacket = when (type) {
@@ -1419,6 +1449,21 @@ object ControlFraming {
                 etaSummary = eta,
                 iconBytes = iconBytes,
             )
+        }
+
+        ControlPacketType.PHONE_STATUS -> {
+            requireExactSize(type, payload, PHONE_STATUS_PAYLOAD_SIZE)
+            val batteryPercent = payload[0].toInt().coerceIn(-1, 100)
+            val flags = payload[1].toInt() and 0xFF
+            ControlPacket.PhoneStatus(
+                batteryPercent = batteryPercent,
+                isCharging = (flags and FLAG_PHONE_CHARGING) != 0,
+            )
+        }
+
+        ControlPacketType.OPEN_RECEIVER_SETTINGS -> {
+            requireExactSize(type, payload, 0)
+            ControlPacket.OpenReceiverSettings
         }
     }
 

@@ -241,6 +241,36 @@ object CompanionIcons {
         }
     }
 
+    val Settings: ImageVector by lazy {
+        strokeIcon("Settings") {
+            // Center hub
+            moveTo(12f, 9.2f)
+            arcTo(2.8f, 2.8f, 0f, true, false, 12f, 14.8f)
+            arcTo(2.8f, 2.8f, 0f, true, false, 12f, 9.2f)
+            // Outer gear ring
+            moveTo(12f, 5.9f)
+            arcTo(6.1f, 6.1f, 0f, true, false, 12f, 18.1f)
+            arcTo(6.1f, 6.1f, 0f, true, false, 12f, 5.9f)
+            // 8 gear teeth
+            moveTo(12f, 5.9f)
+            lineTo(12f, 3.0f)
+            moveTo(12f, 18.1f)
+            lineTo(12f, 21.0f)
+            moveTo(5.9f, 12f)
+            lineTo(3.0f, 12f)
+            moveTo(18.1f, 12f)
+            lineTo(21.0f, 12f)
+            moveTo(16.3f, 7.7f)
+            lineTo(18.4f, 5.6f)
+            moveTo(16.3f, 16.3f)
+            lineTo(18.4f, 18.4f)
+            moveTo(7.7f, 16.3f)
+            lineTo(5.6f, 18.4f)
+            moveTo(7.7f, 7.7f)
+            lineTo(5.6f, 5.6f)
+        }
+    }
+
     private fun strokeIcon(
         name: String,
         block: PathBuilder.() -> Unit,

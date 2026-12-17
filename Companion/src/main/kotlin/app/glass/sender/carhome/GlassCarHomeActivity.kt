@@ -215,6 +215,13 @@ class GlassCarHomeActivity : ComponentActivity() {
                         searchQuery = ""
                         isSearchOpen = false
                     },
+                    onOpenSettings = {
+                        runCatching {
+                            startService(
+                                GlassCarDisplayService.createOpenSettingsIntent(this@GlassCarHomeActivity)
+                            )
+                        }
+                    },
                     onLaunchApp = { entry ->
                         searchQuery = ""
                         isSearchOpen = false
@@ -422,6 +429,7 @@ private fun GlassCarHomeScreen(
     onOpenSearch: () -> Unit,
     onSearchQueryChange: (String) -> Unit,
     onCloseSearch: () -> Unit,
+    onOpenSettings: () -> Unit,
     onLaunchApp: (CarAppEntry) -> Unit,
     onTogglePin: (CarAppEntry) -> Unit,
 ) {
@@ -465,6 +473,7 @@ private fun GlassCarHomeScreen(
             .background(CompanionColors.Canvas),
     ) {
         val isCompactPane = maxWidth < 410.dp
+        val showSettingsLabel = maxWidth >= 520.dp
         val isShortStackedPane = maxHeight < 420.dp && maxWidth >= 460.dp
         val columns = when {
             isCompactPane -> 2
@@ -524,7 +533,7 @@ private fun GlassCarHomeScreen(
 
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(if (isCompactPane) 6.dp else 8.dp),
                         ) {
                             // Calm frosted Magnifying Glass button — 1 tap to search all installed apps
                             Surface(
@@ -564,6 +573,51 @@ private fun GlassCarHomeScreen(
                                     selected = showAllApps,
                                     onClick = { onToggleAllApps(true) },
                                 )
+                            }
+
+                            // Car Receiver Settings — cleanly integrated into Home Apps header
+                            Surface(
+                                modifier = if (showSettingsLabel) {
+                                    Modifier.height(44.dp)
+                                } else {
+                                    Modifier.size(if (isCompactPane) 40.dp else 44.dp)
+                                },
+                                shape = CircleShape,
+                                color = CompanionColors.CardTop.copy(alpha = 0.92f),
+                                border = BorderStroke(1.dp, CompanionColors.Hairline),
+                                onClick = onOpenSettings,
+                            ) {
+                                if (showSettingsLabel) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 14.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = CompanionIcons.Settings,
+                                            contentDescription = "Car Display Settings",
+                                            tint = CompanionColors.TextPrimary,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                        Text(
+                                            text = "Settings",
+                                            style = MaterialTheme.typography.labelLarge.copy(
+                                                fontWeight = FontWeight.SemiBold,
+                                            ),
+                                            color = CompanionColors.TextPrimary,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                } else {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = CompanionIcons.Settings,
+                                            contentDescription = "Car Display Settings",
+                                            tint = CompanionColors.TextPrimary,
+                                            modifier = Modifier.size(if (isCompactPane) 18.dp else 20.dp),
+                                        )
+                                    }
+                                }
                             }
                         }
                     }

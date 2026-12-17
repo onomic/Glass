@@ -31,6 +31,8 @@ import app.glass.receiver.audio.CarMicCaptureOptions
 import app.glass.receiver.audio.CarMicStreamer
 import app.glass.receiver.audio.CarMicTelemetry
 import app.glass.receiver.audio.GlassChimePlayer
+import app.glass.receiver.data.CarWeatherProvider
+import app.glass.receiver.data.CarWeatherState
 import app.glass.receiver.data.ReceiverPreferences
 import app.glass.receiver.data.ReceiverSettings
 import app.glass.receiver.data.TaskbarPosition
@@ -46,8 +48,11 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -99,6 +104,8 @@ data class ReceiverUiState(
     val pipState: ControlPacket.PipState = ControlPacket.PipState(),
     val phoneSpeakState: ControlPacket.SpeakState = ControlPacket.SpeakState(),
     val navigationState: ControlPacket.NavigationState = ControlPacket.NavigationState(),
+    val phoneStatus: ControlPacket.PhoneStatus = ControlPacket.PhoneStatus(),
+    val weatherState: CarWeatherState = CarWeatherState(),
     val dockApps: List<DockAppEntry> = emptyList(),
     val activeNotification: ControlPacket.CarNotification? = null,
     val recentNotifications: List<ControlPacket.CarNotification> = emptyList(),
@@ -119,6 +126,8 @@ private data class VoiceAndPipSlice(
     val pip: ControlPacket.PipState,
     val phoneSpeak: ControlPacket.SpeakState,
     val navigation: ControlPacket.NavigationState,
+    val phoneStatus: ControlPacket.PhoneStatus,
+    val weather: CarWeatherState,
 )
 
 private data class ConnectionTarget(
@@ -139,6 +148,7 @@ class ReceiverConnectionManager(context: Context) {
 
     val preferences = ReceiverPreferences(appContext)
     private val gatewayDetector = GatewayDetector(appContext)
+    private val weatherProvider = CarWeatherProvider(appContext, scope)
 
     private val _gatewaySnapshot = MutableStateFlow(gatewayDetector.detect())
     private val _linkState = MutableStateFlow<ReceiverLinkState>(ReceiverLinkState.Idle)
@@ -148,6 +158,12 @@ class ReceiverConnectionManager(context: Context) {
     private val _pipState = MutableStateFlow(ControlPacket.PipState())
     private val _phoneSpeakState = MutableStateFlow(ControlPacket.SpeakState())
     private val _navigationState = MutableStateFlow(ControlPacket.NavigationState())
+    private val _phoneStatus = MutableStateFlow(ControlPacket.PhoneStatus())
+    private val _openSettingsEvents = MutableSharedFlow<Unit>(
+        extraBufferCapacity = 4,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+    val openSettingsEvents: SharedFlow<Unit> = _openSettingsEvents.asSharedFlow()
     private val _dockApps = MutableStateFlow<List<DockAppEntry>>(emptyList())
     private val _activeNotification = MutableStateFlow<ControlPacket.CarNotification?>(null)
     private val _recentNotifications = MutableStateFlow<List<ControlPacket.CarNotification>>(emptyList())
@@ -161,10 +177,12 @@ class ReceiverConnectionManager(context: Context) {
         private set
 
     @Volatile
-    private var reportedViewportWidth: Int = GlassConstants.DEFAULT_CAR_VIEWPORT_WIDTH
+    private var reportedViewportWidth: Int =
+        preferences.getLastViewportSize()?.first ?: GlassConstants.DEFAULT_CAR_VIEWPORT_WIDTH
 
     @Volatile
-    private var reportedViewportHeight: Int = GlassConstants.DEFAULT_CAR_VIEWPORT_HEIGHT
+    private var reportedViewportHeight: Int =
+        preferences.getLastViewportSize()?.second ?: GlassConstants.DEFAULT_CAR_VIEWPORT_HEIGHT
 
     private val discoveryClient = ReceiverDiscoveryClient(
         context = appContext,
@@ -240,8 +258,18 @@ class ReceiverConnectionManager(context: Context) {
                 _pipState,
                 _phoneSpeakState,
                 _navigationState,
-            ) { assist, reply, pip, speak, nav ->
-                VoiceAndPipSlice(assist, reply, pip, speak, nav)
+                _phoneStatus,
+                weatherProvider.state,
+            ) { arr ->
+                VoiceAndPipSlice(
+                    assistant = arr[0] as ControlPacket.AssistantState,
+                    voiceReply = arr[1] as VoiceReplyUiState,
+                    pip = arr[2] as ControlPacket.PipState,
+                    phoneSpeak = arr[3] as ControlPacket.SpeakState,
+                    navigation = arr[4] as ControlPacket.NavigationState,
+                    phoneStatus = arr[5] as ControlPacket.PhoneStatus,
+                    weather = arr[6] as CarWeatherState,
+                )
             }
             combine(
                 _linkState,
@@ -278,6 +306,8 @@ class ReceiverConnectionManager(context: Context) {
                     pipState = extra.pip,
                     phoneSpeakState = extra.phoneSpeak,
                     navigationState = extra.navigation,
+                    phoneStatus = extra.phoneStatus,
+                    weatherState = extra.weather,
                     dockApps = dockApps,
                     activeNotification = values[7] as ControlPacket.CarNotification?,
                     recentNotifications = recent,
@@ -357,8 +387,14 @@ class ReceiverConnectionManager(context: Context) {
         networkCallback = gatewayDetector.registerNetworkCallback {
             refreshNetwork()
             signalWake()
+            if (preferences.settings.value.showTopStatusBar) {
+                weatherProvider.refresh(force = false)
+            }
         }
         discoveryClient.start()
+        if (preferences.settings.value.showTopStatusBar) {
+            weatherProvider.start()
+        }
 
         if (preferences.settings.value.autoConnect) {
             startConnectionLoop()
@@ -368,6 +404,9 @@ class ReceiverConnectionManager(context: Context) {
     fun onActivityStarted() {
         _uiVisible.value = true
         refreshNetwork()
+        if (preferences.settings.value.showTopStatusBar) {
+            weatherProvider.refresh(force = false)
+        }
         if (_uiState.value.isVideoStreaming) {
             videoDecoder.flushAndRequestSync()
         }
@@ -449,6 +488,7 @@ class ReceiverConnectionManager(context: Context) {
         _pipState.value = ControlPacket.PipState()
         _phoneSpeakState.value = ControlPacket.SpeakState()
         _navigationState.value = ControlPacket.NavigationState()
+        _phoneStatus.value = ControlPacket.PhoneStatus()
         _activeNotification.value = null
         _recentNotifications.value = emptyList()
         _unreadNotificationKeys.value = emptySet()
@@ -518,6 +558,29 @@ class ReceiverConnectionManager(context: Context) {
 
     fun setImmersiveMode(enabled: Boolean) {
         preferences.setImmersiveMode(enabled)
+    }
+
+    fun setShowTopStatusBar(enabled: Boolean) {
+        preferences.setShowTopStatusBar(enabled)
+        if (enabled) {
+            weatherProvider.start()
+            weatherProvider.refresh(force = false)
+        } else {
+            weatherProvider.stop()
+        }
+    }
+
+    fun setWeatherUseFahrenheit(useFahrenheit: Boolean) {
+        preferences.setWeatherUseFahrenheit(useFahrenheit)
+    }
+
+    fun hasLocationPermission(): Boolean = weatherProvider.hasLocationPermission()
+
+    fun refreshWeather(force: Boolean = false) {
+        if (preferences.settings.value.showTopStatusBar) {
+            weatherProvider.start()
+            weatherProvider.refresh(force = force)
+        }
     }
 
     fun setSwcVoiceKeyCode(keyCode: Int) {
@@ -690,7 +753,7 @@ class ReceiverConnectionManager(context: Context) {
         scope.launch {
             val currentMode = preferences.settings.value.carLayoutMode
             if (!currentMode.isSplit) {
-                val autoMode = CarLayoutMode.SPLIT_60_40
+                val autoMode = CarLayoutMode.SPLIT_50_50
                 preferences.setCarLayoutMode(autoMode)
                 controlClient.send(
                     ControlPacket.LayoutConfig(
@@ -1121,7 +1184,7 @@ class ReceiverConnectionManager(context: Context) {
             val needsAutoSplit = (targetPane == TargetPane.SECONDARY || targetPane == TargetPane.HOME_SECONDARY) &&
                 !currentMode.isSplit
             if (needsAutoSplit) {
-                val autoMode = CarLayoutMode.SPLIT_60_40
+                val autoMode = CarLayoutMode.SPLIT_50_50
                 preferences.setCarLayoutMode(autoMode)
                 controlClient.send(
                     ControlPacket.LayoutConfig(
@@ -1141,6 +1204,7 @@ class ReceiverConnectionManager(context: Context) {
         if (evenW == reportedViewportWidth && evenH == reportedViewportHeight) return
         reportedViewportWidth = evenW
         reportedViewportHeight = evenH
+        preferences.setLastViewportSize(evenW, evenH)
         sendCurrentLayoutConfig()
     }
 
@@ -1218,6 +1282,7 @@ class ReceiverConnectionManager(context: Context) {
 
     fun shutdown() {
         disconnect()
+        weatherProvider.stop()
         chimePlayer.release()
         discoveryClient.stop()
         gatewayDetector.unregisterNetworkCallback(networkCallback)
@@ -1268,6 +1333,9 @@ class ReceiverConnectionManager(context: Context) {
                                 _linkState.value = ReceiverLinkState.Connected(info)
                                 sendCurrentLayoutConfig()
                                 sendCurrentVoiceConfig()
+                                if (preferences.settings.value.showTopStatusBar) {
+                                    weatherProvider.refresh(force = false)
+                                }
                             },
                             onSessionUpdated = { updated ->
                                 _linkState.value = ReceiverLinkState.Connected(updated)
@@ -1317,6 +1385,12 @@ class ReceiverConnectionManager(context: Context) {
                             onNavigationState = { nav ->
                                 _navigationState.value = nav
                             },
+                            onPhoneStatus = { status ->
+                                _phoneStatus.value = status
+                            },
+                            onOpenReceiverSettings = {
+                                _openSettingsEvents.tryEmit(Unit)
+                            },
                         )
                     } catch (e: CancellationException) {
                         throw e
@@ -1329,6 +1403,7 @@ class ReceiverConnectionManager(context: Context) {
                         _activeNotification.value = null
                         _phoneSpeakState.value = ControlPacket.SpeakState()
                         _navigationState.value = ControlPacket.NavigationState()
+                        _phoneStatus.value = ControlPacket.PhoneStatus()
                         break
                     }
                 }
